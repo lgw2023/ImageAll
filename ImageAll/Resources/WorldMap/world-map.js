@@ -212,7 +212,7 @@ function keyboardClusterPresentation(cluster, index, count) {
   const name = cluster.displayName || "未命名地点";
   return {
     name: `${name} · ${index + 1} / ${count}`,
-    meta: `${cluster.photoCount.toLocaleString()} 张 · GPS ${cluster.gpsCount.toLocaleString()} · 标签 ${cluster.tagCount.toLocaleString()}`,
+    meta: `${cluster.photoCount.toLocaleString()} 项 · GPS ${cluster.gpsCount.toLocaleString()} · 标签 ${cluster.tagCount.toLocaleString()}`,
     ariaLabel: `${name}，${cluster.photoCount.toLocaleString()} 项影像，GPS ${cluster.gpsCount.toLocaleString()}，地点标签 ${cluster.tagCount.toLocaleString()}，第 ${index + 1} 个，共 ${count} 个；按 Enter 打开`,
   };
 }
