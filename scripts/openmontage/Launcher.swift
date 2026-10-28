@@ -66,7 +66,12 @@ do {
         var buffer = [CChar](repeating: 0, count: 4096)
         let pathLength = pid > 0 ? proc_pidpath(Int32(pid), &buffer, UInt32(buffer.count)) : 0
         let runningPath = pathLength > 0 ? String(cString: buffer) : ""
-        if runningPath.hasPrefix(installed.path + "/") {
+        // A relocated runtime can retain its original entry via a symlink.
+        // proc_pidpath may return the physical path; compare canonical paths
+        // so the same payload is reused instead of unnecessarily drained.
+        let installedPath = installed.resolvingSymlinksInPath().path
+        if pathLength > 0,
+           URL(fileURLWithPath: runningPath).resolvingSymlinksInPath().path.hasPrefix(installedPath + "/") {
             report("本地执行器版本已匹配，继续使用当前服务。", success: true)
             return
         }

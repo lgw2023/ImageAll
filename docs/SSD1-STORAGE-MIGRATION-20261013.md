@@ -1,6 +1,6 @@
 # 系统盘模拟器与 OpenMontageRuntime 迁移排期
 
-日期：2026-10-13。状态：**用户已授权；已纳入后续工作，尚未复制、切换或清除源副本**。
+日期：2026-10-13；2026-10-28 执行更新。状态：**OpenMontage 迁移完成；模拟器已复制及校验，运行权限阻塞后恢复系统盘原入口，待系统授权。下文 10 月 13 日预检保留作历史记录**。
 
 ## 范围与时机
 
@@ -42,4 +42,46 @@
 
 后续执行须新建带时间戳证据目录，保存源/目标/恢复路径映射、校验结果、实际配置、运行证据和清理记录。计划完成的定义是两处均运行于 SSD1、原系统盘副本已按门禁清除且恢复材料齐全；当前仅完成预检与排期。
 
-USB 上下文参见 `docs/ADR-104-USB-PHONE-IMPORT.md`；优先与“接手 ImageAll USB 导入”聊天协调，避免两个会话同时控制原批次。
+USB 当前范围以 `docs/USB-IMPORT-NEXT-PHASE.md` 顶部最新决议为准；旧排期中的已退出范围项目不再作为迁移阻塞。2026-10-28 用户要求在本会话全权处理，不再转接。
+
+## 2026-10-28 执行决定
+
+当前没有运行中的 ImageAll、Xcode 或 OpenMontage 执行器，12 个模拟器全部 Shutdown。不操作手机或真实照片，不恢复旧批次。只处理两个已授权目录。
+
+采用保留原入口的目录符号链接：实际数据位于上述 SSD1 目标路径，原目录在完整复制、校验后更名保留，再创建链接；验收失败可撤销链接并恢复原目录。此方式不是 Apple 文档承诺的设备集迁移 API，必须通过当前版本默认 simctl/Xcode 设备发现及原验收设备启动验证，不用 CLI 自定义 device set 的可用性代替日常默认入口验收。
+
+OpenMontage App 只将运行时入口传给独立 helper，helper 执行安装、完整性检查与 Python 启动。保留该入口可避免修改配置、账号、任务目录与 App 包。以今天已构建并通过严格签名检查的当前项目 App 的原 helper，沿原路径运行独立合成任务验证；不使用共享 DerivedData 中签名不完整的旧产物。
+
+复制工具为系统 ditto（保留资源分叉、扩展属性、ACL）。独立 Python 校验器对普通文件逐一计算 SHA-256，并比较类型、路径、大小、权限、ACL、扩展属性、符号链接、硬链接关系及时间戳。ditto 未保留的符号链接时间戳和四处 staging 目录 sticky bit 在目标上按源清单恢复。
+
+SSD1 已有的 `Owners: Disabled` 保持不变：源模拟器有 108 项 gid=501，在目标有效显示为 staff(20)，即使 chown 后也如此。该已识别的卷级所有权语义差异单列，不宣称 uid/gid 完全一致；uid、访问模式、ACL、内容仍须匹配。迁移前的源归档保留原 gid 和权限供恢复；不更改全卷设置影响其他项目。运行验收额外核对实际读写能力。
+
+执行证据及工具保存在 `/Volumes/SSD1/.codex-builds/StorageMigration-20261028/`。系统盘旧副本清除前须具有完整独立校验的 SSD1 迁移前归档和恢复说明。
+
+### 实际验证发现
+
+- 模拟器复制校验 81,646 项，普通文件 8,110,221,819 字节；迁移前 pax 归档逐文件内容及原权限复验通过。切换后 CoreSimulator 的可移动卷访问被 macOS TCC 拒绝（EPERM），默认设备集与显式 `--set` 均未能加载设备，故已恢复系统盘原目录，12 个设备重新可见。没有清理系统盘模拟器。需系统隐私授权后再重新验证外盘运行；完整磁盘访问比本次目录迁移权限更广，已请求用户决定，不修改 TCC 数据库或绕开系统权限。
+- OpenMontage 复制校验 241,757 项，普通文件 8,261,383,751 字节，内容、元数据和链接无差异；迁移前归档逐文件内容及原权限复验通过。Launch Services URL 入口已成功启动 SSD1 执行器并完成合成制作，加载的动态库也来自 SSD1。
+- 重复启动的实测 RED 暴露了 helper 路径比较问题：`proc_pidpath` 返回物理路径，而 installed 仍含旧符号链接入口，导致同一版本被误判为需升级。修复为对进程路径与 installed 同时解析符号链接后按目录边界比较，保留版本、完整性和正常排空规则。仅修改 helper 源码，通过当前 Xcode 工程普通构建验证，不手工修补安装缓存或 App 包。
+- 模拟外盘不可用的独立 fixture 中，helper 拒绝启动，原符号链接保持，不在系统盘静默创建替代运行时。
+
+### 2026-10-28 本轮交付结果
+
+**OpenMontage 完成**：当前 Xcode 项目普通 Debug 构建与 `codesign --verify --deep --strict` 通过，产物为 `/Volumes/SSD1/Xcode/DerivedData/Build/Products/Debug/ImageAll.app`。未手工覆盖 App 或修补安装缓存。修复后的真实 helper 经 Launch Services 运行，合成成片、模板交换、同 PID 重复启动及执行器离线后的成片复验全部 GREEN；直接 XCTest 三项通过，不启动生产 Photos 测试宿主、不读取账号或调用付费模型。Python 可执行文件解析后的路径与已加载动态库均位于 SSD1。
+
+系统盘旧运行时副本已在归档复验、运行验收和打开文件检查后清除；清理对象删除前占用 **8,854,056,960 字节（约 8.25 GiB）**，这是对象的原分配空间，不把全盘可用空间变化当成独占收益。保留原路径符号链接指向 `/Volumes/SSD1/ImageAll-AppData/OpenMontageRuntime`。删除旧副本后的再次冷启动通过，合成执行器已正常停止。Catalog、账号配置、钥匙串、任务目录和真实照片没有迁移或清理。
+
+**模拟器未完成切换**：系统盘 `Devices` 已恢复为真实目录，12 个原设备均可识别；未删除设备或源副本。SSD1 的完整副本与恢复归档保留，等待用户通过系统隐私设置解决 CoreSimulator 服务访问外盘的权限，再复验默认 Xcode 发现与运行。不能把复制成功当成可运行迁移完成。
+
+主要证据：
+
+- `simulators-copy-result.json`、`runtime-copy-result.json`：独立复制复验。
+- `*-backup-result.json`、`*-before.tar`：归档哈希、逐文件内容及权限核对；归档含 macOS AppleDouble 扩展属性记录。
+- `simulators-rollback.json`、`devices-restored.json`、`sim-service.log`、`tcc.log`：权限失败及恢复。
+- `runtime-gate-retry.log`：旧 helper 的重复启动 RED；`runtime-gate-green.log` 与 `RuntimeAcceptance-Green/*/acceptance.json`：修复后 GREEN。
+- `mac-build.log`、`codesign.log`、`runtime-worker-files.txt`：构建签名及实际外盘依赖。
+- `UnavailableVolumeFixture-Green/acceptance.json`：缺盘拒绝且无回退安装。
+- `runtime-cleanup.json`、`postcleanup-acceptance.json`：源清理及清理后冷启动。
+- `RECOVERY.md`：恢复步骤；`STATUS.json`：两项分别记录最终阶段。
+
+以上路径均相对 `/Volumes/SSD1/.codex-builds/StorageMigration-20261028/`。两个迁移前归档保留在 SSD1，不应当作普通构建缓存随意清除；恢复先解压到新暂存目录并复验，不能直接覆盖正在使用的数据。
