@@ -1989,6 +1989,186 @@ final class PhoneArchiveImportTests: XCTestCase {
         }
     }
 
+    func testSourceInformationBackupRoundTripAndFailureIsolation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let tag = UUID(), collection = UUID(), host = UUID(), device = UUID()
+        let resource = try fixture.resource("original", bytes: Data("original synthetic bytes".utf8))
+        let item = ImageAllMigrationItem(mediaID: UUID(), sourceLocalIdentifier: "backup-photo",
+            mediaKind: .image, createdAtMs: 123, favoriteTarget: true, observedFavorite: false,
+            factRevision: 0, tagDecisions: [.init(tagID: tag, tagName: "Travel", decision: .accepted)],
+            collections: [.init(collectionID: collection, collectionName: "Trip", included: true)],
+            resources: [resource], appleAlbums: [.init(albumLocalIdentifier: "album", albumTitle: "Holiday",
+                folderPath: [], sourceOrdinal: 0)], sourceMetadata: .init(pixelWidth: 100, pixelHeight: 80))
+        let header = ImageAllMigrationHeader(migrationID: UUID(), sourceDeviceID: fixture.sourceDeviceID,
+            sourceEpoch: fixture.sourceEpoch, scopeRevision: 1, inventoryWatermark: 7, declaredItemCount: 1,
+            appleAlbumCoverage: .selectedAssetsOnly, appleAlbumCatalog: [
+                .init(localIdentifier: "album", title: "Holiday", kind: .album, parentLocalIdentifier: nil, sourceOrdinal: 0, observedAssetCount: 1),
+                .init(localIdentifier: "empty", title: "Empty", kind: .album, parentLocalIdentifier: nil, sourceOrdinal: 1, observedAssetCount: 0)])
+        try fixture.write(header: header, items: [item])
+        let receipt = try VerifiedPhoneArchiveImporter(database: fixture.database).importArchive(from: fixture.incoming, to: fixture.target)
+        let sourceID = try PhoneNativeLibraryPublisher(database: fixture.database).publish(migrationID: header.migrationID, archiveRoot: receipt.archiveURL)
+        let bindingID = try await fixture.database.pool.read { try String.fetchOne($0, sql: "SELECT asset_id FROM phone_library_asset") }
+        let assetID = try XCTUnwrap(bindingID)
+        // Mac edits must survive; the phone ledger deliberately still says favorite=true.
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset_favorite_state SET desired_value=0")
+            try db.execute(sql: "UPDATE source SET display_name='Renamed on Mac'")
+        }
+        let ledgerURL = fixture.root.appendingPathComponent("ledger.json")
+        let store = try RemoteLocalLibrarySyncStore(hostID: host, storageURL: ledgerURL)
+        _ = try await store.submit(.init(hostID: host, installID: fixture.sourceDeviceID,
+            sourceEpoch: fixture.sourceEpoch, scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [item.mediaID], assets: [.init(id: item.mediaID, localIdentifier: item.sourceLocalIdentifier,
+                mediaKind: .image, createdAtMs: 123, observedFavorite: false, favoriteTarget: true,
+                tagDecisions: [.init(tagID: tag, tagName: "Travel", decision: .accepted)], collections: [])]),
+            authenticatedDeviceID: device)
+        let backup = try await store.createInformationBackup(database: fixture.database, parent: fixture.root, appVersion: "synthetic-1")
+        let manifest = try PhoneSourceInformationBackup.validate(backup, expectedHostID: host)
+        XCTAssertFalse(manifest.includesOriginals)
+        XCTAssertEqual(manifest.files.count, 3)
+        XCTAssertEqual(manifest.archives.count, 1)
+        XCTAssertEqual(manifest.associations["assets"]?.count, 1)
+        let restored = fixture.root.appendingPathComponent("restored")
+        _ = try PhoneSourceInformationBackup.restore(from: backup, to: restored, expectedHostID: host)
+        let restoredURL = restored.appendingPathComponent("Catalog/ImageAll.sqlite")
+        // First load then close and reopen: no import/publish on either load.
+        let first = try CatalogDatabase.open(at: restoredURL)
+        try first.pool.close()
+        let reopened = try CatalogDatabase.open(at: restoredURL)
+        defer { try? reopened.pool.close() }
+        XCTAssertEqual(try PhoneNativeLibraryPublisher(database: reopened).sourceID(migrationID: header.migrationID), sourceID)
+        let query = GRDBAssetCatalogQueryRepository(database: reopened)
+        let page = try query.fetchAssetPage(.init(filter: .init(sourceIDs: [sourceID]), sort: .fileNameAscending, cursor: nil, limit: 100))
+        XCTAssertEqual(page.items.count, 1)
+        XCTAssertEqual(page.items.first?.assetID.uuidString.lowercased(), assetID)
+        XCTAssertEqual(page.items.first?.width, 100)
+        XCTAssertEqual(page.items.first?.acceptedTagCount, 1)
+        let folders = try query.fetchSourceFolders(sourceID: sourceID)
+        XCTAssertTrue(folders.contains { $0.name == "Empty" })
+        try await reopened.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT desired_value FROM asset_favorite_state WHERE asset_id=?", arguments: [assetID]), 0)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT display_name FROM source WHERE id=?", arguments: [sourceID.uuidString.lowercased()]), "Renamed on Mac")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM phone_library_member"), 2)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM migration_import_collection WHERE included=1"), 1)
+        }
+        let recoveredHost = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: restored.appendingPathComponent("host-identity.json")))
+        XCTAssertEqual(recoveredHost, host)
+        let recoveredLedger = try RemoteLocalLibrarySyncStore(hostID: recoveredHost, storageURL: restored.appendingPathComponent(PhoneSourceInformationBackup.projectionPath))
+        let projection = await recoveredLedger.projection(deviceID: device)
+        XCTAssertEqual(projection?.installID, fixture.sourceDeviceID)
+        XCTAssertEqual(projection?.sourceEpoch, fixture.sourceEpoch)
+        XCTAssertEqual(projection?.assets.first?.asset.id, item.mediaID)
+        let replay = try RemoteLocalLibrarySyncStore(hostID: recoveredHost, storageURL: restored.appendingPathComponent(PhoneSourceInformationBackup.projectionPath))
+        let replayed = await replay.projection(deviceID: device)
+        XCTAssertEqual(replayed?.snapshotSequence, 1)
+        // Original bytes are not in the information backup; a relocated archive
+        // is explicitly recognized by verified identity, without rebinding.
+        let relocated = fixture.root.appendingPathComponent("relocated-archive")
+        try FileManager.default.copyItem(at: receipt.archiveURL, to: relocated)
+        try PhoneSourceInformationBackup.verifyOriginalArchive(relocated, reference: manifest.archives[0])
+        let wrong = PhoneSourceInformationBackup.ArchiveReference(migrationID: header.migrationID,
+            installID: UUID(), epoch: fixture.sourceEpoch, manifestSHA256: manifest.archives[0].manifestSHA256,
+            factsSHA256: manifest.archives[0].factsSHA256, originalPath: "ignored")
+        XCTAssertThrowsError(try PhoneSourceInformationBackup.verifyOriginalArchive(relocated, reference: wrong))
+        let absent = fixture.root.appendingPathComponent("must-not-appear")
+        XCTAssertThrowsError(try PhoneSourceInformationBackup.restore(from: backup, to: absent, expectedHostID: UUID()))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: absent.path))
+        let sentinel = restored.appendingPathComponent("sentinel")
+        try Data("valid existing data".utf8).write(to: sentinel)
+        XCTAssertThrowsError(try PhoneSourceInformationBackup.restore(from: backup, to: restored))
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data("valid existing data".utf8))
+        for mode in ["missing", "corrupt", "database", "snapshot-manifest", "wrong-source", "association"] {
+            let broken = fixture.root.appendingPathComponent("broken-" + mode)
+            try FileManager.default.copyItem(at: backup, to: broken)
+            let projectionURL = broken.appendingPathComponent(PhoneSourceInformationBackup.projectionPath)
+            if mode == "missing" { try FileManager.default.removeItem(at: projectionURL) }
+            if mode == "corrupt" { try Data("corrupt".utf8).write(to: projectionURL) }
+            if mode == "database" || mode == "snapshot-manifest" {
+                let index = mode == "database" ? 0 : 1
+                try Data("broken".utf8).write(to: broken.appendingPathComponent(manifest.files[index].path))
+            }
+            if mode == "wrong-source" || mode == "association" {
+                let manifestURL = broken.appendingPathComponent(PhoneSourceInformationBackup.manifestName)
+                var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+                if mode == "wrong-source" {
+                    // An otherwise valid ledger with the same host and media ID,
+                    // but another installation, must fail even with updated hashes.
+                    let data = try Data(contentsOf: projectionURL)
+                    let changed = String(decoding: data, as: UTF8.self).replacingOccurrences(of: fixture.sourceDeviceID.uuidString, with: UUID().uuidString)
+                    try Data(changed.utf8).write(to: projectionURL)
+                    var files = try XCTUnwrap(json["files"] as? [[String: Any]])
+                    files[2]["bytes"] = try CatalogSnapshotHashing.fileSize(of: projectionURL)
+                    files[2]["sha256"] = try CatalogSnapshotHashing.sha256Hex(of: projectionURL)
+                    json["files"] = files
+                    json["projectionBindings"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+                        RemoteLocalLibrarySyncStore.backupBindings(data: Data(contentsOf: projectionURL), hostID: host)))
+                } else { json["associations"] = ["sources": ["wrong"]] }
+                try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]).write(to: manifestURL)
+            }
+            XCTAssertThrowsError(try PhoneSourceInformationBackup.restore(from: broken, to: absent), mode)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: absent.path), mode)
+        }
+        if let evidence = ProcessInfo.processInfo.environment["IMAGEALL_BACKUP_EVIDENCE_ROOT"] {
+            let root = URL(fileURLWithPath: evidence)
+            try FileManager.default.copyItem(at: backup, to: root.appendingPathComponent("synthetic-backup"))
+            try reopened.pool.close()
+            try FileManager.default.copyItem(at: restored, to: root.appendingPathComponent("synthetic-restored"))
+        }
+        print("INFORMATION_BACKUP_ROUNDTRIP source=batch=asset=1 album_and_collection_members=2 mac_favorite=0 tag=1 collection=1 restart=passed failures=8 original_archive=verified")
+    }
+
+    func testSourceInformationBackupColdProcessRead() async throws {
+        guard let evidence = ProcessInfo.processInfo.environment["IMAGEALL_BACKUP_EVIDENCE_ROOT"] else {
+            throw XCTSkip("Run after the round-trip test in a separate xctest process with its synthetic evidence directory")
+        }
+        let root = URL(fileURLWithPath: evidence)
+        let manifest = try PhoneSourceInformationBackup.validate(root.appendingPathComponent("synthetic-backup"))
+        let restored = root.appendingPathComponent("synthetic-restored")
+        let host = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: restored.appendingPathComponent("host-identity.json")))
+        XCTAssertEqual(host, manifest.hostID)
+        let database = try CatalogDatabase.open(at: restored.appendingPathComponent("Catalog/ImageAll.sqlite"))
+        defer { try? database.pool.close() }
+        let store = try RemoteLocalLibrarySyncStore(hostID: host, storageURL: restored.appendingPathComponent(PhoneSourceInformationBackup.projectionPath))
+        let projection = await store.projection(deviceID: manifest.projectionBindings[0].deviceID)
+        XCTAssertEqual(projection?.installID, manifest.archives[0].installID)
+        let sourceID = try XCTUnwrap(PhoneNativeLibraryPublisher(database: database).sourceID(migrationID: manifest.archives[0].migrationID))
+        let page = try GRDBAssetCatalogQueryRepository(database: database).fetchAssetPage(
+            .init(filter: .init(sourceIDs: [sourceID]), sort: .fileNameAscending, cursor: nil, limit: 100))
+        XCTAssertEqual(page.items.count, 1)
+        XCTAssertEqual(page.items.first?.acceptedTagCount, 1)
+        let favorite = try await database.pool.read { try Int.fetchOne($0, sql: "SELECT desired_value FROM asset_favorite_state") }
+        XCTAssertEqual(favorite, 0)
+        print("INFORMATION_BACKUP_FRESH_PROCESS source=batch=asset=1 tag=1 mac_favorite=0 projection_identity=matched")
+    }
+
+    func testSourceInformationBackupRejectsConcurrentDatabaseCommit() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try RemoteLocalLibrarySyncStore(hostID: UUID(), storageURL: fixture.root.appendingPathComponent("empty-ledger.json"))
+        let path = fixture.databaseURL.path
+        let dependencies = CatalogSnapshotCreationDependencies(backupProgressHook: { _ in
+            let writer = try DatabaseQueue(path: path)
+            try writer.write { try $0.execute(sql: "PRAGMA user_version=123") }
+            try writer.close()
+        })
+        do {
+            _ = try await store.createInformationBackup(database: fixture.database, parent: fixture.root,
+                appVersion: "synthetic", dependencies: dependencies)
+            XCTFail("concurrent commit must prevent publication")
+        } catch { XCTAssertEqual(error as? PhoneSourceBackupError, .changed) }
+        let published = try FileManager.default.contentsOfDirectory(at: fixture.root, includingPropertiesForKeys: nil)
+        XCTAssertFalse(published.contains { UUID(uuidString: $0.lastPathComponent) != nil || $0.lastPathComponent.hasSuffix(".tmp") })
+        let backup = try await store.createInformationBackup(database: fixture.database, parent: fixture.root, appVersion: "synthetic")
+        XCTAssertTrue(try PhoneSourceInformationBackup.validate(backup).projectionBindings.isEmpty)
+        try Data("{\"records\":[]}".utf8).write(to: fixture.root.appendingPathComponent("empty-ledger.json"))
+        do {
+            _ = try await store.createInformationBackup(database: fixture.database, parent: fixture.root, appVersion: "synthetic")
+            XCTFail("external file replacement must be rejected")
+        } catch { XCTAssertEqual(error as? PhoneSourceBackupError, .changed) }
+        print("INFORMATION_BACKUP_CONCURRENT_COMMIT rejected=true empty_ledger=explicit projection_drift=rejected")
+    }
+
     private final class Fixture {
         let root: URL
         let incoming: URL

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		BA1230010000000000000001 /* PhoneSourceInformationBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA1230020000000000000001 /* PhoneSourceInformationBackup.swift */; };
 		A11000202026102000000001 /* LibraryThumbnailByteBudgetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11000202026102000000002 /* LibraryThumbnailByteBudgetTests.swift */; };
 		PN1070010000000000000001 = {isa = PBXBuildFile; fileRef = PN1070020000000000000001; };
 		D10300010000000000000001 /* DevicePhotoImportSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10300020000000000000001 /* DevicePhotoImportSettingsView.swift */; };
@@ -368,6 +369,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		BA1230020000000000000001 /* PhoneSourceInformationBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneSourceInformationBackup.swift; sourceTree = "<group>"; };
 		A11000202026102000000002 /* LibraryThumbnailByteBudgetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryThumbnailByteBudgetTests.swift; sourceTree = "<group>"; };
 		PN1070020000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/PhoneNativeLibrary.swift; sourceTree = "<group>"; };
 		D10300020000000000000001 /* DevicePhotoImportSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePhotoImportSettingsView.swift; sourceTree = "<group>"; };
@@ -1171,6 +1173,7 @@
 				CC0001010000000000000012 /* CatalogSnapshotSeams.swift */,
 				CC0001010000000000000013 /* CatalogSnapshotCatalog.swift */,
 				CC0001010000000000000014 /* CatalogSnapshotCreator.swift */,
+				BA1230020000000000000001 /* PhoneSourceInformationBackup.swift */,
 				CC0001010000000000000015 /* CatalogDatabaseRestoreCoordinator.swift */
 			);
 			path = Database;
@@ -1763,6 +1766,7 @@
 				CC000001000000000000010B /* CatalogSnapshotSeams.swift in Sources */,
 				CC000001000000000000010C /* CatalogSnapshotCatalog.swift in Sources */,
 				CC000001000000000000010D /* CatalogSnapshotCreator.swift in Sources */,
+				BA1230010000000000000001 /* PhoneSourceInformationBackup.swift in Sources */,
 				CC000001000000000000010E /* CatalogDatabaseRestoreCoordinator.swift in Sources */,
 				DD0000010000000000000001 /* JobTypes.swift in Sources */,
 				DD0000010000000000000002 /* JobClock.swift in Sources */,

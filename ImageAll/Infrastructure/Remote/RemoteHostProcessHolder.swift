@@ -447,6 +447,11 @@ enum RemoteHostProcessHolder {
             localLibrarySyncStore = loaded
             return loaded
         }
+
+        func createInformationBackup(database: CatalogDatabase, parent: URL, appVersion: String) async throws -> URL {
+            guard let store = try syncStoreForUI() else { throw PhoneSourceBackupError.identityMismatch }
+            return try await store.createInformationBackup(database: database, parent: parent, appVersion: appVersion)
+        }
     }
 
     /// Attach catalog + review ports and start the companion host when enabled. New installs
@@ -620,6 +625,10 @@ enum RemoteHostProcessHolder {
     static func sharedPhoneProjections() async throws -> [RemoteLocalLibrarySyncStore.Projection] {
         guard let store = try await state.syncStoreForUI() else { return [] }
         return await store.projections()
+    }
+
+    static func createInformationBackup(database: CatalogDatabase, parent: URL, appVersion: String) async throws -> URL {
+        try await state.createInformationBackup(database: database, parent: parent, appVersion: appVersion)
     }
 
     static func publishPhoneCleanupRecheck(_ preview: PhoneArchiveSourceCleanupPreflight) async throws -> RemotePhoneCleanupRecheck {

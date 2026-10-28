@@ -1406,6 +1406,40 @@ final class PhoneArchiveImportModel: ObservableObject {
         batches.first { $0.id == selectedBatchID }
     }
 
+    func informationBackup(restore: Bool) async {
+        guard !isBusy, let importer = PhoneArchiveImportProcessHolder.importer() else { return }
+        var backup: URL?
+        if restore {
+            backup = await chooseDirectory(title: "选择来源信息备份", message: "将核验备份并恢复到新目录，不替换当前图库。原件需另行保存。")
+            guard let backup, !isProtectedPhotoVolume(backup) else { return }
+        }
+        guard let parent = await chooseDirectory(title: restore ? "选择隔离恢复位置" : "选择信息备份位置",
+            message: "创建一个新目录，保存图库与来源整理信息；不复制照片原件，不改动当前图库。"),
+              !isProtectedPhotoVolume(parent) else { return }
+        let parentAccess = parent.startAccessingSecurityScopedResource()
+        let backupAccess = backup?.startAccessingSecurityScopedResource() ?? false
+        isBusy = true
+        defer {
+            isBusy = false
+            if parentAccess { parent.stopAccessingSecurityScopedResource() }
+            if backupAccess { backup?.stopAccessingSecurityScopedResource() }
+        }
+        do {
+            if let backup {
+                let destination = parent.appendingPathComponent("ImageAll-Restored-\(UUID().uuidString.lowercased())")
+                _ = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
+                    try PhoneSourceInformationBackup.restore(from: backup, to: destination)
+                }
+                message = "来源信息已核验并恢复到 \(destination.path)。当前图库未切换；照片原件不在信息备份中，需保留对应归档。"
+            } else {
+                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1"
+                let destination = try await RemoteHostProcessHolder.createInformationBackup(
+                    database: importer.database, parent: parent, appVersion: version)
+                message = "来源信息备份已完成并通过完整性核验：\(destination.path)。包含图库与整理信息，不含照片原件，请另行保留原件归档。"
+            }
+        } catch { message = "来源信息操作未完成：\(error.localizedDescription)" }
+    }
+
     func refresh(includeLegacy: Bool = true) async {
         guard !isBusy, !isRefreshing else { return }
         isRefreshing = true
@@ -2469,6 +2503,12 @@ struct PhoneArchiveImportCard: View {
             }
             DisclosureGroup("导入记录与维护（\(model.batches.count) 批）") {
                 VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Button("备份来源信息…") { Task { await model.informationBackup(restore: false) } }
+                        Button("恢复到新目录…") { Task { await model.informationBackup(restore: true) } }
+                    }.disabled(model.isBusy)
+                    Text("保存图库、来源关联与整理信息，不含照片原件。恢复只创建新目录，不切换当前图库。")
+                        .font(.footnote).foregroundStyle(.secondary)
                     if model.batches.isEmpty {
                         Text("尚无已导入的原件归档。")
                             .font(.footnote).foregroundStyle(.secondary)

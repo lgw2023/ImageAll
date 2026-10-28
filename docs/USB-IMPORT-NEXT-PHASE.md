@@ -1,5 +1,10 @@
 # iPhone → Mac 导入：复盘与下一阶段实施方案
 
+> 2026-10-28 来源信息备份切片：按 [ADR-123](ADR-123-IPHONE-SOURCE-INFORMATION-BACKUP.md)
+> 复用数据库快照，加入后台投影、身份、摘要及关联清单；仅恢复到新目录，不复制原件或替换日常库。
+> 直接 XCTest 6 项及独立新进程冷读 1 项通过，普通 App 构建和签名通过。
+> [验收记录](PHONE-SOURCE-INFORMATION-BACKUP-ACCEPTANCE-20261028.md) 明确原件归档与生产接管边界。
+
 > 2026-10-27 设置层级修正：按用户明确反馈，网络配对、已配对设备、公网访问、网页访问白名单和本机调试改为与“从 iPhone 导入”同级卡片；移除“网络连接与高级设置”的外层折叠与容器。诊断和旧版分享目录各自按需展开。决定见 ADR-119 的连接设置层级修正；连接与数据处理行为不变。Mac构建及当前Xcode日常设置页同级布局已验收，证据 `/Volumes/SSD1/.codex-builds/USB-SettingsHierarchy-20261027/Evidence/REPORT.md`。
 
 > 2026-10-27 当前切片：[ADR-122](ADR-122-USB-AUTOMATIC-CONNECTION.md) 已实现App级USB发现、手机同身份自动恢复、首次确认与手动暂停；九项协议测试及手机合成配对生命周期通过；日常双端已部署，Mac设置关闭时启动自动连接、手机前后台自动恢复、手动暂停保持与恢复均通过。3,727项数据库摘要和手机任务语义保持，1 GiB保护未触发；本轮无物理拔插或新导入。证据 `/Volumes/SSD1/.codex-builds/USB-AutoConnect-20261027/Evidence/REPORT.md`。下一项在下一次自然新增导入时复核自动连接到可拔线及原来源浏览的完整短流程，同时保留同批后处理时间预算；不重复发送已导入内容。

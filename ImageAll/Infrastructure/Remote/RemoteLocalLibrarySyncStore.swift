@@ -126,7 +126,54 @@ actor RemoteLocalLibrarySyncStore {
     }
 
     nonisolated let hostID: UUID
+
+    /// No suspension while capturing: all writes to this actor's ledger wait.
+    func createInformationBackup(database: CatalogDatabase, parent: URL,
+                                 appVersion: String,
+                                 dependencies: CatalogSnapshotCreationDependencies = .init()) throws -> URL {
+        let data = try informationBackupData()
+        return try PhoneSourceInformationBackup.create(database: database, hostID: hostID,
+            projectionData: data, parent: parent, appVersion: appVersion,
+            dependencies: dependencies, validateProjection: {
+                guard try self.informationBackupData() == data else {
+                    throw PhoneSourceBackupError.changed
+                }
+            })
+    }
+
+    private func informationBackupData() throws -> Data {
+        if FileManager.default.fileExists(atPath: storageURL.path) {
+            try PhoneSourceInformationBackup.requireRegularFile(storageURL)
+            let data = try Data(contentsOf: storageURL)
+            guard data == lastPersistedData else { throw PhoneSourceBackupError.changed }
+            return data
+        }
+        guard lastPersistedData == nil, records.isEmpty, collectionRenames.isEmpty, cleanupRechecks.isEmpty,
+              sourceReportHistory.isEmpty, retirementReceipts.isEmpty else {
+            throw PhoneSourceBackupError.changed
+        }
+        return Data("{\"records\":[]}".utf8)
+    }
+
+    struct BackupBinding: Codable, Equatable, Sendable {
+        let deviceID: UUID
+        let installID: UUID
+        let epoch: UUID
+        let mediaIDs: [UUID]
+    }
+
+    nonisolated static func backupBindings(data: Data, hostID: UUID) throws -> [BackupBinding] {
+        // The normal initializer performs the complete persisted-ledger validation.
+        let decoded = try JSONDecoder().decode(PersistedState.self, from: data)
+        guard decoded.records.allSatisfy({ $0.request.hostID == hostID }) else {
+            throw PhoneSourceBackupError.identityMismatch
+        }
+        return decoded.records.map { .init(deviceID: $0.deviceID, installID: $0.request.installID,
+            epoch: $0.request.sourceEpoch, mediaIDs: $0.projectedAssets.map(\.asset.id)
+                .sorted { $0.uuidString < $1.uuidString }) }.sorted { $0.deviceID.uuidString < $1.deviceID.uuidString }
+    }
     private let storageURL: URL
+    private var lastPersistedData: Data?
     private var records: [UUID: Record]
     private var collectionRenames: [RemoteLocalCollectionRenameReceipt] = []
     private var cleanupRechecks: [CleanupRecheckRecord] = []
@@ -137,9 +184,11 @@ actor RemoteLocalLibrarySyncStore {
         self.hostID = hostID
         self.storageURL = storageURL
         if FileManager.default.fileExists(atPath: storageURL.path) {
+            let data = try Data(contentsOf: storageURL)
             let decoded = try JSONDecoder().decode(
-                PersistedState.self, from: Data(contentsOf: storageURL)
+                PersistedState.self, from: data
             )
+            lastPersistedData = data
             let renames = decoded.collectionRenames ?? []
             guard Set(renames.map { "\($0.deviceID)|\($0.request.commandID)" }).count == renames.count,
                   renames.allSatisfy({ $0.request.hostID == hostID
@@ -1884,6 +1933,7 @@ actor RemoteLocalLibrarySyncStore {
             at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
         try data.write(to: storageURL, options: .atomic)
+        lastPersistedData = data
         records = updated
         collectionRenames = renames
         cleanupRechecks = pending
