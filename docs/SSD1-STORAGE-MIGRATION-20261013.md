@@ -1,6 +1,6 @@
 # 系统盘模拟器与 OpenMontageRuntime 迁移排期
 
-日期：2026-10-13；2026-10-28 执行更新。状态：**OpenMontage 迁移完成；模拟器已复制及校验，运行权限阻塞后恢复系统盘原入口，待系统授权。下文 10 月 13 日预检保留作历史记录**。
+日期：2026-10-13；2026-10-29 完成更新。状态：**两项迁移均完成，系统盘旧副本已清除，SSD1 上保留运行数据和独立恢复归档。下文早期预检与权限失败记录保留作历史证据，最终状态以文末 10 月 29 日记录为准**。
 
 ## 范围与时机
 
@@ -85,3 +85,23 @@ SSD1 已有的 `Owners: Disabled` 保持不变：源模拟器有 108 项 gid=501
 - `RECOVERY.md`：恢复步骤；`STATUS.json`：两项分别记录最终阶段。
 
 以上路径均相对 `/Volumes/SSD1/.codex-builds/StorageMigration-20261028/`。两个迁移前归档保留在 SSD1，不应当作普通构建缓存随意清除；恢复先解压到新暂存目录并复验，不能直接覆盖正在使用的数据。
+
+## 2026-10-29：系统授权后完成模拟器迁移
+
+用户完成系统隐私授权后，实际 `simctl --set /Volumes/SSD1/Xcode/CoreSimulator/Devices list devices --json` 成功识别全部 12 个原设备，未再出现 EPERM。本次不修改 TCC 数据库或其他权限设置。
+
+切换前重新计算源与 SSD1 副本全部文件哈希并核对元数据：81,646 项的内容和链接关系保持，只有 CoreSimulator 重新发现设备产生的 26 处时间戳变化，以及前述 SSD1 忽略所有权导致的有效组显示差异。目标时间戳按当前源清单恢复；与原归档基线比较没有内容、权限、ACL、扩展属性或链接变化。恢复归档 SHA-256 再次复验通过，当前时间戳清单保存在本轮 `source.json`，不重建重复的大归档。
+
+原 `~/Library/Developer/CoreSimulator/Devices` 现在是指向 `/Volumes/SSD1/Xcode/CoreSimulator/Devices` 的符号链接。实际验证使用默认 device set，未依赖 `--set` 覆盖：
+
+- 默认 simctl 识别全部 12 个原 UDID；Xcode 26.6 的当前 ImageAllMobile scheme 目标列表识别原验收设备。
+- 原 `ImageAll-USB-Click-Acceptance` 设备与已有 ImageAllMobile 成功启动，未删除、重建设备或覆盖安装 App。
+- 显式 `--adr102-local-probe` 隔离模式创建新 UUID 合成资料库；seed 三项通过。随后模拟器完整关机/启动，verify 八项通过，覆盖身份与事实、冻结交付、操作 ID、隐藏选择保留、可见性恢复、备份字节及独立恢复。界面明确显示“verify 通过：8 项检查。仅合成资料库”。没有连接真实 Mac、访问系统照片或恢复真实 USB 导入。
+- 原 App 数据容器解析后的实际位置位于 SSD1。源目录更名前保留 inode/device 身份；归档与运行验收通过、无进程打开旧副本后，仅清除 `Devices.migration-backup-20261029`。其清理前分配空间为 **8,124,997,632 字节，约 7.57 GiB**。
+- 清理后的再次冷启动与八项持久性检查通过。结束时全部 12 个原设备为 Shutdown，UDID 集合与迁移前完全一致。
+
+两项清除的系统盘旧副本原分配空间合计 **16,979,054,592 字节，约 15.81 GiB**；这是已清除对象的分配空间口径，不保证受系统快照及其他活动影响的全盘空闲量恰好增加同值。OpenMontage 的 10 月 28 日验收与清理结果继续有效。
+
+本轮证据：`/Volumes/SSD1/.codex-builds/StorageMigration-20261029/`，含 `recheck.log`、源/目标清单、`archive-recheck.json`、`cutover.json`、`xcode-destinations.log`、seed/verify 报告、`simulator-verified.png`、`cleanup.json`、`postcleanup-report.json`、`final-devices.json` 和 `STATUS.json`。10 月 28 日证据目录的 STATUS 同步指向本轮完成结果；失败和回滚日志仍保留。
+
+恢复归档仍为 10 月 28 日目录内的 `simulators-before.tar` 与 `runtime-before.tar`，恢复步骤见同目录 `RECOVERY.md`；两个系统盘旧目录均已清除，后续恢复应先在新目录解压并验证归档，不能再使用历史的旧目录重命名步骤，也不能覆盖迁移后产生的新数据。
