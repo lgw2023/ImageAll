@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+ IM1240010000000000000001 = {isa = PBXBuildFile; fileRef = IM1240020000000000000001; };
 		BA1230010000000000000001 /* PhoneSourceInformationBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA1230020000000000000001 /* PhoneSourceInformationBackup.swift */; };
 		A11000202026102000000001 /* LibraryThumbnailByteBudgetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11000202026102000000002 /* LibraryThumbnailByteBudgetTests.swift */; };
 		PN1070010000000000000001 = {isa = PBXBuildFile; fileRef = PN1070020000000000000001; };
@@ -369,6 +370,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+ IM1240020000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/Infrastructure/Import/FolderMediaImport.swift; sourceTree = SOURCE_ROOT; };
 		BA1230020000000000000001 /* PhoneSourceInformationBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneSourceInformationBackup.swift; sourceTree = "<group>"; };
 		A11000202026102000000002 /* LibraryThumbnailByteBudgetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryThumbnailByteBudgetTests.swift; sourceTree = "<group>"; };
 		PN1070020000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/PhoneNativeLibrary.swift; sourceTree = "<group>"; };
@@ -1393,6 +1395,7 @@
 				SL0001010000000000000009 /* CatalogSlimmingEmbeddingLoader.swift */,
 				SL0001010000000000000012 /* FolderQuarantineIO.swift */,
 				SL0001010000000000000013 /* FolderMutationAccess.swift */,
+ IM1240020000000000000001,
 				SL0001010000000000000014 /* LibrarySlimmingRecycleService.swift */,
 				SL0001010000000000000015 /* LibrarySlimmingPurgeJob.swift */,
 				SL0001010000000000000017 /* FeaturePrintLSH.swift */,
@@ -1713,6 +1716,7 @@
 				SL0000010000000000000016 /* PhotoKitPhotosLibraryMutationAdapter.swift in Sources */,
 				SL0000010000000000000012 /* FolderQuarantineIO.swift in Sources */,
 				SL0000010000000000000013 /* FolderMutationAccess.swift in Sources */,
+ IM1240010000000000000001,
 				SL0000010000000000000014 /* LibrarySlimmingRecycleService.swift in Sources */,
 				SL0000010000000000000015 /* LibrarySlimmingPurgeJob.swift in Sources */,
 				SL0000010000000000000010 /* LibrarySlimmingWorkspaceUI.swift in Sources */,

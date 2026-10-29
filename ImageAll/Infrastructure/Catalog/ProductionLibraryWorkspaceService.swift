@@ -3493,3 +3493,20 @@ private extension Array {
         return result
     }
 }
+
+
+extension ProductionLibraryWorkspaceService {
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        guard case let .folder(source) = try sourceRepository.lookupSource(id: sourceID),
+              source.state == .active, !(try sourceRepository.isManagedPhoneSource(sourceID)) else {
+            throw FolderMediaImportError.invalidInput
+        }
+        let access = FolderMutationAccessService(database: sourceRepository.database, bookmarkPort: FoundationSecurityScopedBookmarkAdapter())
+        return try access.withReadableSourceRoot(sourceID: sourceID) { readable in
+            try access.withWritableSourceRoot(sourceID: sourceID) { writable in
+                guard readable.standardizedFileURL.resolvingSymlinksInPath() == writable.standardizedFileURL.resolvingSymlinksInPath() else { throw FolderMediaImportError.changed }
+                return try FolderMediaImporter.run(inputs: inputs, root: writable)
+            }
+        }
+    }
+}

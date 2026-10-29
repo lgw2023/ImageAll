@@ -1,3 +1,5 @@
+import GRDB
+import AppKit
 import Foundation
 @preconcurrency import ImageCaptureCore
 import SwiftUI
@@ -191,5 +193,127 @@ struct DevicePhotoConnectionCard: View {
         }
         .task { usb.startAutomaticConnection(); await usb.refresh() }
         .accessibilityIdentifier("connectedPhotoDevicesCard")
+    }
+}
+
+
+struct SourceMediaImportSheet: View {
+    let source: LibrarySourceSummary
+    @ObservedObject var model: LibraryWorkspaceModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var inputs: [URL] = []
+    @State private var running = false
+    @State private var message: String?
+    @State private var completed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(source.isPhoneImport ? "从此 iPhone 继续导入" : "添加媒体到“\(source.displayName)”")
+                .font(.title2.bold())
+            if source.isPhoneImport {
+                Text("目标来源：\(source.displayName)。请连接原 iPhone，沿用原保存位置，在手机确认新增范围并发送。")
+                SourcePhoneImportStatusView(sourceID: source.id)
+            } else {
+                Text("选择照片、视频或文件夹。复制到此来源的新批次子文件夹，保留目录层级，原文件与既有文件不变。")
+                Button("选择文件或文件夹…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true; panel.canChooseDirectories = true
+                    panel.allowsMultipleSelection = true
+                    panel.resolvesAliases = false
+                    panel.message = "选择要复制到“\(source.displayName)”的内容"
+                    if panel.runModal() == .OK { inputs = panel.urls; message = nil; completed = false }
+                }.disabled(running)
+                if !inputs.isEmpty {
+                    Text("已选择 \(inputs.count) 项")
+                    ScrollView { VStack(alignment: .leading) { ForEach(inputs, id: \.self) { Text($0.path).font(.caption).textSelection(.enabled) } } }.frame(maxHeight: 130)
+                }
+                if running { ProgressView("正在复制并核验；完成后自动更新来源…") }
+                if let message { Text(message).textSelection(.enabled) }
+                Button("复制并加入此来源") {
+                    running = true; message = nil
+                    Task {
+                        let leases = inputs.filter { $0.startAccessingSecurityScopedResource() }
+                        defer { leases.forEach { $0.stopAccessingSecurityScopedResource() }; running = false }
+                        do {
+                            message = try await model.importMedia(sourceID: source.id, inputs: inputs)
+                            completed = true
+                        } catch { message = "导入失败：\(error.localizedDescription)" }
+                    }
+                }.buttonStyle(.borderedProminent).disabled(inputs.isEmpty || running || completed)
+            }
+            HStack { Spacer(); Button("关闭") { dismiss() }.disabled(running) }
+        }
+        .padding(24)
+        .frame(width: 680, height: source.isPhoneImport ? 650 : nil)
+        .interactiveDismissDisabled(running)
+    }
+}
+
+
+private struct SourcePhoneImportStatusView: View {
+    let sourceID: UUID
+    @StateObject private var imports = PhoneArchiveImportModel()
+    @StateObject private var host = RemoteHostSettingsModel()
+    @State private var scope: (install: UUID, epoch: UUID, path: String)?
+    @State private var error: String?
+    private func phaseTitle(_ phase: ImageAllMigrationHostJob.Phase) -> String {
+        switch phase {
+        case .received: "已接收，等待处理"
+        case .verifying: "正在核验"
+        case .publishing: "正在加入来源"
+        case .cleanup: "正在收尾"
+        case .complete: "已完成，可以浏览"
+        case .needsAttention: "需要处理"
+        }
+    }
+    private var matchesTarget: Bool { scope?.path == imports.transferTargetPath && scope != nil }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Toggle("允许连接", isOn: Binding(get: { host.isEnabled }, set: { host.setEnabled($0) }))
+                    .disabled(host.isApplyingConfiguration)
+                DevicePhotoConnectionCard()
+                if let scope {
+                    Text("此来源保存位置：\(scope.path)").textSelection(.enabled)
+                    if matchesTarget {
+                        Text("在原 iPhone 点“导入新增内容”，预览并确认后发送。手机显示“可以拔线”后，Mac 会自动完成。")
+                        ForEach(imports.hostJobs.filter { $0.sourceInstallID == scope.install && $0.sourceEpoch == scope.epoch }) { job in
+                            VStack(alignment: .leading) {
+                                Text("\(job.receipt.itemCount) 项 · \(phaseTitle(job.phase))")
+                                if let failure = job.state?.error { Text(failure).foregroundStyle(.red) }
+                                if job.phase == .needsAttention {
+                                    Button("重试处理") { PhoneHostImportProcess.retry(job.id) }
+                                }
+                            }
+                        }
+                    } else {
+                        Text("当前接收位置与此来源不同。请先在设备与导入设置中将保存位置设为上方目录，再从手机发送。")
+                            .foregroundStyle(.orange)
+                        SettingsLink { Text("打开设置…") }
+                    }
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+                if let message = imports.message { Text(message) }
+                Button("刷新状态") { Task { await imports.refreshSealedTransfers(includeLegacy: false) } }
+                Text("完成后关闭此窗口，即可在当前来源浏览新增内容。")
+            }
+        }
+        .task {
+            do {
+                guard let importer = PhoneArchiveImportProcessHolder.importer() else { throw FolderMediaImportError.invalidInput }
+                scope = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
+                    try importer.database.pool.read { db in
+                        guard let row = try Row.fetchOne(db, sql: "SELECT install_id, epoch, parent_path FROM phone_library_source WHERE source_id = ?", arguments: [sourceID.uuidString.lowercased()]),
+                              let install = UUID(uuidString: row["install_id"]), let epoch = UUID(uuidString: row["epoch"]) else { throw FolderMediaImportError.invalidInput }
+                        return (install, epoch, row["parent_path"] as String)
+                    }
+                }
+                while !Task.isCancelled {
+                    await imports.refreshSealedTransfers(includeLegacy: false)
+                    try await Task.sleep(for: .seconds(2))
+                }
+            } catch is CancellationError { } catch { self.error = error.localizedDescription }
+        }
     }
 }

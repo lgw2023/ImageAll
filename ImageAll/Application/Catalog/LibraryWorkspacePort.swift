@@ -500,6 +500,7 @@ protocol LibraryWorkspacePort: Sendable {
         placeID: String
     ) throws -> WorldMapPlaceTagResolution
     func ignoreWorldMapPlaceTag(tagID: UUID) throws -> WorldMapPlaceTagResolution
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult
     func connectFolder() async throws -> ConnectFolderOutcome
     func connectPhotos() async throws -> ConnectPhotosOutcome
     func syncPhotosLibrary(sourceID: UUID) async throws
@@ -578,6 +579,7 @@ protocol LibraryWorkspacePort: Sendable {
 }
 
 extension LibraryWorkspacePort {
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult { throw FolderMediaImportError.invalidInput }
     func recordVideoTechnicalMetadata(
         assetID: UUID, expectedRevision: Int, metadata: VideoTechnicalMetadata
     ) throws -> Bool { false }

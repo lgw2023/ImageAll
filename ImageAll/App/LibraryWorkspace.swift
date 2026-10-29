@@ -5214,8 +5214,11 @@ final class LibraryWorkspaceModel: ObservableObject {
         service.stopCatalogSourceMonitoring()
     }
 
+    var selectedMediaImportSource: LibrarySourceSummary? { sources.first { $0.id == selectedSourceID } }
+    @Published private(set) var isImportingMedia = false
+
     var isBusy: Bool {
-        phase == .loading
+        isImportingMedia || phase == .loading
             || phase == .scanning
             || isCatalogScanning
             || isBatchAuthorizingSources
@@ -6974,6 +6977,21 @@ final class LibraryWorkspaceModel: ObservableObject {
                 : (remaining, suspended.kind)
         }
         idleThumbnailPrewarmController?.noteUserInteraction()
+    }
+
+    func importMedia(sourceID: UUID, inputs: [URL]) async throws -> String {
+        guard !isBusy else { throw FolderMediaImportError.changed }
+        isImportingMedia = true
+        defer { isImportingMedia = false }
+        let service = service
+        let result = try await Self.offMain { try service.importMedia(sourceID: sourceID, inputs: inputs) }
+        do {
+            try await Self.offMain { try service.enqueueReconcile(sourceIDs: [sourceID]) }
+            startCatalogReconcileRunnerIfNeeded()
+            return "已复制 \(result.count) 个媒体文件，正在更新来源索引。保存于 \(result.directory.lastPathComponent)。"
+        } catch {
+            return "已复制 \(result.count) 个媒体文件，索引刷新失败；请对原来源执行“立即重扫”，无需再次导入。保存于 \(result.directory.lastPathComponent)。"
+        }
     }
 
     func rescan() async {
@@ -13545,6 +13563,7 @@ struct LibraryWorkspaceView: View {
     @State private var showPhotosOriginalStorageClearConfirmation = false
     @State private var showJobActivityPanel = false
     @State private var showSelectedAssetDeleteConfirmation = false
+    @State private var mediaImportSource: LibrarySourceSummary?
     @State private var activeSheet: LibraryWorkspaceSheet?
     @State private var commandSearchText = ""
     @State private var gridColumnCount = 1
@@ -13613,6 +13632,9 @@ struct LibraryWorkspaceView: View {
             )
         ) { pending in
             SuggestionEnqueueConfirmationSheet(model: model, pending: pending)
+        }
+        .sheet(item: $mediaImportSource) { source in
+            SourceMediaImportSheet(source: source, model: model)
         }
         .sheet(isPresented: $showSelectedAssetDeleteConfirmation) {
             LibraryFastDeleteConfirmationSheet(
@@ -15505,6 +15527,12 @@ struct LibraryWorkspaceView: View {
             ? "浏览已导入 Mac 的照片、视频和相簿，无需连接手机；原件只读。"
             : sourceHelpText(source.state) + "；拖拽可调整来源顺序")
         .contextMenu {
+            if source.kind == .folder {
+                Button(source.isPhoneImport ? "从此 iPhone 继续导入…" : "添加媒体…") {
+                    mediaImportSource = source
+                }
+                .disabled(model.isBusy || source.state != .active)
+            }
             Button("在图库中查看") {
                 selection = .source(source.id)
             }
@@ -17037,6 +17065,14 @@ struct LibraryWorkspaceView: View {
                 "撤销审核操作",
                 detail: "撤销最近一次在审核队列中的接受或拒绝操作。"
             )
+        }
+
+        if let source = model.selectedMediaImportSource, source.kind == .folder {
+            Button { mediaImportSource = source } label: {
+                LibraryToolbarLabel(title: "添加媒体", systemImage: "plus.rectangle.on.folder", displayMode: toolbarDisplayModeSettings.displayMode)
+            }
+            .disabled(model.isBusy || source.state != .active)
+            .libraryToolbarHelp("添加媒体", detail: source.isPhoneImport ? "从手机继续导入到此来源，并查看连接与任务状态。" : "选择文件或文件夹，复制到当前来源后自动更新索引。")
         }
 
         Button {
