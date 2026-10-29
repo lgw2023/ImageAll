@@ -2,6 +2,44 @@ import AppKit
 import Darwin
 import CryptoKit
 
+// Preserve actionable errors across the helper's JSON response and the App UI.
+func runtimeError(_ message: String) -> NSError {
+    NSError(domain: "ImageAll.OpenMontageRuntime", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+func runtimeAccessError(_ error: Error) -> Error {
+    var current = error as NSError
+    for _ in 0..<8 {
+        if (current.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(current.code)) ||
+            (current.domain == NSCocoaErrorDomain && [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(current.code)) {
+            return runtimeError("无法访问制作运行时所在磁盘。请检查磁盘读写权限和系统隐私授权，然后重试。")
+        }
+        guard let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError else { break }
+        current = underlying
+    }
+    return error
+}
+
+func prepareRuntimeDirectory(_ directory: URL) throws {
+    let fm = FileManager.default
+    // An existing relocation link must never be replaced by a local installation.
+    if (try? fm.attributesOfItem(atPath: directory.path)[.type]) as? FileAttributeType == .typeSymbolicLink {
+        do { _ = try fm.contentsOfDirectory(atPath: directory.path) }
+        catch {
+            let mapped = runtimeAccessError(error) as NSError
+            if mapped.domain == "ImageAll.OpenMontageRuntime" { throw mapped }
+            let failure = error as NSError
+            if failure.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code) {
+                throw runtimeError("制作运行时所在磁盘未连接，或运行时目录已移动。请连接原磁盘并确认目录后重试；不会在系统盘重新安装。")
+            }
+            throw error
+        }
+    }
+    do { try fm.createDirectory(at: directory, withIntermediateDirectories: true) }
+    catch { throw runtimeAccessError(error) }
+}
+
 // Launch Services delivers a URL to the separate local helper, never a shell command.
 func verifyRuntime(_ installed: URL, resources: URL) throws {
     let data = try Data(contentsOf: resources.appendingPathComponent("runtime-integrity.json"))
@@ -12,8 +50,15 @@ func verifyRuntime(_ installed: URL, resources: URL) throws {
               file.resolvingSymlinksInPath().path.hasPrefix(installed.resolvingSymlinksInPath().path + "/") else {
             throw NSError(domain: "Unsafe runtime integrity path", code: 1)
         }
-        let digest = SHA256.hash(data: try Data(contentsOf: file)).map { String(format: "%02x", $0) }.joined()
-        guard digest == expected else { throw NSError(domain: "制作组件缓存校验失败，请重新安装完整 App；未启动任务", code: 2) }
+        let content: Data
+        do { content = try Data(contentsOf: file) }
+        catch {
+            let mapped = runtimeAccessError(error) as NSError
+            if mapped.domain == "ImageAll.OpenMontageRuntime" { throw mapped }
+            throw runtimeError("制作运行时文件缺失或无法读取，请恢复已校验的运行时或重新安装完整 App；未启动任务。")
+        }
+        let digest = SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
+        guard digest == expected else { throw runtimeError("制作运行时校验失败，请恢复已校验的运行时或重新安装完整 App；未启动任务。") }
     }
 }
 
@@ -40,7 +85,7 @@ do {
     let resources = Bundle.main.resourceURL!
     let version = try String(contentsOf: resources.appendingPathComponent("payload-version"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
     guard version.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { throw NSError(domain: "Invalid bundled engine", code: 1) }
-    try fm.createDirectory(at: runtimeParent, withIntermediateDirectories: true)
+    try prepareRuntimeDirectory(runtimeParent)
     let installed = runtimeParent.appendingPathComponent(version)
     if !fm.fileExists(atPath: installed.path) {
         let staging = runtimeParent.appendingPathComponent(".install-\(token)")

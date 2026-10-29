@@ -105,3 +105,27 @@ SSD1 已有的 `Owners: Disabled` 保持不变：源模拟器有 108 项 gid=501
 本轮证据：`/Volumes/SSD1/.codex-builds/StorageMigration-20261029/`，含 `recheck.log`、源/目标清单、`archive-recheck.json`、`cutover.json`、`xcode-destinations.log`、seed/verify 报告、`simulator-verified.png`、`cleanup.json`、`postcleanup-report.json`、`final-devices.json` 和 `STATUS.json`。10 月 28 日证据目录的 STATUS 同步指向本轮完成结果；失败和回滚日志仍保留。
 
 恢复归档仍为 10 月 28 日目录内的 `simulators-before.tar` 与 `runtime-before.tar`，恢复步骤见同目录 `RECOVERY.md`；两个系统盘旧目录均已清除，后续恢复应先在新目录解压并验证归档，不能再使用历史的旧目录重命名步骤，也不能覆盖迁移后产生的新数据。
+
+## 2026-10-29 维护优化
+
+用户授权继续处理迁移后的维护问题。限定为三项：恢复材料移出构建缓存、运行时访问失败的明确提示、按需轻量健康检查。不卸载 SSD1，不改变系统隐私/全卷权限，不增加常驻监控，不操作真实图库或 USB 任务。
+
+恢复证据的物理位置统一为 `/Volumes/SSD1/ImageAll-Backups/StorageMigration/`：原 10 月 28、29 日目录分别整体同卷移动到 `20261028/`、`20261029/`，旧路径保留兼容符号链接。历史记录保留原文字，新位置以此节及备份目录 README 为准。搬移保留目录 inode，两个归档 SHA-256 与原验收值一致；`relocation.json`、`archive-relocation-verification.json` 记录搬移及校验。归档仍与运行数据同盘，属于回滚材料，不代表异盘灾备。未获指定第二块备份盘，本轮不扩展到其他磁盘。
+
+启动器在运行时入口为符号链接时先检查目标可访问性，目标失效时保留链接且拒绝本地替代安装。帮助信息区分磁盘/目录缺失、访问权限不足、运行时文件缺失和内容校验失败；错误通过现有 helper JSON 传到设置界面，不改变任务提交或授权流程。首次正常安装到未迁移目录保持原行为。
+
+按需执行 `python3 scripts/storage/check_migration.py`：核对 SSD1 卷 UUID/挂载位置/可写状态、两个链接及目标的有效访问权限、当前 Xcode App 对应版本的 Python 可执行文件、默认设备集中的原设备存在性与可用性。任一挂载/入口异常即停止设备查询，避免错误入口触发空设备集初始化。输出 JSON，退出码 0/1 表示通过/异常；不自动修复、不读取照片、不启动或停止设备、不启动制作、不扫描全量文件。`simctl list` 可能唤起 CoreSimulator 服务。该轻量检查不替代内容校验或运行验收。
+
+本机基线存放在专用备份目录 `health-baseline.json`，机器身份不写入仓库。可用 `--baseline <文件>` 指定其他明确建立的基线；升级后新增设备不报错，原设备缺失/不可用报错；新 App 对应运行时尚未安装时提示异常，正常启动组件完成安装后复查。
+
+验收标准：恢复归档搬移后 SHA-256 不变；合成的目标缺失/权限不足/内容损坏均被真实 helper 拒绝并产生对应可操作提示；当前项目构建及正常合成制作回归通过；健康检查合成测试和本机检查通过。验收结果见本节后续完成记录及备份目录 `maintenance-20261029/`。
+
+### 维护优化完成记录
+
+- 当前项目普通 Debug 构建成功，`codesign --verify --deep --strict` 通过；未打包发布或手工替换安装 App，未启动生产 Photos 宿主。
+- `scripts/openmontage/check_launcher_storage.py` 通过实际 Launch Services 调用当前构建 helper：合成断链、权限拒绝、内容损坏三项全部通过；断链保留且没有替代安装，失败时没有启动执行器。该脚本不卸载实际磁盘。
+- 当前构建的正常合成制作、模板交换、同 PID 重复启动复用及离线结果复验通过；直接 XCTest 三项通过，执行器解析路径仍位于 SSD1，验收后已正常停止。
+- 健康检查四项合成测试通过：正常路径、错误卷身份、断链拒绝查询且不补目录、原设备缺失报告。本机检查通过：卷身份、两处链接、当前构建对应运行时及全部 12 个原设备均正常。
+- 完整记录位于 `/Volumes/SSD1/ImageAll-Backups/StorageMigration/maintenance-20261029/`；`mac-build.log`、`storage-errors.log`、`runtime-gate.log`、`health-tests.log`、`health.json` 分别记录上述证据。旧路径兼容链接可用，归档摘要未变。
+
+本项维护已闭合。后续在 Xcode/macOS 升级或出现运行异常时按需执行健康检查；正常情况下不增加定时扫描或重复完整验收。若要增加异盘灾备，应另选明确的备份位置。
