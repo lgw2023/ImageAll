@@ -3497,11 +3497,21 @@ private extension Array {
 
 extension ProductionLibraryWorkspaceService {
     func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        try FolderSourceMediaImportService(sourceRepository: sourceRepository,
+            bookmarkPort: FoundationSecurityScopedBookmarkAdapter()).importMedia(sourceID: sourceID, inputs: inputs)
+    }
+}
+
+struct FolderSourceMediaImportService {
+    let sourceRepository: GRDBFolderSourceAuthorizationRepository
+    let bookmarkPort: any SecurityScopedBookmarkPort
+
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
         guard case let .folder(source) = try sourceRepository.lookupSource(id: sourceID),
               source.state == .active, !(try sourceRepository.isManagedPhoneSource(sourceID)) else {
             throw FolderMediaImportError.invalidInput
         }
-        let access = FolderMutationAccessService(database: sourceRepository.database, bookmarkPort: FoundationSecurityScopedBookmarkAdapter())
+        let access = FolderMutationAccessService(database: sourceRepository.database, bookmarkPort: bookmarkPort)
         return try access.withReadableSourceRoot(sourceID: sourceID) { readable in
             try access.withWritableSourceRoot(sourceID: sourceID) { writable in
                 guard readable.standardizedFileURL.resolvingSymlinksInPath() == writable.standardizedFileURL.resolvingSymlinksInPath() else { throw FolderMediaImportError.changed }

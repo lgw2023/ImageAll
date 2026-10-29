@@ -26,3 +26,21 @@ swiftc ImageAll/Infrastructure/Media/ApprovedSourceMediaTypes.swift ImageAll/Inf
 ```
 
 下一门：用户在 Xcode 当前 App 中，以可丢弃来源完成“选择输入 → 复制 → 当前来源网格可见”的人工闭环，再在下一次自然新增手机导入中复核来源内状态。中断恢复、跨批次内容去重和精确字节进度延后，不扩展真实数据授权。强制退出或磁盘断开时可能留有未发布的隐藏暂存；本轮不自动清理历史暂存。
+
+## 2026-10-29 原生操作闭环补验
+
+用户授权继续完成上一节的可丢弃来源验收。通过独立 XCTest 原生宿主打开实际 `LibraryWorkspaceView`、实际添加媒体弹窗及系统文件选择器；在原来源选择合成 Input 文件夹，确认复制两张 PNG，关闭弹窗后原来源同时显示旧蓝图、新绿图和新红图。嵌套输入路径保留，成功按钮禁用，未再次提交。
+
+直接测试最终通过 2/2：
+- `testInteractiveSourceImportWhenRequested`：数据库和当前网格均为 3 项，全部为原 sourceID，旧 assetID 与旧文件字节保持，3 张实际派生缩略图均可解码；CUA 截图确认网格显示三种合成色块。
+- `testSourceImportRejectsDisabledAndManagedSources`：停用来源和受管手机归档拒绝普通复制，目标目录保持。
+
+为避免生产 Photos 宿主，测试使用真实复制授权校验服务、扫描 Handler、事务队列、查询与派生图服务，外围工作区依赖为既有测试替身。目标 security-scoped bookmark 由夹具适配器限定到唯一合成目录；不把这次结果当作沙盒授权、外盘拔插或真实 iPhone 传输验收。生产服务仅抽取出可注入书签端口的 `FolderSourceMediaImportService`，业务规则保持。
+
+初次界面测试因夹具缓存路径没有遵循 `Caches/ImageAll` 契约而失败，修正夹具并加入打开窗口前的缩略图预检后重跑通过；未放宽缓存安全检查。完整 `build-for-testing` 受到既有 `RemoteHTTPServerTests.swift:3096` 的 `secIdentity` Swift 并发编译错误阻塞；改用 Swift 6 直接编译所需 XCTest bundle，未修改该无关测试。
+
+隔离 App 构建、签名验证、定向测试及可重复命令见 `/Volumes/SSD1/.codex-builds/SourceMediaImportUI-20261029/REPORT.md`，最终运行是 `Run5`，失败记录保留用于审计。验收窗口已正常结束；没有启动日常生产 App、连接手机或访问真实 Photos。
+
+上一节“可丢弃来源网格可见”门禁已关闭。下一步建议在自然新增手机批次中验收来源内 iPhone 面板：保存位置一致、仅显示该来源的任务、完成后新增项仍在原来源；真实外盘授权/断卷另行验收，不为界面验证重复导入已有媒体。
+
+收尾：当前日常 Xcode Debug 产物已重新构建并通过严格签名验证；未启动生产 App。对应 `daily-build.log` 保存在本轮证据目录。

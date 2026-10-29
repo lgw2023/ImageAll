@@ -35,6 +35,8 @@ def main():
     parser.add_argument('--external', action='store_true', help='Open the exact synthetic movie with the system player, then return to this app foreground')
     parser.add_argument('--models', action='store_true', help='With --metadata: verify unavailable video model states without inference')
     parser.add_argument('--batch-review', action='store_true', help='With --gallery --review: accept both selected videos and undo')
+    parser.add_argument('--source-import', action='store_true', help='Verify source import using disposable folders and the real native gallery')
+    parser.add_argument('--test-bundle', type=Path, help='Optional focused direct XCTest bundle')
     args = parser.parse_args()
     if (args.cloud or args.external) and (args.cloud == args.external or any((args.slimming, args.metadata, args.feed, args.map, args.gallery, args.review, args.analysis, args.candidates, args.review_evidence, args.story_clip, args.story_workspace, args.with_audio, args.require_focus))):
         parser.error('--cloud and --external are standalone modes')
@@ -62,7 +64,7 @@ def main():
         parser.error('--batch-review requires --gallery --review')
     products, evidence = args.products.resolve(), args.evidence.resolve()
     host = products / 'ImageAll.app/Contents'
-    bundle = host / 'PlugIns/ImageAllTests.xctest'
+    bundle = args.test_bundle.resolve() if args.test_bundle else host / 'PlugIns/ImageAllTests.xctest'
     dylib = host / 'MacOS/ImageAll.debug.dylib'
     if not bundle.is_dir() or not dylib.is_file():
         parser.error('Build-for-testing products are missing')
@@ -153,6 +155,10 @@ def main():
         if args.cloud:
             environment['IMAGEALL_INTERACTIVE_CLOUD'] = '1'
         selector = 'ImageAllTests.LibraryVideoViewingTests/testInteractiveCloudOrExternalVideoWhenRequested'
+    if args.source_import:
+        environment.pop('IMAGEALL_INTERACTIVE_VIDEO_EVIDENCE', None)
+        environment['IMAGEALL_INTERACTIVE_SOURCE_IMPORT'] = str(evidence)
+        selector = 'ImageAllTests.LibraryWorkspaceModelTests/testInteractiveSourceImportWhenRequested'
     completion = 'Click Use Clip after entering the requested range and gain' if args.story_clip else f'Finish marker: {evidence / "finish"}'
     print(f'Synthetic viewer: {app}\n{completion}', flush=True)
     with (evidence / 'tests.log').open('w') as log:

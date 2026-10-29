@@ -10,6 +10,69 @@ import XCTest
 
 @MainActor
 final class LibraryWorkspaceModelTests: XCTestCase {
+    func testSourceImportRejectsDisabledAndManagedSources() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ImageAll-Import-Gates-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try SourceImportUIFixture(root: root)
+        let before = try FileManager.default.contentsOfDirectory(atPath: fixture.target.path).sorted()
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET state = 'disabled' WHERE id = ?", arguments: [fixture.sourceID.uuidString.lowercased()])
+        }
+        XCTAssertThrowsError(try fixture.importer.importMedia(sourceID: fixture.sourceID, inputs: [root.appendingPathComponent("Input")]))
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET state = 'active' WHERE id = ?", arguments: [fixture.sourceID.uuidString.lowercased()])
+            try db.execute(sql: "INSERT INTO phone_library_source(source_id, install_id, epoch, parent_path) VALUES (?, ?, ?, ?)",
+                arguments: [fixture.sourceID.uuidString.lowercased(), UUID().uuidString.lowercased(), UUID().uuidString.lowercased(), fixture.target.path])
+        }
+        XCTAssertThrowsError(try fixture.importer.importMedia(sourceID: fixture.sourceID, inputs: [root.appendingPathComponent("Input")]))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.target.path).sorted(), before)
+    }
+
+    func testInteractiveSourceImportWhenRequested() async throws {
+        guard let path = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_SOURCE_IMPORT"] else { throw XCTSkip("Opt-in synthetic source import") }
+        let evidence = URL(fileURLWithPath: path)
+        let fixture = try SourceImportUIFixture(root: evidence)
+        let initial = try fixture.page().items
+        XCTAssertEqual(initial.count, 1)
+        let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "可丢弃导入验收", state: .active)
+        let service = FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: initial,
+            initialItems: initial, startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.mapFixtureDatabase = fixture.database
+        service.sourceImportFixture = fixture
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        let initialThumbnail = try await service.loadThumbnail(assetID: initial[0].assetID)
+        XCTAssertNotNil(NSImage(data: initialThumbnail))
+        await model.start()
+        await model.selectSource(fixture.sourceID)
+        let host = NSHostingView(rootView: LibraryWorkspaceView(model: model, initialSelection: .source(fixture.sourceID))
+            .environmentObject(ToolbarDisplayModeSettingsModel()).frame(width: 1400, height: 900))
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1400, height: 900),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll Source Import — Synthetic Only"
+        window.contentView = host
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        let deadline = Date().addingTimeInterval(600)
+        while Date() < deadline, !FileManager.default.fileExists(atPath: evidence.appendingPathComponent("finish").path) {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        let items = try fixture.page().items
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(model.items.count, 3)
+        XCTAssertEqual(Set(items.map(\.sourceID)), [fixture.sourceID])
+        XCTAssertTrue(items.contains { $0.assetID == initial[0].assetID })
+        XCTAssertEqual(try Data(contentsOf: fixture.target.appendingPathComponent("existing.png")), fixture.existingBytes)
+        for item in items { let bytes = try await service.loadThumbnail(assetID: item.assetID); XCTAssertNotNil(NSImage(data: bytes)) }
+        try JSONSerialization.data(withJSONObject: ["catalogCount": items.count, "visibleCount": model.items.count,
+            "sameSource": true, "oldAssetPreserved": true, "decodedThumbnails": items.count], options: [.prettyPrinted, .sortedKeys])
+            .write(to: evidence.appendingPathComponent("result.json"))
+    }
+
     func testThumbnailMemoryCachePreservesCapacityVersionAndOrderingSemantics() {
         let ids = (0 ..< 5).map { _ in UUID() }
         var cache = LibraryThumbnailMemoryCache(capacity: 3)
@@ -17936,6 +17999,12 @@ private final class RecordingContextualTagFeedPort: ContextualTagFeedPort, @unch
 }
 
 final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendable {
+    var sourceImportFixture: SourceImportUIFixture?
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        guard let fixture = sourceImportFixture else { throw FolderMediaImportError.invalidInput }
+        return try fixture.importer.importMedia(sourceID: sourceID, inputs: inputs)
+    }
+
     // Set before starting the synthetic UI; only this fixture delegates to real catalog queries.
     var mapFixtureDatabase: CatalogDatabase?
     private var storedMapFixtureObservations: [[String: String]] = []
@@ -18736,6 +18805,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func enqueueReconcile(sourceIDs: [UUID]) throws {
+        if let fixture = sourceImportFixture { try fixture.enqueue(); return }
         guard !sourceIDs.isEmpty else { return }
         lock.withLock {
             storedEnqueueReconcileCalls.append(sourceIDs)
@@ -18770,7 +18840,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func hasPendingCatalogReconcileJobs() throws -> Bool {
-        lock.withLock { storedHasPendingCatalogReconcileJobs }
+        if let fixture = sourceImportFixture { return try fixture.queue.hasBlockingReconcileWork(nowMs: FolderReconcileTestSupport.baseTimeMs) }
+        return lock.withLock { storedHasPendingCatalogReconcileJobs }
     }
 
     func sourceIsReconcileClean(sourceID: UUID) throws -> Bool {
@@ -18786,6 +18857,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func runPendingReconcileJobs(sourceIDs: Set<UUID>?) throws {
+        if let fixture = sourceImportFixture { try fixture.scan(); return }
         if scanFails {
             throw FakeWorkspaceError.scanFailed
         }
@@ -19000,6 +19072,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func loadThumbnail(assetID: UUID) async throws -> Data {
+        if let fixture = sourceImportFixture { return try await fixture.images.loadOrGenerate(.init(assetID: assetID, variant: .gridRegular)).encodedBytes }
         let callCount = lock.withLock { () -> Int in
             storedThumbnailLoadCallCount += 1
             storedActiveThumbnailLoads += 1
@@ -19044,6 +19117,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func loadPreview(assetID: UUID) async throws -> Data {
+        if let fixture = sourceImportFixture { return try await fixture.images.loadOrGenerate(.init(assetID: assetID, variant: .preview)).encodedBytes }
         lock.withLock { storedPreviewLoadCallCount += 1 }
         if let previewError {
             throw previewError
@@ -20434,5 +20508,64 @@ private struct GallerySyntheticVideoProvider: LibraryVideoPlaybackProviding {
     let url: URL
     func prepareVideoPlayback(assetID: UUID) async throws -> LibraryVideoPlaybackResource {
         LibraryVideoPlaybackResource(url: url)
+    }
+}
+
+
+final class SourceImportUIFixture: @unchecked Sendable {
+    let sourceID = UUID()
+    let database: CatalogDatabase
+    let queue: GRDBJobQueue
+    let coordinator: JobExecutionCoordinator
+    let images: DerivedImageCacheService
+    let importer: FolderSourceMediaImportService
+    let target: URL
+    let existingBytes: Data
+
+    init(root: URL) throws {
+        target = root.appendingPathComponent("Target")
+        let input = root.appendingPathComponent("Input")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: input.appendingPathComponent("Nested"), withIntermediateDirectories: true)
+        func png(_ red: UInt8, _ green: UInt8, _ blue: UInt8) -> Data {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 320, pixelsHigh: 240,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 1280, bitsPerPixel: 32)!
+            for i in stride(from: 0, to: 320 * 240 * 4, by: 4) {
+                rep.bitmapData![i] = red; rep.bitmapData![i+1] = green; rep.bitmapData![i+2] = blue; rep.bitmapData![i+3] = 255
+            }
+            return rep.representation(using: .png, properties: [:])!
+        }
+        existingBytes = png(50, 100, 220)
+        try existingBytes.write(to: target.appendingPathComponent("existing.png"))
+        try png(220, 80, 50).write(to: input.appendingPathComponent("red.png"))
+        try png(50, 180, 90).write(to: input.appendingPathComponent("Nested/green.png"))
+        database = try CatalogDatabase.open(at: root.appendingPathComponent("catalog.sqlite"))
+        let bookmark = Data("synthetic-source-only".utf8)
+        let bookmarks = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: target])
+        let repository = GRDBFolderSourceAuthorizationRepository(database: database)
+        try repository.connectFolder(sourceID: sourceID, displayName: "可丢弃导入验收", bookmark: bookmark,
+            mutationBookmark: bookmark, jobID: UUID(), nowMs: FolderReconcileTestSupport.baseTimeMs)
+        queue = FolderReconcileTestSupport.makeQueue(database: database)
+        let access = FolderReconcileTestSupport.makeSourceAccess(database: database, bookmarkPort: bookmarks)
+        coordinator = FolderReconcileTestSupport.makeCoordinator(queue: queue, handler: FolderReconcileHandler(rootAccess: access))
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Caches/ImageAll"), withIntermediateDirectories: true)
+        images = DerivedImageCacheService(database: database, cachesDirectory: root.appendingPathComponent("Caches/ImageAll"),
+            sourceAccess: access, clock: FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs))
+        importer = FolderSourceMediaImportService(sourceRepository: repository, bookmarkPort: bookmarks)
+        try scan()
+    }
+    func enqueue() throws {
+        _ = try queue.enqueueOrReuseActive(FolderReconcileJobFactory.makeEnqueueCommand(jobID: UUID(), sourceID: sourceID,
+            notBeforeMs: FolderReconcileTestSupport.baseTimeMs))
+    }
+    func scan() throws {
+        while let result = try coordinator.claimAndExecuteOnce(.init(owner: "source-import-ui", leaseDurationMs: 60000,
+            allowedKinds: [FolderReconcileJobFactory.kind], allowedSourceIDs: [sourceID])) {
+            guard result.snapshot.state == .completed else { throw FolderMediaImportError.changed }
+        }
+    }
+    func page() throws -> AssetPageResult {
+        try GRDBAssetCatalogQueryRepository(database: database).fetchAssetPage(.init(filter: .init(), sort: .fileNameAscending, cursor: nil, limit: 50))
     }
 }
