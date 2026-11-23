@@ -6,7 +6,6 @@ import Foundation
 import ImageIO
 import ImageAllRemoteProtocol
 import Network
-import Security
 import UniformTypeIdentifiers
 import XCTest
 @testable import ImageAll
@@ -3071,9 +3070,7 @@ final class RemoteHTTPServerTests: XCTestCase {
         webAssetStore: RemoteWebCompanionAssetStore = RemoteWebCompanionAssetStore(),
         mediaResources: any RemoteMediaResourceProviding = UnavailableRemoteMediaResourceProvider(),
         originalAssetOpener: (any LibraryOriginalAssetOpening)? = nil,
-        hostID: UUID? = nil,
-        secIdentity: SecIdentity? = nil,
-        certificateFingerprint: String? = nil
+        hostID: UUID? = nil
     ) -> (RemoteHTTPServer, RemotePairingStore) {
         let store = pairingStore ?? makePairingStore(listenPort: Int(port))
         let facade = RemoteCatalogFacade(
@@ -3089,9 +3086,7 @@ final class RemoteHTTPServerTests: XCTestCase {
             idempotency: makeIdempotencyStore(),
             hostAppVersion: hostAppVersion,
             listenPort: Int(port),
-            hostID: hostID,
-            usesTLS: secIdentity != nil,
-            certificateFingerprintSHA256: certificateFingerprint
+            hostID: hostID
         )
         let server = RemoteHTTPServer(
             facade: facade,
@@ -3108,7 +3103,6 @@ final class RemoteHTTPServerTests: XCTestCase {
             mediaResources: mediaResources,
             originalAssetOpener: originalAssetOpener,
             webAssetStore: webAssetStore,
-            secIdentity: secIdentity,
             port: port,
             advertisementName: hostID == nil ? RemoteHTTPServer.defaultAdvertisementName() : "ImageAll USB task acceptance",
             hostID: hostID
