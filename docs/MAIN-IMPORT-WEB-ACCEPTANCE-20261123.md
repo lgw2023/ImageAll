@@ -21,6 +21,8 @@
 
 ## 下一次 iPhone 实机验收与后续范围
 
-等自然新增批次和该批明确授权。实机需从既有来源面板验证自动连接、持久交接后可拔线、Mac 断开手机后独立完成核验至收尾，以及新增项进入原来源且零重复。同批计时从首个资源开始上传至持久交接 ACK，交接后计至核验、入库、发布和暂存清理全部完成，后者须不超过前者。[ADR-121](ADR-121-POST-TRANSFER-TIME-BUDGET.md), [ADR-122](ADR-122-USB-AUTOMATIC-CONNECTION.md)
+项目所有者确认已有自然新增批次，并授权本批验收。从 Xcode 日常项目启动 `bac066e4`，确认 TLS Host 和本机 Web 监听已就绪，日常 Debug App 的内置 Web 清单与 main 相同。原 iPhone 来源在图库总览显示 3,727 项，侧栏显示离线。随后结束本次 App 运行。HDD2 尚未挂载，原 iPhone 尚未通过 USB 就绪，本批尚未发送。既有目标 `/Volumes/HDD2/2026-2` 需要项目所有者针对本批新增归档和本批暂存收尾的明确授权。[真实数据规则](LOCAL-TEST-DATA-SAFETY.md)
 
-Companion 后续按明确的用户流程逐项取用。来源信息恢复若扩展，先复核原件归档身份并只读重新授权。Mac 视频和 SSD1 迁移按实际回归或发布需求复验。自动化使用独立合成数据，日常生产 App、受保护图库、既有导入数据和历史记录未被打开或修改。[ADR-123](ADR-123-IPHONE-SOURCE-INFORMATION-BACKUP.md)
+实机需从既有来源面板验证自动连接、持久交接后可拔线、Mac 断开手机后独立完成核验至收尾，以及新增项进入原来源且零重复。同批计时从首个资源开始上传至持久交接 ACK，交接后计至核验、入库、发布和暂存清理全部完成，后者须不超过前者。[ADR-121](ADR-121-POST-TRANSFER-TIME-BUDGET.md), [ADR-122](ADR-122-USB-AUTOMATIC-CONNECTION.md)
+
+Companion 后续按明确的用户流程逐项取用。来源信息恢复若扩展，先复核原件归档身份并只读重新授权。Mac 视频和 SSD1 迁移按实际回归或发布需求复验。自动化使用独立合成数据。实机准备期间只观察日常界面的来源状态和聚合数量，HDD2 受保护数据未挂载。[ADR-123](ADR-123-IPHONE-SOURCE-INFORMATION-BACKUP.md)
