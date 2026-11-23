@@ -4045,7 +4045,7 @@ final class RemoteHTTPServerTests: XCTestCase {
             from: snapshotData
         )
         XCTAssertTrue(snapshot.isAvailable)
-        XCTAssertEqual(snapshot.maximumSampleCount, 500)
+        XCTAssertEqual(snapshot.maximumSampleCount, AppPersonalSampleSuggestionLimits.defaultSampleCount)
         XCTAssertEqual(snapshot.activities.first?.availableActions, [.cancel])
 
         var submitRequest = URLRequest(
@@ -7987,7 +7987,7 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(openedAssetIDs, [assetID])
     }
 
-    func testLoopbackWebPortServesTheSameCompanionWithoutChangingPrimaryPort() async throws {
+    func testLoopbackWebPortServesTheSameLegacyCompanionWithoutChangingPrimaryPort() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(
                 "RemoteHTTPServerTests-LoopbackWeb-\(UUID().uuidString)",
@@ -8031,7 +8031,7 @@ final class RemoteHTTPServerTests: XCTestCase {
 
         for port in [primaryPort, localWebPort] {
             let (data, response) = try await URLSession.shared.data(
-                from: URL(string: "http://127.0.0.1:\(port)/")!
+                from: URL(string: "http://127.0.0.1:\(port)/legacy/")!
             )
             XCTAssertEqual(
                 try XCTUnwrap(response as? HTTPURLResponse).statusCode,
