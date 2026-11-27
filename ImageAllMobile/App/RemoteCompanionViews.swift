@@ -289,6 +289,7 @@ struct RemoteCompanionRootView: View {
                 }
             }
         }
+        .buttonStyle(.bordered)
         .onAppear { model.startBrowsing() }
         .onDisappear {
             if !model.isConnected {
@@ -477,6 +478,7 @@ private struct RemoteTagSuggestionsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .buttonStyle(.bordered)
         .navigationTitle("按标签建议")
         .navigationDestination(isPresented: $showsReview) { RemoteReviewQueueView(model: model).navigationTitle("审核") }
         .onChange(of: mediaKind) { _, _ in tagID = nil; sourceIDs = []; pendingRequest = nil; message = nil }
@@ -667,6 +669,7 @@ private struct RemoteTrainingView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .buttonStyle(.bordered)
         .navigationTitle("训练")
         .onChange(of: mediaKind) { _, _ in
             tagIDs = []; sourceIDs = []; pendingRequest = nil; message = nil
@@ -878,6 +881,7 @@ private struct RemoteHostDashboardView: View {
                 }
             }
         }
+        .buttonStyle(.bordered)
         .refreshable { await model.reloadHostStatus() }
         .task { await model.reloadHostStatus() }
         .safeAreaInset(edge: .bottom) {
@@ -990,6 +994,7 @@ private struct RemoteSelectedSuggestionsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .buttonStyle(.bordered)
             .navigationTitle("所选项目建议")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("关闭") { dismiss() } } }
         }
@@ -1048,6 +1053,23 @@ private struct RemoteSelectedSuggestionsView: View {
         case .failed: "失败"
         case .cancelled: "已取消"
         }
+    }
+}
+
+/// Filter names can be wider than the screen, particularly at accessibility sizes.
+private struct RemoteFilterBar<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8, content: content)
+                .buttonStyle(.bordered)
+                .font(.subheadline)
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(.bar)
     }
 }
 
@@ -1144,7 +1166,7 @@ private struct RemoteLibraryView: View {
     }
 
     private var libraryToolbar: some View {
-        HStack(spacing: 12) {
+        RemoteFilterBar {
             Menu {
                 Button("全部来源") {
                     model.librarySourceID = nil
@@ -1207,8 +1229,6 @@ private struct RemoteLibraryView: View {
             }
             .accessibilityLabel("图库密度：\(gridDensity.title)")
 
-            Spacer(minLength: 0)
-
             Button(model.isLibrarySelectionMode ? "完成" : "选择") {
                 if model.isLibrarySelectionMode {
                     model.finishLibrarySelection()
@@ -1217,10 +1237,6 @@ private struct RemoteLibraryView: View {
                 }
             }
         }
-        .font(.subheadline)
-        .padding(.horizontal)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 
     private var librarySelectionBar: some View {
@@ -1290,6 +1306,7 @@ private struct RemoteLibraryView: View {
             .padding(.horizontal, -16)
             .padding(.vertical, -10)
         }
+        .buttonStyle(.bordered)
         .padding(.horizontal)
         .padding(.top, 8)
         .background(.bar)
@@ -1487,7 +1504,7 @@ private struct RemoteBatchTagWorkbench: View {
                 Button("清除", role: .destructive) { model.clearLibrarySelection() }
             }
             .font(.subheadline.weight(.medium))
-            .buttonStyle(.borderless)
+            .buttonStyle(.bordered)
 
             if !model.canSendCommands {
                 Label("当前不是实时连接，可查看旧聚合，但标签写入已锁定。", systemImage: "lock.fill")
@@ -1526,7 +1543,7 @@ private struct RemoteBatchTagWorkbench: View {
                 )
                 .accessibilityIdentifier("batch-tag-undo")
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.bordered)
         } header: {
             Text("已选 \(model.selectedAssetIDs.count) 项")
         } footer: {
@@ -1747,6 +1764,7 @@ private struct RemoteLibraryFilterSheet: View {
                     }
                 }
             }
+            .buttonStyle(.bordered)
             .navigationTitle("图库筛选")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2660,7 +2678,7 @@ private struct RemoteReviewFilterBar: View {
     let showsTagPicker: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
+        RemoteFilterBar {
             Menu {
                 Button("全部来源") {
                     model.reviewSourceID = nil
@@ -2713,13 +2731,7 @@ private struct RemoteReviewFilterBar: View {
                     systemImage: model.reviewMediaKind == .image ? "photo" : "video"
                 )
             }
-
-            Spacer(minLength: 0)
         }
-        .font(.subheadline)
-        .padding(.horizontal)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 
     private var selectedSourceTitle: String {
@@ -2869,6 +2881,7 @@ private struct RemoteAssetPreviewView: View {
                 }
                 .background(.bar)
             }
+            .buttonStyle(.bordered)
             .navigationTitle(currentTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -4476,8 +4489,9 @@ struct USBPhoneConnectionSection: View {
                 if let consent = model.usbReauthorization {
                     Text("这台 Mac 拒绝了旧凭据。请与 Mac“设置 → 设备与导入”中的身份核对，再确认重新配对。")
                         .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button("重新配对这台 Mac") { Task { await model.reauthorizeUSB(confirming: consent) } }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button("重新配对这台 Mac", systemImage: "checkmark.shield") { Task { await model.reauthorizeUSB(confirming: consent) } }
+                            .buttonStyle(.borderedProminent)
                         Button("取消") { model.dismissUSBReauthorization() }
                     }
                     .disabled(model.isBusy)
@@ -4490,34 +4504,38 @@ struct USBPhoneConnectionSection: View {
                         Text("请与 Mac“设置 → 设备与导入”中的身份核对。重新配对保留已选照片及本地整理信息，旧 Mac 需另行配对才能连接。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    HStack {
+                    VStack(alignment: .leading, spacing: 8) {
                         if model.usbPairingConflict != nil {
-                            Button("重新配对此 Mac…") {
+                            Button("重新配对此 Mac…", systemImage: "arrow.triangle.2.circlepath") {
                                 replacementConsent = .init(offer: offer, transportID: model.transportGeneration)
                                 isReplacementPresented = true
                             }
                         } else {
-                            Button("确认通过 USB 连接此 Mac") { model.approveUSB() }
+                            Button("确认通过 USB 连接此 Mac", systemImage: "checkmark.shield") { model.approveUSB() }
+                                .buttonStyle(.borderedProminent)
                         }
                         Button("拒绝") { model.rejectUSB() }
                     }
                 }
             } else if !model.usbSelected {
-                Button("开启 USB 有线连接") { model.enableUSB() }
+                Button("开启 USB 有线连接", systemImage: "cable.connector") { model.enableUSB() }
+                    .buttonStyle(.borderedProminent)
             } else {
                 if model.isConnected {
-                    Button("暂停 USB 自动连接") { model.rejectUSB() }
+                    Button("暂停 USB 自动连接", systemImage: "pause.circle") { model.rejectUSB() }
                 } else {
-                    Button("恢复自动连接") { model.enableUSB() }
+                    Button("恢复自动连接", systemImage: "arrow.clockwise") { model.enableUSB() }
+                        .buttonStyle(.borderedProminent)
                 }
-                Button("改用网络连接") { model.useNetworkConnection() }
+                Button("改用网络连接", systemImage: "wifi") { model.useNetworkConnection() }
             }
             Text("插线并打开双端 ImageAll，已配对 Mac 自动连接。首次连接需确认身份；连接后仍由你开始导入。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         // A Form row can activate every automatic-style button in the row.
         // Each action here must respond only to its own hit target.
-        .buttonStyle(.borderless)
+        .buttonStyle(.bordered)
+        .controlSize(.large)
         .alert("清除旧配对并连接此 Mac？", isPresented: $isReplacementPresented, presenting: replacementConsent) { consent in
             Button("清除旧配对并连接") {
                 model.replaceUSBPairing(confirming: consent)

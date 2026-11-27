@@ -2,6 +2,25 @@ import SwiftUI
 import Photos
 import UIKit
 
+/// A full-width action label for the import flow. The surrounding native button
+/// or navigation link supplies its background, pressed state and accessibility.
+struct MobileActionLabel: View {
+    let title: String
+    let systemImage: String
+
+    var body: some View {
+        Label {
+            Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: systemImage).accessibilityHidden(true)
+        }
+        .labelStyle(.titleAndIcon)
+        .font(.body.weight(.semibold))
+        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
 enum LocalShareSheet: String, Identifiable {
     case selection, connection, newContent, more, advanced, macNextStep
     var id: String { rawValue }
@@ -68,8 +87,9 @@ struct LocalShareDashboard<Options: View>: View {
             if canPrepareNewContent {
                 Section {
                     Button { open(.newContent) } label: {
-                        Label("导入新增内容", systemImage: "plus.circle.fill").font(.headline)
+                        MobileActionLabel(title: "导入新增内容", systemImage: "plus.circle")
                     }
+                    .buttonStyle(.bordered)
                     .disabled(busy).accessibilityIdentifier("share.newContent")
                     Text("预览上次任务范围之外的照片与视频，确认数量后再发送。")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -104,7 +124,8 @@ struct LocalShareDashboard<Options: View>: View {
                         if !dynamicTypeSize.isAccessibilitySize { Image(systemName: "chevron.right").foregroundStyle(.tertiary) }
                     }
                     .padding(.vertical, 4)
-                }.buttonStyle(.borderless).accessibilityIdentifier("share.selection")
+                }.buttonStyle(.bordered).buttonBorderShape(.roundedRectangle(radius: 12))
+                    .accessibilityIdentifier("share.selection")
             }
             Section("目标 Mac") {
                 Button { open(.connection) } label: {
@@ -117,7 +138,8 @@ struct LocalShareDashboard<Options: View>: View {
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right").foregroundStyle(.tertiary)
                     }
-                }.buttonStyle(.borderless).accessibilityIdentifier("share.connection")
+                }.buttonStyle(.bordered).buttonBorderShape(.roundedRectangle(radius: 12))
+                    .accessibilityIdentifier("share.connection")
             }
             Section("当前任务") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -136,10 +158,11 @@ struct LocalShareDashboard<Options: View>: View {
                     }
                     if conflictCount > 0 {
                         Button("处理 \(conflictCount) 项整理信息冲突") { open(.more) }.disabled(busy)
+                            .buttonStyle(.bordered)
                     }
                 }.padding(.vertical, 3)
             }.accessibilityIdentifier("share.task")
-            options()
+            options().buttonStyle(.bordered)
             Section {} footer: {
                 Text("照片与整理信息同批发送。手机原件保留，不下载 iCloud 原件。")
             }
@@ -209,13 +232,14 @@ struct LocalShareItem: Identifiable {
     var fixtureIndex: Int? = nil
 }
 
-struct LocalShareSelectionPage<AddContent: View>: View {
+struct LocalShareSelectionPage<AddContent: View, Recovery: View>: View {
     @Environment(\.dismiss) private var dismiss
     let items: [LocalShareItem]
     let locked: Bool
     let remove: (Set<UUID>) async -> Int
     var checkUnavailable: (() async throws -> Set<UUID>)? = nil
     @ViewBuilder let addContent: () -> AddContent
+    @ViewBuilder let recoveryActions: () -> Recovery
     @State private var selected = Set<UUID>()
     @State private var removing = false
     @State private var message: String?
@@ -234,15 +258,24 @@ struct LocalShareSelectionPage<AddContent: View>: View {
                         Label("任务执行中，可预览。暂停后才能更改选片。", systemImage: "lock.fill")
                             .font(.footnote).foregroundStyle(.secondary)
                     } else if !selecting {
-                        addContent()
-                        if checkUnavailable != nil, !items.isEmpty {
-                            Button(checking ? "正在核对…" : "刷新已选内容") {
-                                Task { await refreshSelection() }
-                            }.disabled(checking || removing)
+                        NavigationLink(destination: addContent) {
+                            MobileActionLabel(title: "预览并添加照片或视频", systemImage: "photo.badge.plus")
                         }
+                        .buttonStyle(.borderedProminent)
+                        if checkUnavailable != nil, !items.isEmpty {
+                            Button {
+                                Task { await refreshSelection() }
+                            } label: {
+                                MobileActionLabel(title: checking ? "正在核对…" : "刷新已选内容", systemImage: "arrow.clockwise")
+                            }.disabled(checking || removing)
+                            .buttonStyle(.bordered)
+                        }
+                        recoveryActions().buttonStyle(.bordered)
                     }
                     if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
-                }.padding(.horizontal)
+                }
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .padding(.horizontal)
                 if items.isEmpty {
                     ContentUnavailableView("还没有待分享内容", systemImage: "photo.on.rectangle",
                                            description: Text("先添加照片与视频，再返回待分享发起导入。"))
@@ -286,8 +319,8 @@ struct LocalShareSelectionPage<AddContent: View>: View {
             if selecting && !locked {
                 VStack(spacing: 8) {
                     Text("已选择 \(selected.count) 项").font(.subheadline.bold())
-                    Button(removing ? "正在移出…" : "移出待分享") { confirmsRemoval = true }
-                        .buttonStyle(.bordered).buttonBorderShape(.capsule).disabled(removing || selected.isEmpty)
+                    Button(removing ? "正在移出…" : "移出待分享", systemImage: "minus.circle") { confirmsRemoval = true }
+                        .buttonStyle(.bordered).controlSize(.large).disabled(removing || selected.isEmpty)
                 }.frame(maxWidth: .infinity).padding().background(.bar)
             }
         }
@@ -506,7 +539,11 @@ struct LocalShareUIProbeView: View {
                                     let count = items.filter { ids.contains($0.id) }.count
                                     items.removeAll { ids.contains($0.id) }
                                     return count
-                                }) { Text("仅合成数据，不读取照片或连接 Mac。") }
+                                }, checkUnavailable: {
+                                    Set(items.filter { $0.fixtureIndex == nil }.map(\.id))
+                                }) {
+                                    Text("合成预览，不读取照片或创建任务。")
+                                } recoveryActions: { EmptyView() }
                             case .macNextStep: LocalShareMacNextStep()
                             case .newContent: Text("合成预览，不读取照片或创建任务。")
                             default: Text("合成入口：\(page.title)。关闭弹层后任务状态保留。")

@@ -1932,16 +1932,19 @@ struct LocalLibraryView: View {
                 } description: {
                     Text("授权后可离线整理本机照片。连接 Mac 不会自动分享照片或整理信息。")
                 } actions: {
-                    Button("选择照片访问权限") { Task { await model.requestAccess() } }
+                    Button("选择照片访问权限", systemImage: "photo.on.rectangle") { Task { await model.requestAccess() } }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
                 }
             case .denied, .restricted:
-                ContentUnavailableView(
-                    "无法访问此 iPhone 的照片",
-                    systemImage: "lock.shield",
-                    description: Text("可在系统设置中更改权限。已有本地标签和集合会保留。")
-                )
-                Button("打开照片权限设置") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                ContentUnavailableView {
+                    Label("无法访问此 iPhone 的照片", systemImage: "lock.shield")
+                } description: {
+                    Text("可在系统设置中更改权限。已有本地标签和集合会保留。")
+                } actions: {
+                    Button("打开照片权限设置", systemImage: "gearshape") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    }
+                    .buttonStyle(.bordered).controlSize(.large)
                 }
             case .authorized, .limited:
                 libraryContent
@@ -2053,6 +2056,7 @@ struct LocalLibraryView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
+        .buttonStyle(.bordered)
         .navigationTitle("整理")
     }
 
@@ -2106,6 +2110,7 @@ private struct LocalLibraryBackupView: View {
             }
             if let failure { Text(failure).foregroundStyle(.red) }
         }
+        .buttonStyle(.bordered)
         .navigationTitle("备份本机整理库")
     }
 }
@@ -2142,7 +2147,7 @@ private struct LocalBulkShareView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section {
-                Button(busy ? "正在核对…" : "预览已授权范围") {
+                Button {
                     preview = nil
                     busy = true
                     work = Task {
@@ -2150,7 +2155,10 @@ private struct LocalBulkShareView: View {
                         do { preview = try await (newBatch ? model.prepareNewBatchPreview() : model.prepareBulkSharePreview()); message = nil }
                         catch { message = "预览未完成或范围已变化，请刷新后重试。" }
                     }
+                } label: {
+                    MobileActionLabel(title: busy ? "正在核对…" : "预览已授权范围", systemImage: "eye")
                 }
+                .buttonStyle(.bordered)
                 .disabled(busy)
                 if let preview {
                     LabeledContent("照片", value: "\(preview.photoCount)")
@@ -2159,7 +2167,7 @@ private struct LocalBulkShareView: View {
                         Text("暂无新增内容。之前的任务和选择保持不变，可返回 Mac 浏览已导入照片。")
                             .foregroundStyle(.secondary)
                     }
-                    Button("确认将这 \(preview.totalCount) 项加入待分享") {
+                    Button {
                         busy = true
                         work = Task {
                             defer { busy = false; self.preview = nil }
@@ -2175,12 +2183,16 @@ private struct LocalBulkShareView: View {
                                     : "准备未完成，请重新预览并核对待分享数量；尚未开始传输。"
                             }
                         }
+                    } label: {
+                        MobileActionLabel(title: "确认将这 \(preview.totalCount) 项加入待分享", systemImage: "checkmark.circle")
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(busy || preview.totalCount == 0)
                 }
                 if let message { Text(message) }
             }
         }
+        .buttonBorderShape(.roundedRectangle(radius: 12))
         .navigationTitle(newBatch ? "导入新增内容" : "批量准备分享范围")
         .onDisappear {
             work?.cancel()
@@ -2227,6 +2239,7 @@ private struct LocalPrivateCollectionRenameView: View {
                 .font(.footnote)
             if let failure { Text(failure).foregroundStyle(.red) }
         }
+        .buttonStyle(.bordered)
         .navigationTitle("本机集合改名")
     }
 }
@@ -2282,6 +2295,7 @@ private struct LocalCollectionRenameView: View {
                 if let message { Text(message) }
             }
         }
+        .buttonStyle(.bordered)
         .navigationTitle("共享集合改名")
         .alert("停止重试这次改名？", isPresented: $confirmsAbandon) {
             Button("停止重试", role: .destructive) {
@@ -2444,11 +2458,18 @@ private struct LocalShareScopeView: View {
                         LocalShareSelectionPage(items: selectionItems, locked: workBusy,
                             remove: { await model.removeSharedSelections($0) },
                             checkUnavailable: { try await model.unavailableSharedSelectionIDs() }) {
-                            NavigationLink("预览并批量加入已授权照片／视频") { LocalBulkShareView(model: model) }
+                            LocalBulkShareView(model: model)
+                        } recoveryActions: {
                             if !selectionMatches, model.shareTask.phase == .paused || model.shareTask.phase == .failed {
-                                Button("恢复本次任务的选择与选项") { Task { await model.restoreShareTaskSelection() } }
+                                Button {
+                                    Task { await model.restoreShareTaskSelection() }
+                                } label: {
+                                    MobileActionLabel(title: "恢复本次任务的选择与选项", systemImage: "arrow.uturn.backward")
+                                }
                                 if model.canReplaceUnsentShareTask, !model.sharedSelections.isEmpty {
-                                    Button("按当前选择开始新批次…") { confirmsUnsentReplacement = true }
+                                    Button { confirmsUnsentReplacement = true } label: {
+                                        MobileActionLabel(title: "按当前选择开始新批次…", systemImage: "plus.rectangle.on.rectangle")
+                                    }
                                 }
                             }
                         }
@@ -2494,14 +2515,15 @@ private struct LocalShareScopeView: View {
                                 NavigationLink("重命名共享集合") { LocalCollectionRenameView(model: model, remote: remoteModel) }
                                     .disabled(workBusy)
                             }
-                        }
+                        }.buttonStyle(.bordered)
                     case .advanced:
-                        List { advancedSection }
+                        List { advancedSection }.buttonStyle(.bordered)
                     case .macNextStep:
                         VStack {
                             Text(presentation.title).font(.headline)
                             Text(presentation.message).font(.callout)
-                            Button("刷新 Mac 状态") { Task { await model.refreshMacImportStatus(remoteModel) } }
+                            Button("刷新 Mac 状态", systemImage: "arrow.clockwise") { Task { await model.refreshMacImportStatus(remoteModel) } }
+                                .buttonStyle(.bordered).controlSize(.large)
                             if let message = model.macImportStatusMessage { Text(message).font(.footnote) }
                             LocalShareMacNextStep(isBrowsable: remoteModel.isConnected
                                 && model.shareTaskHostID == remoteModel.savedPairingHostID
@@ -2649,7 +2671,7 @@ private struct LocalShareScopeView: View {
                                             }
                                         }
                                     }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.bordered)
                                 } else {
                                     Text("集合身份需要先对账；当前保留本机意图。")
                                         .font(.footnote)
@@ -2698,7 +2720,7 @@ private struct LocalShareScopeView: View {
                                             }
                                         }
                                     }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.bordered)
                                     Text("采用 Mac 目标只更新 ImageAll；来源系统收藏需在照片详情中另行写回。")
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
@@ -2733,7 +2755,7 @@ private struct LocalShareScopeView: View {
                                             }
                                         }
                                     }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.bordered)
                                 } else {
                                     Text(operation.conflictReason == nil
                                          ? "Mac 未提供冲突类型；更新 Mac 后再对账。"
@@ -4602,7 +4624,7 @@ private struct LocalAssetDetailView: View {
                                     isEditingTags = false
                                 }
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.bordered)
                             .disabled(isEditingTags)
                             .accessibilityLabel("撤销标签“\(tag.name)”的上次修改")
                         }
@@ -4637,7 +4659,7 @@ private struct LocalAssetDetailView: View {
                                     isEditingCollections = false
                                 }
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.bordered)
                             .disabled(isEditingCollections)
                             .accessibilityLabel("撤销集合“\(collection.name)”的上次成员修改")
                         }
@@ -4660,6 +4682,7 @@ private struct LocalAssetDetailView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
+        .buttonStyle(.bordered)
         .navigationTitle("本机照片")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showsPreview) {
