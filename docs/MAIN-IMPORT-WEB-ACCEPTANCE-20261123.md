@@ -61,3 +61,5 @@ Companion 后续按明确的用户流程逐项取用。来源信息恢复若扩�
 ## 2026-11-27 main 构建复验
 
 从 `442d4a56` 以 Xcode 26.6 对 Mac 日常项目复跑签名 Debug `build` 和 `build-for-testing`，两次产物均通过严格签名校验。直接运行测试 bundle，来源相关 9 项、Host 84 项全部通过。当前 App 包的 Web 清单及 39 项清单资产与 `main` 和已通过浏览器验收的独立 Web 构建逐字节相同。独立工作树的 Git 状态及构建前记录的 110 个路径再次核对一致。结果见 `MainImportWeb-20261123.mIae7H/CurrentMain-20261127.yiTloe`。
+
+另从正在运行的日常 Xcode App 的本机监听请求 `/web-v2/`、`/web-v2/gallery`、`/web-v2/review` 及清单中的全部 39 项静态资源，均返回 200，响应与 App 包内和 `main` 中的资源逐字节一致。此轮只请求静态网页，视频与照片的交互验收使用前述隔离数据。结果见同目录下的 `daily-app-web-http.json`。
