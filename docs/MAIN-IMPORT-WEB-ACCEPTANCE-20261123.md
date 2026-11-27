@@ -72,6 +72,8 @@
 
 用同一 Mac 导入工作器和独立 SSD1 合成数据再验两项、1,114,112 字节。停止测试传输服务后，Mac 完成发布和暂存清理。该测试的传输和断开后测得区间分别为 0.161 秒和 0.106 秒，512 MiB 保护未触发。`ImageAllRemoteClient` 87 项测试和 iOS 设备 Debug 构建通过，设备构建关闭签名，新计时尚待实机部署后测量。Mac 签名 Debug `build` 和 `build-for-testing` 通过，直接 XCTest bundle 的 9 项来源回归和 84 项 Host 回归全部通过。证据位于 `MainImportWeb-20261123.mIae7H/Phone/ShortTransferTiming-20261127.s2gc57ed`。
 
+原 iPhone 拔线后，Xcode 拒绝在通用设备构建中把已受信任的自动描述文件指定为手动签名。将 `07c07903` 的 Xcode 设备构建复制到独立目录，使用之前已实机验证的描述文件、证书和签名权限对该副本签名。App 和调试二进制通过签名核验，描述文件确认包含原 iPhone，有效至 12 月 4 日 10:22（北京时间）。包内确认含新计时字段。此副本已备好，待原设备接入并获授权后原位安装。签名准备记录为 `MainImportWeb-20261123.mIae7H/Phone/SignedShortTransfer-20261127.38655jso/staged-device-verification.json`。
+
 Companion 后续按明确的用户流程逐项取用。来源信息恢复若扩展，先复核原件归档身份并只读重新授权。Mac 视频和 SSD1 迁移按实际回归或发布需求复验。自动化测试使用独立合成数据。11 月 23 日的实机准备只观察了日常界面的来源状态和聚合数量，当时 HDD2 未挂载。[ADR-123](ADR-123-IPHONE-SOURCE-INFORMATION-BACKUP.md)
 
 ## 2026-11-27 main 构建复验
