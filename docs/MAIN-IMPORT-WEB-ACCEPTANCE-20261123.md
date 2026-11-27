@@ -103,3 +103,9 @@ macOS 普通 Debug 和 `build-for-testing` 成功，签名校验通过。原 iPh
 修复提交 `51f9eb34`，包含既有的续期恢复 `017d7ffd`。同一 Mac 通过已固定证书的 USB 通道拒绝旧凭据时，iPhone 显示该 Mac ID 和证书指纹，提供「重新配对这台 Mac」。本机旧凭据保留到新会话经身份校验并成功写入 Keychain。该操作只在用户确认后开始，保留原 Mac 设备记录和既有导入任务。[ADR-122](ADR-122-USB-AUTOMATIC-CONNECTION.md)
 
 隔离 iOS 模拟器用本机合成 TLS Host 和真实 USB 回环协议运行 Companion 连接模型。验证明确拒绝后显示同一 Mac 确认状态、取消与旧确认均保留原凭据、Mac 拒绝配对请求时保留原凭据和设备 ID、确认后写入经过核验的新配对并以新会话访问 Host。证据 `MainImportWeb-20261123.mIae7H/Phone/SameMacReauthorization-20261127.Xm2RRLNH`。Mac 签名 Debug 与 `build-for-testing` 通过，客户端 SwiftPM 89 项、直接 XCTest 的 HTTP Host 84 项及来源导入 9 项通过。原 iPhone 的签名构建保持相同 App 标识、权限和包含该设备的描述文件。签名新版待启用，三张实际新增仍待发送和验收。
+
+### 双端实机启用 `51f9eb34`
+
+用户确认后，将签名包原位安装到原 iPhone。从同一安装位置启动后核对 5 份归档任务、2 条收尾记录、已完成选择清单和当前任务的内容。安装完成、启动前逐字节一致。启动后仅当前空闲任务重新编码，内容一致。安装前上次两项任务已被旧版归档，完成清单增加对应两项，Mac 原来源仍为 4,023 项，发布与既有媒体映射摘要一致。
+
+从日常 Xcode 项目构建并运行新版。旧 Xcode 调试器退出后，通过 App 退出命令关闭原进程。新进程加载配对续期实现、启动本机 Host，实际 TLS 证书与原 iPhone 保留的 Mac 身份一致。USB 通道已自动建立，待用户在 iPhone 核对并确认配对。记录目录为 `MainImportWeb-20261123.mIae7H/Phone/ThreePhotos-Live-20261127.RMSxOtW0`。配对确认和发送前，三张新增的接收观测无事件。
