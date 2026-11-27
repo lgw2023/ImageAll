@@ -4466,31 +4466,41 @@ struct USBPhoneConnectionSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(model.usbStatus, systemImage: "cable.connector").font(.footnote)
-            if let offer = model.usbPendingOffer {
+            if let offer = model.usbReauthorization?.offer ?? model.usbPendingOffer {
                 Text("请求连接：\(offer.hostDisplayName)")
                 Text("Mac ID：\(offer.hostID.uuidString)").font(.caption).textSelection(.enabled)
                 Text("证书指纹：\(offer.certificateFingerprintSHA256)")
                     .font(.caption).textSelection(.enabled)
                 Text("请在 \(Date(timeIntervalSince1970: Double(offer.expiresAtMs) / 1000).formatted(date: .omitted, time: .standard)) 前确认；过期后在 Mac 重新发起连接。")
                     .font(.caption).foregroundStyle(.secondary)
-                if model.usbPairingConflict != nil {
-                    Text("旧配对 Mac ID：\(model.savedPairingHostID)")
-                        .font(.caption).textSelection(.enabled)
-                    Text("旧配对指纹：\(model.savedPairingFingerprint)")
-                        .font(.caption).textSelection(.enabled)
-                    Text("请与 Mac“设置 → 设备与导入”中的身份核对。重新配对保留已选照片及本地整理信息，旧 Mac 需另行配对才能连接。")
+                if let consent = model.usbReauthorization {
+                    Text("这台 Mac 拒绝了旧凭据。请与 Mac“设置 → 设备与导入”中的身份核对，再确认重新配对。")
                         .font(.caption).foregroundStyle(.secondary)
-                }
-                HStack {
-                    if model.usbPairingConflict != nil {
-                        Button("重新配对此 Mac…") {
-                            replacementConsent = .init(offer: offer, transportID: model.transportGeneration)
-                            isReplacementPresented = true
-                        }
-                    } else {
-                        Button("确认通过 USB 连接此 Mac") { model.approveUSB() }
+                    HStack {
+                        Button("重新配对这台 Mac") { Task { await model.reauthorizeUSB(confirming: consent) } }
+                        Button("取消") { model.dismissUSBReauthorization() }
                     }
-                    Button("拒绝") { model.rejectUSB() }
+                    .disabled(model.isBusy)
+                } else {
+                    if model.usbPairingConflict != nil {
+                        Text("旧配对 Mac ID：\(model.savedPairingHostID)")
+                            .font(.caption).textSelection(.enabled)
+                        Text("旧配对指纹：\(model.savedPairingFingerprint)")
+                            .font(.caption).textSelection(.enabled)
+                        Text("请与 Mac“设置 → 设备与导入”中的身份核对。重新配对保留已选照片及本地整理信息，旧 Mac 需另行配对才能连接。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        if model.usbPairingConflict != nil {
+                            Button("重新配对此 Mac…") {
+                                replacementConsent = .init(offer: offer, transportID: model.transportGeneration)
+                                isReplacementPresented = true
+                            }
+                        } else {
+                            Button("确认通过 USB 连接此 Mac") { model.approveUSB() }
+                        }
+                        Button("拒绝") { model.rejectUSB() }
+                    }
                 }
             } else if !model.usbSelected {
                 Button("开启 USB 有线连接") { model.enableUSB() }

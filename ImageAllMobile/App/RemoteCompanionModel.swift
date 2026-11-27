@@ -31,6 +31,7 @@ final class RemoteCompanionModel: ObservableObject {
     @Published private(set) var usbSelected = false
     @Published private(set) var usbStatus = "USB 有线连接未开启"
     @Published private(set) var usbPendingOffer: RemotePairingOffer?
+    @Published private var pendingUSBReauthorization: ImageAllUSBPairingConsent?
     #if DEBUG
     private(set) var usbExplicitRejectionCount = 0
     #endif
@@ -227,8 +228,15 @@ final class RemoteCompanionModel: ObservableObject {
             storedFingerprint: defaults.string(forKey: DefaultsKey.fingerprint), offer: offer)
     }
     var requiresUSBIdentityConfirmation: Bool {
+        if usbReauthorization != nil { return true }
         guard let offer = usbPendingOffer else { return false }
         return !canAutomaticallyResumeUSB(offer)
+    }
+    var usbReauthorization: ImageAllUSBPairingConsent? {
+        guard usbSelected, isForeground, let pendingUSBReauthorization,
+              pendingUSBReauthorization.transportID == transportGeneration,
+              pendingUSBReauthorization.offer == usbOffer else { return nil }
+        return pendingUSBReauthorization
     }
     var savedPairingHostID: String { defaults.string(forKey: DefaultsKey.hostID) ?? "未保存" }
     var savedPairingFingerprint: String { defaults.string(forKey: DefaultsKey.fingerprint) ?? "未保存" }
@@ -414,6 +422,7 @@ final class RemoteCompanionModel: ObservableObject {
     func enableUSB() {
         usbManuallyPaused = false
         usbBridge.stop(); usbLoopbackPort = nil; usbOffer = nil; usbPendingOffer = nil
+        pendingUSBReauthorization = nil
         usbSelected = true; transportGeneration = UUID()
         defaults.set(true, forKey: DefaultsKey.usbMode)
         disconnect(); stopBrowsing()
@@ -438,9 +447,7 @@ final class RemoteCompanionModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.hasStoredPairing { await self.reconnectStoredSession() }
-                else if let data = try? JSONEncoder().encode(offer), let json = String(data: data, encoding: .utf8) {
-                    await self.pair(using: json)
-                }
+                else { await self.pair(using: offer) }
                 guard self.transportGeneration == transportID, self.usbOffer == offer else { return }
                 self.usbStatus = self.isConnected ? "USB 有线已连接 · 数据沿线缆传输" : "USB 通道已建立，但配对未完成：\(self.statusMessage ?? "请重试")"
             }
@@ -478,6 +485,22 @@ final class RemoteCompanionModel: ObservableObject {
         }
         guard forgetStoredPairing() else { usbStatus = statusMessage ?? "清除旧配对失败"; return }
         approveUSB()
+    }
+    func reauthorizeUSB(confirming consent: ImageAllUSBPairingConsent) async {
+        guard !isBusy else { return }
+        guard consent.isCurrent(pendingOffer: usbReauthorization?.offer, transportID: transportGeneration),
+              canAutomaticallyResumeUSB(consent.offer) else {
+            dismissUSBReauthorization()
+            usbStatus = "配对请求已过期或改变。请从 Mac 重新发起 USB 连接。"
+            return
+        }
+        await pair(using: consent.offer, requiresSavedCredential: true)
+        guard consent.transportID == transportGeneration else { return }
+        pendingUSBReauthorization = nil
+        usbStatus = isConnected ? "USB 有线已连接 · 数据沿线缆传输" : "\(statusMessage ?? "配对未完成")。可从 Mac 重新发起 USB 连接。"
+    }
+    func dismissUSBReauthorization() {
+        pendingUSBReauthorization = nil
     }
     func rejectUSB() {
         #if DEBUG
@@ -533,11 +556,19 @@ final class RemoteCompanionModel: ObservableObject {
     }
 
     private func pair(using payload: String) async {
+        do {
+            await pair(using: try RemotePairingPayloadDecoder.decode(payload))
+        } catch {
+            failConnectionAttempt(generation: beginConnectionAttempt(), error: error)
+        }
+    }
+
+    private func pair(using offer: RemotePairingOffer, requiresSavedCredential: Bool = false) async {
         let generation = beginConnectionAttempt()
         isBusy = true
         defer { isBusy = false }
         do {
-            let offer = try RemotePairingPayloadDecoder.decode(payload)
+            try RemotePairingPayloadDecoder.validate(offer)
             let publicURL = RemotePublicEndpoint.normalizedHTTPSBaseURL(
                 offer.publicBaseURL
             )
@@ -589,7 +620,7 @@ final class RemoteCompanionModel: ObservableObject {
                 expectedPublicBaseURL: publicURL
             )
             guard recoveryMachine.isCurrent(generation) else { throw CancellationError() }
-            let storageWarning = applySession(tokens)
+            let storageWarning = try applySession(tokens, requiresSavedCredential: requiresSavedCredential)
             let pairedClient = try makeClient(
                 accessToken: tokens.accessToken,
                 publicBaseURL: tokens.publicBaseURL,
@@ -2166,6 +2197,9 @@ final class RemoteCompanionModel: ObservableObject {
 
     private func connectWithStoredSession(generation suppliedGeneration: UInt64? = nil) async {
         let generation = suppliedGeneration ?? beginConnectionAttempt()
+        let attemptedTransport = transportGeneration
+        let attemptedUSBOffer = usbOffer
+        pendingUSBReauthorization = nil
         isBusy = true
         defer { isBusy = false }
         guard let refresh = storedRefreshToken,
@@ -2191,9 +2225,19 @@ final class RemoteCompanionModel: ObservableObject {
                 certificateFingerprint: fingerprint,
                 sendAuthorization: false
             )
-            let tokens = try await bootstrap.refreshSession(
-                credentialVault.prepareRefresh(deviceID: deviceID, refreshToken: refresh)
-            )
+            let request = try credentialVault.prepareRefresh(deviceID: deviceID, refreshToken: refresh)
+            let tokens: RemoteSessionTokens
+            do {
+                tokens = try await bootstrap.refreshSession(request)
+            } catch let apiError as RemoteAPIError {
+                if apiError.code == .unauthorized, ["unknownDevice", "invalidRefreshToken"].contains(apiError.message),
+                   usbSelected, let offer = attemptedUSBOffer, usbOffer == offer,
+                   transportGeneration == attemptedTransport, recoveryMachine.isCurrent(generation),
+                   canAutomaticallyResumeUSB(offer) {
+                    pendingUSBReauthorization = .init(offer: offer, transportID: attemptedTransport)
+                }
+                throw apiError
+            }
             try RemoteSessionIdentityValidator.validate(
                 tokens,
                 expectedHostID: defaults
@@ -2204,7 +2248,7 @@ final class RemoteCompanionModel: ObservableObject {
                 expectedPublicBaseURL: expectedPublicURL
             )
             guard recoveryMachine.isCurrent(generation) else { throw CancellationError() }
-            let storageWarning = applySession(tokens)
+            let storageWarning = try applySession(tokens)
             let client = try makeClient(
                 accessToken: tokens.accessToken,
                 publicBaseURL: tokens.publicBaseURL,
@@ -2331,7 +2375,16 @@ final class RemoteCompanionModel: ObservableObject {
         statusMessage = "HTTP 已连接 \(caps.hostAppVersion)\(transportText)，正在建立实时事件通道…"
     }
 
-    private func applySession(_ tokens: RemoteSessionTokens) -> String? {
+    private func applySession(_ tokens: RemoteSessionTokens, requiresSavedCredential: Bool = false) throws -> String? {
+        var storageWarning: String?
+        do {
+            try credentialVault.saveRefreshToken(tokens.refreshToken)
+            defaults.removeObject(forKey: DefaultsKey.token)
+            defaults.removeObject(forKey: DefaultsKey.refresh)
+        } catch {
+            if requiresSavedCredential { throw error }
+            storageWarning = "Keychain 未能保存最新凭据，当前会话仍可用：\(error.localizedDescription)"
+        }
         sessionTokens = tokens
         accessToken = tokens.accessToken
         publicBaseURL = RemotePublicEndpoint.normalizedHTTPSBaseURL(
@@ -2347,14 +2400,6 @@ final class RemoteCompanionModel: ObservableObject {
             port = String(tokens.listenPort)
         }
         certificateFingerprint = tokens.certificateFingerprintSHA256
-        var storageWarning: String?
-        do {
-            try credentialVault.saveRefreshToken(tokens.refreshToken)
-            defaults.removeObject(forKey: DefaultsKey.token)
-            defaults.removeObject(forKey: DefaultsKey.refresh)
-        } catch {
-            storageWarning = "Keychain 未能保存最新凭据，当前会话仍可用：\(error.localizedDescription)"
-        }
         storedRefreshToken = tokens.refreshToken
         hasStoredPairing = true
         defaults.set(tokens.deviceID.uuidString, forKey: DefaultsKey.deviceID)
@@ -2643,7 +2688,7 @@ final class RemoteCompanionModel: ObservableObject {
         guard recoveryMachine.isCurrent(generation) else {
             throw CancellationError()
         }
-        let storageWarning = applySession(tokens)
+        let storageWarning = try applySession(tokens)
         if let storageWarning {
             statusMessage = storageWarning
         }
