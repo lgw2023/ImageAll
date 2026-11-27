@@ -68,7 +68,7 @@ def main():
             subprocess.run(command, cwd=REPO, env=env, stdout=log, stderr=log, check=True)
 
     compile_with_log(common + ["-emit-module", "-emit-object", "-whole-module-optimization",
-        "-swift-version", "6", "-module-name", "ImageAllRemoteClient",
+        "-swift-version", "6", "-DDEBUG", "-module-name", "ImageAllRemoteClient",
         "-emit-module-path", str(module / "ImageAllRemoteClient.swiftmodule"),
         "-o", str(module / "ImageAllRemoteClient.o")] + list(map(str, client_sources)), "client-build")
     bundle = output / "ImportTaskE2E.xctest"
@@ -85,6 +85,13 @@ def main():
     ]
     # Prefer the freshly compiled client over any older client module left in
     # macOS products (the shipping client is primarily built for iOS).
+    package_binaries = []
+    for line in subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]:
+        install_name = line.strip().split(" (compatibility version", 1)[0]
+        if install_name.startswith("@rpath/"):
+            library = products / "PackageFrameworks" / install_name.removeprefix("@rpath/")
+            if library.is_file():
+                package_binaries.append(str(library))
     compile_with_log(common[:2] + ["-I", str(module)] + common[2:] +
         ["-emit-library", "-profile-generate", "-enable-testing",
         "-module-name", "ImportTaskE2E", "-F", str(framework),
@@ -92,8 +99,9 @@ def main():
         "-I", str(platform / "usr/lib"), "-L", str(platform / "usr/lib"),
         "-Xlinker", "-rpath", "-Xlinker", str(platform / "usr/lib"),
         "-Xlinker", "-rpath", "-Xlinker", str(framework),
+        "-Xlinker", "-rpath", "-Xlinker", str(products / "PackageFrameworks"),
         "-Xlinker", "-rpath", "-Xlinker", str(binary.parent)] + imports + sources +
-        [str(binary), str(module / "ImageAllRemoteClient.o"), "-o", str(executable)], "test-build")
+        [str(binary), *package_binaries, str(module / "ImageAllRemoteClient.o"), "-o", str(executable)], "test-build")
     fingerprints = {}
     for path in [REPO / s for s in sources] + client_sources + [binary, executable]:
         fingerprints[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
