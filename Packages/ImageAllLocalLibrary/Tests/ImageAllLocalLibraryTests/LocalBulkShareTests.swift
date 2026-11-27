@@ -45,6 +45,31 @@ private final class BulkShareSource: LocalLibraryBrowsingSource {
 }
 
 private enum BulkChange: CaseIterable { case visibility, generation, shareScope }
+
+@MainActor
+@Test func refreshingSharedSelectionReportsMissingItemsWithoutEditingScope() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try LocalLibraryStore(url: root.appendingPathComponent("local.sqlite"))
+    let source = BulkShareSource()
+    let browser = LocalLibraryBrowser(store: store, source: source)
+    let preview = try await browser.prepareBulkSharePreview()
+    _ = try await browser.confirmBulkSharePreview(preview)
+    let selection = try await store.sharedSelections()
+    let priorVersion = try await store.shareSelectionVersion()
+    let missing = try #require(selection.first(where: { $0.localIdentifier == "synthetic-3" }))
+
+    source.visible.remove(missing.localIdentifier)
+    #expect(try await browser.unavailableSharedSelectionIDs() == [missing.id])
+    source.canRead = false
+    await #expect(throws: LocalLibraryError.sharePlanExpired) { try await browser.unavailableSharedSelectionIDs() }
+    source.canRead = true
+    source.visible.insert(missing.localIdentifier)
+    #expect(try await browser.unavailableSharedSelectionIDs().isEmpty)
+    #expect(Set(try await store.sharedSelections().map(\.id)) == Set(selection.map(\.id)))
+    #expect(try await store.shareSelectionVersion() == priorVersion)
+}
+
 @MainActor
 @Test(arguments: BulkChange.allCases)
 private func changedBulkPreviewCannotPartiallySelect(change: BulkChange) async throws {

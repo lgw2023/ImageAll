@@ -142,6 +142,17 @@ public final class LocalLibraryBrowser {
 
     public func cancelBulkSharePreview() { sharePlan = nil }
 
+    /// Inspect the current selection without editing the share scope or saved facts.
+    public func unavailableSharedSelectionIDs() async throws -> Set<UUID> {
+        guard source.canRead else { throw LocalLibraryError.sharePlanExpired }
+        let current = generation
+        let selected = try await store.sharedSelections()
+        guard generation == current, source.canRead else { throw LocalLibraryError.sharePlanExpired }
+        let visible = try source.visibleIdentifiers(in: Set(selected.map(\.localIdentifier)))
+        guard generation == current, source.canRead else { throw LocalLibraryError.sharePlanExpired }
+        return Set(selected.lazy.filter { !visible.contains($0.localIdentifier) }.map(\.id))
+    }
+
     private func validateVisible(_ identifiers: Set<String>, generation current: UUID) async throws {
         let ordered = Array(identifiers)
         for start in stride(from: 0, to: ordered.count, by: pageSize) {

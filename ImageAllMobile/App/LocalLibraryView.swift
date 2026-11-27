@@ -699,6 +699,11 @@ final class LocalLibraryModel: ObservableObject {
         return removed
     }
 
+    func unavailableSharedSelectionIDs() async throws -> Set<UUID> {
+        guard let browser else { throw LocalFavoriteSourceError.storeUnavailable }
+        return try await browser.unavailableSharedSelectionIDs()
+    }
+
     func restoreShareTaskSelection() async {
         guard let store, !shareSelectionEditing, shareTask.phase == .paused || shareTask.phase == .failed else { return }
         shareSelectionEditing = true
@@ -2417,7 +2422,8 @@ private struct LocalShareScopeView: View {
                     switch destination {
                     case .selection:
                         LocalShareSelectionPage(items: selectionItems, locked: workBusy,
-                            remove: { await model.removeSharedSelections($0) }) {
+                            remove: { await model.removeSharedSelections($0) },
+                            checkUnavailable: { try await model.unavailableSharedSelectionIDs() }) {
                             NavigationLink("预览并批量加入已授权照片／视频") { LocalBulkShareView(model: model) }
                             if !selectionMatches, model.shareTask.phase == .paused || model.shareTask.phase == .failed {
                                 Button("恢复本次任务的选择与选项") { Task { await model.restoreShareTaskSelection() } }

@@ -214,6 +214,7 @@ struct LocalShareSelectionPage<AddContent: View>: View {
     let items: [LocalShareItem]
     let locked: Bool
     let remove: (Set<UUID>) async -> Int
+    var checkUnavailable: (() async throws -> Set<UUID>)? = nil
     @ViewBuilder let addContent: () -> AddContent
     @State private var selected = Set<UUID>()
     @State private var removing = false
@@ -221,6 +222,7 @@ struct LocalShareSelectionPage<AddContent: View>: View {
     @State private var confirmsRemoval = false
     @State private var preview: LocalShareItem?
     @State private var selecting = false
+    @State private var checking = false
 
     var body: some View {
         ScrollView {
@@ -231,7 +233,14 @@ struct LocalShareSelectionPage<AddContent: View>: View {
                     if locked {
                         Label("任务执行中，可预览。暂停后才能更改选片。", systemImage: "lock.fill")
                             .font(.footnote).foregroundStyle(.secondary)
-                    } else if !selecting { addContent() }
+                    } else if !selecting {
+                        addContent()
+                        if checkUnavailable != nil, !items.isEmpty {
+                            Button(checking ? "正在核对…" : "刷新已选内容") {
+                                Task { await refreshSelection() }
+                            }.disabled(checking || removing)
+                        }
+                    }
                     if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
                 }.padding(.horizontal)
                 if items.isEmpty {
@@ -252,6 +261,7 @@ struct LocalShareSelectionPage<AddContent: View>: View {
                     .font(.footnote).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom)
             }.padding(.top, 12)
         }
+        .refreshable { await refreshSelection() }
         .navigationTitle("已选内容")
         .toolbar {
             if !locked {
@@ -309,6 +319,26 @@ struct LocalShareSelectionPage<AddContent: View>: View {
         .onChange(of: locked) { _, locked in if locked { selecting = false; selected.removeAll() } }
         .onChange(of: items.map(\.id)) { _, ids in selected.formIntersection(Set(ids)) }
         .interactiveDismissDisabled(removing)
+    }
+
+    private func refreshSelection() async {
+        guard !locked, !selecting, !removing, !checking, !items.isEmpty, let checkUnavailable else { return }
+        checking = true
+        defer { checking = false }
+        do {
+            let unavailable = try await checkUnavailable().intersection(Set(items.map(\.id)))
+            guard !Task.isCancelled, !selecting else { return }
+            if unavailable.isEmpty {
+                message = "已选内容当前均可访问。"
+            } else {
+                selected = unavailable
+                selecting = true
+                message = "已选中 \(unavailable.count) 项当前不可访问的内容，请核对后移出待分享。"
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            message = "暂时无法检查照片访问。请核对照片权限后重试。"
+        }
     }
 }
 
