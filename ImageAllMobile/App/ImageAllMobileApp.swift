@@ -15,6 +15,8 @@ struct ImageAllMobileApp: App {
             #elseif DEBUG
             if ProcessInfo.processInfo.arguments.contains("--share-ui-probe") || ProcessInfo.processInfo.arguments.contains("--photos-ui-probe") {
                 LocalShareUIProbeView()
+            } else if ProcessInfo.processInfo.arguments.contains("--import-navigation-probe") {
+                LocalImportNavigationProbeView()
             } else if ProcessInfo.processInfo.arguments.contains("--resource-callback-probe") {
                 ResourceCallbackProbeView()
             } else if ProcessInfo.processInfo.arguments.contains("--usb-import-preparation-probe") {

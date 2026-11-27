@@ -17,6 +17,33 @@ enum LocalShareSheet: String, Identifiable {
     }
 }
 
+struct LocalLibraryImportButton<NewContent: View, ShareScope: View>: View {
+    private enum Destination: Hashable { case newContent, shareScope }
+
+    let hasReceivedTask: Bool
+    @ViewBuilder let newContent: () -> NewContent
+    @ViewBuilder let shareScope: () -> ShareScope
+    @State private var destination: Destination?
+
+    var body: some View {
+        Button {
+            // A receipt changes the next entry point, while the open task keeps its page.
+            destination = hasReceivedTask ? .newContent : .shareScope
+        } label: {
+            Label(hasReceivedTask ? "导入新增内容" : "导入到 Mac", systemImage: "square.and.arrow.up")
+                .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+        }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("library.import")
+        .navigationDestination(item: $destination) { destination in
+            switch destination {
+            case .newContent: newContent()
+            case .shareScope: shareScope()
+            }
+        }
+    }
+}
+
 /// Shared by the real page and explicit synthetic UI acceptance. No model is constructed here.
 struct LocalShareDashboard<Options: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -31,6 +58,7 @@ struct LocalShareDashboard<Options: View>: View {
     let conflictCount: Int
     var previewItems: [LocalShareItem] = []
     var canPrepareNewContent = false
+    var pinsHandoffStatus = false
     let open: (LocalShareSheet) -> Void
     let perform: () -> Void
     @ViewBuilder let options: () -> Options
@@ -93,8 +121,7 @@ struct LocalShareDashboard<Options: View>: View {
             }
             Section("当前任务") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(presentation.title, systemImage: taskSymbol)
-                        .font(.headline).foregroundStyle(presentation.isError ? Color.orange : Color.primary)
+                    if !pinsHandoffStatus { taskLabel }
                     Text(presentation.message).font(.subheadline)
                     if presentation.isError, let detail {
                         Text(detail).font(.footnote).foregroundStyle(.orange).lineLimit(2)
@@ -132,9 +159,10 @@ struct LocalShareDashboard<Options: View>: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 6) {
+                if pinsHandoffStatus { taskLabel }
                 primaryButton.disabled(!presentation.isEnabled)
                 .accessibilityIdentifier("share.primary")
-                if !dynamicTypeSize.isAccessibilitySize {
+                if !pinsHandoffStatus && !dynamicTypeSize.isAccessibilitySize {
                     Text(busy ? "暂停后保留已落盘进度" : "按当前状态手动继续")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -142,6 +170,11 @@ struct LocalShareDashboard<Options: View>: View {
             .padding(.horizontal).padding(.vertical, 10)
             .background(.bar)
         }
+    }
+
+    private var taskLabel: some View {
+        Label(presentation.title, systemImage: taskSymbol)
+            .font(.headline).foregroundStyle(presentation.isError ? Color.orange : Color.primary)
     }
 
     private var taskSymbol: String {
@@ -457,6 +490,74 @@ struct LocalShareUIProbeView: View {
                         }
                     }
                 }
+    }
+}
+
+/// Exercises the production entry and receipt presentation without opening a library or a connection.
+struct LocalImportNavigationProbeView: View {
+    @StateObject private var model = ImportNavigationProbeTask()
+
+    var body: some View {
+        NavigationStack {
+            Color.clear
+                .navigationTitle("此 iPhone")
+                .safeAreaInset(edge: .top) {
+                    LocalLibraryImportButton(hasReceivedTask: model.task.phase == .received) {
+                        LocalNewContentPreviewProbe(model: model)
+                    } shareScope: {
+                        LocalImportTaskProbePage(model: model)
+                    }
+                    .padding(.horizontal)
+                }
+        }
+    }
+}
+
+@MainActor
+private final class ImportNavigationProbeTask: ObservableObject {
+    @Published var task: LocalShareTask = {
+        var task = LocalShareTask()
+        task.phase = .received
+        return task
+    }()
+}
+
+private struct LocalNewContentPreviewProbe: View {
+    @ObservedObject var model: ImportNavigationProbeTask
+    @State private var prepared = false
+
+    var body: some View {
+        Form {
+            Button("确认合成新增范围") {
+                model.task = LocalShareTask()
+                prepared = true
+            }
+        }
+        .navigationTitle("导入新增内容")
+        .navigationDestination(isPresented: $prepared) { LocalImportTaskProbePage(model: model) }
+    }
+}
+
+private struct LocalImportTaskProbePage: View {
+    @ObservedObject var model: ImportNavigationProbeTask
+
+    var body: some View {
+        let presentation = LocalSharePresentation.resolve(task: model.task, selectedCount: 1,
+            canReadPhotos: true, needsFullAccess: false, connected: true, awaitingConsent: false,
+            otherWork: false, selectionMatches: true, transferPhase: "传输原件")
+        LocalShareDashboard(photoCount: 1, videoCount: 0, target: "合成 Mac", connection: "合成 USB",
+            presentation: presentation, detail: nil, progress: nil, busy: model.task.phase == .running,
+            conflictCount: 0, canPrepareNewContent: model.task.phase == .received,
+            pinsHandoffStatus: model.task.macOwnsProcessing == true, open: { _ in }, perform: {
+                if presentation.action == .start { model.task.begin(itemCount: 1, target: "合成 Mac") }
+            }) {
+            if model.task.phase == .running {
+                Button("模拟 Mac 持久交接") {
+                    model.task.receive(itemCount: 1)
+                    model.task.macOwnsProcessing = true
+                }
+            }
+        }
     }
 }
 #endif

@@ -1922,20 +1922,12 @@ struct LocalLibraryView: View {
         .navigationTitle("此 iPhone")
         .safeAreaInset(edge: .top, spacing: 0) {
             if model.authorization == .authorized || model.authorization == .limited {
-                NavigationLink {
-                    if model.shareTask.phase == .received {
-                        LocalNewContentImportView(model: model, remoteModel: remoteModel)
-                    } else {
-                        LocalShareScopeView(model: model, remoteModel: remoteModel)
-                    }
-                } label: {
-                    Label(model.shareTask.phase == .received ? "导入新增内容" : "导入到 Mac",
-                          systemImage: "square.and.arrow.up")
-                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                LocalLibraryImportButton(hasReceivedTask: model.shareTask.phase == .received) {
+                    LocalNewContentImportView(model: model, remoteModel: remoteModel)
+                } shareScope: {
+                    LocalShareScopeView(model: model, remoteModel: remoteModel)
                 }
-                .buttonStyle(.borderedProminent)
                 .disabled(model.exportCleanupBusy || model.shareSelectionEditing)
-                .accessibilityIdentifier("library.import")
                 .padding(.horizontal).padding(.vertical, 8).background(.bar)
             }
         }
@@ -2362,6 +2354,7 @@ private struct LocalShareScopeView: View {
                                    isVideo: $0.kind == "video", date: $0.creationDate)
                 },
                 canPrepareNewContent: model.shareTask.phase == .received,
+                pinsHandoffStatus: model.shareTask.macOwnsProcessing == true && presentation.action == .macNextStep,
                 open: { shareSheet = $0 }, perform: performPrimaryAction) {
                 if model.canReleaseExportPayload || model.exportCleanupBusy {
                     Section("导出暂存") {
