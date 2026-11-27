@@ -52,6 +52,7 @@ enum V064PhoneNativeLibrary {
 
 extension Notification.Name {
     static let phoneNativeLibraryChanged = Notification.Name("ImageAll.phoneNativeLibraryChanged")
+    static let phoneHostImportProgressChanged = Notification.Name("ImageAll.phoneHostImportProgressChanged")
     static let phoneNativeLibraryOpen = Notification.Name("ImageAll.phoneNativeLibraryOpen")
 }
 
@@ -533,7 +534,7 @@ enum PhoneHostImportProcess {
                     }
                     lastError = nil
                 } catch { lastError = "Mac 接收任务检查失败：\(error.localizedDescription)" }
-                NotificationCenter.default.post(name: .phoneNativeLibraryChanged, object: nil)
+                NotificationCenter.default.post(name: .phoneHostImportProgressChanged, object: nil)
             }
         }
     }
@@ -558,7 +559,7 @@ enum PhoneHostImportProcess {
             stageWall = Int64(Date().timeIntervalSince1970 * 1000)
             #endif
             try await receiver.recordHostState(.init(migrationID: job.id, phase: phase))
-            NotificationCenter.default.post(name: .phoneNativeLibraryChanged, object: nil)
+            NotificationCenter.default.post(name: .phoneHostImportProgressChanged, object: nil)
         }
         do {
             let published = try await CatalogBlockingExecutor.shared.run(priority: .userInitiated) {
@@ -584,6 +585,7 @@ enum PhoneHostImportProcess {
                     return verification
                 }
                 isPublished = true
+                NotificationCenter.default.post(name: .phoneNativeLibraryChanged, object: nil)
             } else { completionVerification = nil; sourceVerification = nil }
             PhoneImportTaskActivity.set(nil, for: job.id)
             try await stage(.cleanup)
@@ -602,7 +604,7 @@ enum PhoneHostImportProcess {
                 try await receiver.recordHostState(.init(migrationID: job.id, phase: .needsAttention,
                     error: (isPublished ? "已发布图库保持可用，暂存收尾未完成：" : "本批次尚未发布：") + failureDescription(error)))
             } catch { lastError = "Mac 任务状态保存失败：\(error.localizedDescription)" }
-            NotificationCenter.default.post(name: .phoneNativeLibraryChanged, object: nil)
+            NotificationCenter.default.post(name: .phoneHostImportProgressChanged, object: nil)
         }
     }
 

@@ -2719,6 +2719,9 @@ struct PhoneArchiveImportCard: View {
             model.showNativeLibraryStatus()
             Task { await model.refresh(includeLegacy: showsReceiveOptions) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .phoneHostImportProgressChanged)) { _ in
+            Task { await model.refreshSealedTransfers(includeLegacy: showsReceiveOptions) }
+        }
         .alert("无法设置照片接收目录", isPresented: Binding(
             get: { model.receiveDirectoryError != nil },
             set: { if !$0 { model.receiveDirectoryError = nil } }

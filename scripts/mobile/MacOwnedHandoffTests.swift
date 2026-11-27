@@ -3,6 +3,7 @@ import Foundation
 import GRDB
 import ImageAllRemoteClient
 import ImageAllRemoteProtocol
+import os
 import XCTest
 @testable import ImageAll
 
@@ -141,6 +142,11 @@ extension RemoteHTTPServerTests {
         // No network server and no phone participate from here onward.
         let jobs = try await receiver.hostJobs()
         let job = try XCTUnwrap(jobs.first)
+        let libraryRefreshes = OSAllocatedUnfairLock(initialState: 0)
+        let publicationObserver = NotificationCenter.default.addObserver(
+            forName: .phoneNativeLibraryChanged, object: nil, queue: nil
+        ) { _ in libraryRefreshes.withLock { $0 += 1 } }
+        defer { NotificationCenter.default.removeObserver(publicationObserver) }
         PhoneHostImportProcess.wake(receiver: receiver, target: target)
         let deadline = Date().addingTimeInterval(600)
         while Date() < deadline {
@@ -149,6 +155,7 @@ extension RemoteHTTPServerTests {
             try await Task.sleep(for: .milliseconds(100))
         }
         let workSeconds = ProcessInfo.processInfo.systemUptime - workStart
+        XCTAssertEqual(libraryRefreshes.withLock { $0 }, 1, "only publication changes the library")
         let done = try await receiver.hostJobs()
         XCTAssertEqual(done.first?.phase, .complete, done.first?.state?.error ?? "")
         let publisher = PhoneNativeLibraryPublisher(database: database)
@@ -165,6 +172,7 @@ extension RemoteHTTPServerTests {
         ImageAllMigrationArchiveDiagnostics.start()
         PhoneHostImportProcess.wake(receiver: receiver, target: target)
         try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(libraryRefreshes.withLock { $0 }, 1, "waking a completed job does not change the library")
         XCTAssertEqual(ImageAllMigrationArchiveDiagnostics.snapshot().reduce(Int64(0)) { $0 + $1.resourceBytes }, 0)
         XCTAssertEqual(try importer.importedBatches().count, 1)
         // A task interrupted after custody is durable is discovered afresh. A
