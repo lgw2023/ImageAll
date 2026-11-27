@@ -2,6 +2,12 @@
 
 2026-11-23，macOS arm64，Xcode 26.6（17F113），ImageAll Debug 1.0（1）。起点为 `4b15c9f8`，最终验收代码为 `bb38c1fb`。构建使用当前 `ImageAll.xcodeproj` 和 `ImageAll` scheme，产物及日志存放在独立的 `MainImportWeb-20261123.mIae7H` 目录。
 
+## 本轮结论（2026-11-27）
+
+项目所有者将「实机交接后拔线、Mac 独立收尾」和「同批后处理不超过传输时间」两项移出本轮验收，相关测量保留在下方各批次记录中。本轮按调整后的范围完成。
+
+日常 Mac 运行 `735f8f61`，原 iPhone 运行 `ee6fe06a`。签名 Debug 构建和测试构建通过，Host 回归 84 项、来源回归 9 项通过。外盘通过系统授权、导入和掉盘重挂核验。既有 iPhone 来源自动连接，最近一批新增 1 张，累计 4,027 项，媒体身份全部唯一，旧发布和资产映射摘要一致。隔离环境已通过内置 Web 视频审核播放和照片回归；收尾时再次核对日常 App 的两个 Web 入口及 39 个静态资源，均与主线一致，见单张批次证据目录的 `Deployment/web-final.json`。
+
 ## Xcode 构建与 Host 回归
 
 - 基线签名测试构建复现 `RemoteHTTPServerTests` 将未使用的 `SecIdentity` 参数传给 actor 初始化器的 Swift 6 并发错误。`22de08c7` 移除了明文测试工厂的 TLS 参数。完整回归首次运行还发现两处过时断言。`bb38c1fb` 将旧版 Web fixture 改为从 `/legacy/` 加载，并用共享的当前默认值核对样本上限响应。生产 Host 代码与项目签名设置没有变更。
@@ -19,7 +25,7 @@
 - TypeScript 检查、45 项单元测试、3 条构建预览浏览器回归通过。另用独立身份、配置目录和端口的 Swift Host 从签名 App 包服务资源。`/web-v2/`、`/web-v2/gallery` 和 `/web-v2/review` 返回新版入口，清单中 39 项资源在 App 包和 HTTP 响应中的摘要逐项一致。
 - Chromium 在该 Host 上通过两条流程。审核媒体切到视频，进入审核队列，打开视频并从真实 Swift HTTP Range 响应播放合成 H.264。照片流程覆盖连续单图审核与提交。会话和图库查询由合成 fixture 提供，App 包资源和视频字节由 Swift Host 提供。运行证据为 `WebHost/http-audit.log` 和 `WebHost/browser-packaged.log`。
 
-## 下一次 iPhone 实机验收与后续范围
+## iPhone 实机验收的原定范围与执行记录
 
 项目所有者确认已有自然新增批次，并授权本批验收。从 Xcode 日常项目启动 `bac066e4`，确认 TLS Host 和本机 Web 监听已就绪，日常 Debug App 的内置 Web 清单与 main 相同。原 iPhone 来源在图库总览显示 3,727 项，侧栏显示离线。随后结束本次 App 运行。HDD2 尚未挂载，原 iPhone 尚未通过 USB 就绪，本批尚未发送。既有目标 `/Volumes/HDD2/2026-2` 需要项目所有者针对本批新增归档和本批暂存收尾的明确授权。[真实数据规则](LOCAL-TEST-DATA-SAFETY.md)
 
@@ -145,4 +151,4 @@ iPhone 原位安装并启动签名 Debug 版。安装前后的失败四项任务
 
 证据目录为 `MainImportWeb-20261123.mIae7H/Phone/OnePhoto-20261127.9gAVJLpO`，包括面板摘要、来源前后摘要、USB 与批次时序、手机计时、发布及暂存核验结果。
 
-修正版 Mac `735f8f61` 已从日常 Xcode 项目重新运行，面板已重新打开同一来源并显示本批完成。重启前后 4,027 项来源及其发布、媒体映射摘要一致。签名 Debug、build-for-testing、84 项 Host 和 9 项来源回归通过。HDD2 的三个独立合成单项批次均在交接后关闭传输服务，Mac 全部独立完成并满足各自预算；具体时间和新旧版通知次数见 [ADR-121](ADR-121-POST-TRANSFER-TIME-BUDGET.md#2026-11-27-单张新增的图库刷新)。日常 App 复验在本批证据目录的 `Deployment/verified.json`。这张照片保留原回执，修正后的实机时序仍待下一批自然新增。
+修正版 Mac `735f8f61` 已从日常 Xcode 项目重新运行，面板已重新打开同一来源并显示本批完成。重启前后 4,027 项来源及其发布、媒体映射摘要一致。签名 Debug、build-for-testing、84 项 Host 和 9 项来源回归通过。HDD2 的三个独立合成单项批次均在交接后关闭传输服务，Mac 全部独立完成并满足各自预算；具体时间和新旧版通知次数见 [ADR-121](ADR-121-POST-TRANSFER-TIME-BUDGET.md#2026-11-27-单张新增的图库刷新)。日常 App 复验在本批证据目录的 `Deployment/verified.json`。这张照片的原回执已保留。
