@@ -95,3 +95,5 @@ Companion 后续按明确的用户流程逐项取用。来源信息恢复若扩�
 macOS 普通 Debug 和 `build-for-testing` 成功，签名校验通过。原 iPhone 的签名构建成功，沿用之前的证书、授权和包含该设备的描述文件，描述文件有效至 2026-12-04 10:22（北京时间）。使用独立合成数据，客户端 SwiftPM 89 项、协议 SwiftPM 146 项、直接 XCTest 配对 12 项、HTTP Host 84 项、来源导入 9 项通过。协议包另有两项迁移测试按其设计跳过，由独立进程故障测试入口运行。覆盖 Mac 提交后回执丢失、Mac 重启、手机恢复待确认请求、Keychain 提交失败、Mac 写入失败、单独旧凭据和撤销后重试被拒。日志位于 `MainImportWeb-20261123.mIae7H/Phone/PairingRefreshRecovery-20261127.K2TGpY`。
 
 记录时双端新版待启用。已经在旧版判为无效的凭据仍需同一台 Mac 的显式配对确认。三张新增待发送，待同批验证交接提示后拔线、Mac 独立完成、原来源零重复追加及后处理时间预算。旧批次保持既有归档和历史。
+
+补充合成 HTTP 验收为 `testPairingRefreshRecoversLostHTTPResponseAcrossHostRestart`。使用 Companion 的真实客户端和内存凭据库，主动丢弃 Mac Host 成功提交后的 HTTP 响应。重新创建 Host 和配对存储后，同一设备仅凭旧值的刷新返回 `401 invalidRefreshToken`，提交手机已保存的完整请求可恢复同一配对，并以新访问令牌读取 Host 能力。签名 `build-for-testing` 和完整 HTTP Host 84 项通过。验收日志位于 `MainImportWeb-20261123.mIae7H/Phone/PairingHTTPRecovery-20261127.SuWlkbLf`。日常 Xcode 界面复查看到 HDD2 原保存位置、USB 通道和三条既有批次的完成记录。实机续期、发送和拔线尚待双端启用新版及用户确认配对。

@@ -4431,43 +4431,86 @@ final class RemoteHTTPServerTests: XCTestCase {
         )
     }
 
-    func testPairingCompleteRequiresNoBearerTokenAndIssuesSessionTokens() async throws {
+    func testPairingRefreshRecoversLostHTTPResponseAcrossHostRestart() async throws {
         let port = UInt16.random(in: 19_000...29_000)
-        let pairingStore = makePairingStore(listenPort: Int(port))
-        let (server, store) = makeServer(port: port, pairingStore: pairingStore)
+        let restartedPort = UInt16.random(in: 29_001...39_000)
+        let storageURL = tempStorageURL(name: "pairing.json")
+        let context = RemotePairingStore.HostContext(
+            hostID: UUID(), hostDisplayName: "Synthetic Host", listenPort: Int(port),
+            usesTLS: false, certificateFingerprintSHA256: ""
+        )
+        let pairingStore = RemotePairingStore(hostContext: context, storageURL: storageURL)
+        let (server, store) = makeServer(port: port, pairingStore: pairingStore, hostID: context.hostID)
         try await server.start()
         defer { Task { await server.stop() } }
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await Task.sleep(for: .milliseconds(150))
 
         let offer = await store.issueOffer()
-
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/pairing/complete")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(
-            RemotePairingCompleteRequest(
-                pairingToken: offer.pairingToken,
-                deviceName: "iPhone",
-                devicePublicKeySPKI_SHA256: "abc123"
-            )
-        )
-        let (data, response) = try await URLSession.shared.data(for: request)
-
-        let http = try XCTUnwrap(response as? HTTPURLResponse)
-        XCTAssertEqual(http.statusCode, 200)
-        let tokens = try JSONDecoder().decode(RemoteSessionTokens.self, from: data)
+        let endpoint = try RemoteHostEndpoint(host: "127.0.0.1", port: Int(port), accessToken: "")
+        let mobile = RemoteLibraryClient(endpoint: endpoint)
+        let tokens = try await mobile.completePairing(.init(
+            pairingToken: offer.pairingToken, deviceName: "Synthetic iPhone", devicePublicKeySPKI_SHA256: "synthetic-key"
+        ))
         XCTAssertFalse(tokens.accessToken.isEmpty)
         XCTAssertFalse(tokens.refreshToken.isEmpty)
 
-        let mobile = RemoteLibraryClient(endpoint: try .init(host: "127.0.0.1", port: Int(port), accessToken: ""))
-        let replacement = String(repeating: "a", count: 64)
-        let refresh = RemoteTokenRefreshRequest(deviceID: tokens.deviceID, refreshToken: tokens.refreshToken,
-                                                replacementRefreshToken: replacement)
-        _ = try await mobile.refreshSession(refresh)
-        let replay = try await mobile.refreshSession(refresh)
-        XCTAssertEqual(replay.deviceID, tokens.deviceID)
-        XCTAssertEqual(replay.refreshToken, replacement)
+        let vault = RemoteSessionCredentialVault.syntheticInMemory()
+        try vault.saveRefreshToken(tokens.refreshToken)
+        let refresh = try vault.prepareRefresh(deviceID: tokens.deviceID, refreshToken: tokens.refreshToken)
+        let interrupted = RemoteLibraryClient(endpoint: endpoint, transport: DiscardSuccessfulHTTPResponse())
+        do {
+            _ = try await interrupted.refreshSession(refresh)
+            XCTFail("Expected the committed response to be lost before the client can save it")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost)
+        }
         await server.stop()
+
+        let restartedContext = RemotePairingStore.HostContext(
+            hostID: context.hostID, hostDisplayName: context.hostDisplayName, listenPort: Int(restartedPort),
+            usesTLS: context.usesTLS, certificateFingerprintSHA256: context.certificateFingerprintSHA256
+        )
+        let restartedStore = RemotePairingStore(hostContext: restartedContext, storageURL: storageURL)
+        let (restartedServer, _) = makeServer(port: restartedPort, pairingStore: restartedStore, hostID: context.hostID)
+        try await restartedServer.start()
+        defer { Task { await restartedServer.stop() } }
+        try await Task.sleep(for: .milliseconds(150))
+        let restartedEndpoint = try RemoteHostEndpoint(host: "127.0.0.1", port: Int(restartedPort), accessToken: "")
+        let reconnected = RemoteLibraryClient(endpoint: restartedEndpoint)
+        let savedToken = try XCTUnwrap(vault.loadRefreshToken())
+        do {
+            _ = try await reconnected.refreshSession(.init(deviceID: tokens.deviceID, refreshToken: savedToken))
+            XCTFail("Expected the prior credential alone to fail after the committed rotation")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .unauthorized)
+            XCTAssertEqual(error.message, "invalidRefreshToken")
+        }
+        let retry = try vault.prepareRefresh(deviceID: tokens.deviceID, refreshToken: savedToken)
+        XCTAssertEqual(retry, refresh)
+        let replay = try await reconnected.refreshSession(retry)
+        XCTAssertEqual(replay.deviceID, tokens.deviceID)
+        XCTAssertEqual(replay.refreshToken, try XCTUnwrap(refresh.replacementRefreshToken))
+        try RemoteSessionIdentityValidator.validate(
+            replay, expectedHostID: context.hostID, expectedUsesTLS: false,
+            expectedCertificateFingerprintSHA256: "", expectedPublicBaseURL: nil
+        )
+        try vault.saveRefreshToken(replay.refreshToken)
+        XCTAssertEqual(try vault.loadRefreshToken(), replay.refreshToken)
+        let resumed = RemoteLibraryClient(endpoint: .init(baseURL: restartedEndpoint.baseURL, accessToken: replay.accessToken))
+        _ = try await resumed.fetchCapabilities()
+        let devices = await restartedStore.listDevices()
+        XCTAssertEqual(devices.map(\.deviceID), [tokens.deviceID])
+        await restartedServer.stop()
+    }
+
+    private struct DiscardSuccessfulHTTPResponse: RemoteHTTPTransporting {
+        let underlying = URLSessionRemoteHTTPTransport()
+
+        func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+            let result = try await underlying.data(for: request)
+            guard (result.1 as? HTTPURLResponse)?.statusCode == 200 else { return result }
+            throw URLError(.networkConnectionLost)
+        }
     }
 
     func testWebPairingURLKeepsOneTimeTokenInFragment() throws {
