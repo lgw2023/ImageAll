@@ -66,6 +66,12 @@
 
 实体 USB、目录只读对账、手机交接以及 Mac 阶段的证据位于 `MainImportWeb-20261123.mIae7H/Phone/TwoPhotos-20261127.xymTrw`。
 
+### 2026-11-27 短批次计时补充
+
+基于 `5e328f71` 的两张图验收，手机在现有聚合诊断中增加 `resourceUploadToHandoffSeconds`。新批次用单调时钟记录首个原件分块请求交给传输层的时刻，到验证持久交接回执为止。首个分块获得 ACK 后，手机把本地记下的上传起点交给诊断，发送前无需写诊断文件。已知续传、封存子集、仅取回旧回执和未完成任务均不写完整批次用时。下一次实机可用该值对照 Mac 接收侧的后处理界限。[ADR-121](ADR-121-POST-TRANSFER-TIME-BUDGET.md)
+
+用同一 Mac 导入工作器和独立 SSD1 合成数据再验两项、1,114,112 字节。停止测试传输服务后，Mac 完成发布和暂存清理。该测试的传输和断开后测得区间分别为 0.161 秒和 0.106 秒，512 MiB 保护未触发。`ImageAllRemoteClient` 87 项测试和 iOS 设备 Debug 构建通过，设备构建关闭签名，新计时尚待实机部署后测量。Mac 签名 Debug `build` 和 `build-for-testing` 通过，直接 XCTest bundle 的 9 项来源回归和 84 项 Host 回归全部通过。证据位于 `MainImportWeb-20261123.mIae7H/Phone/ShortTransferTiming-20261127.s2gc57ed`。
+
 Companion 后续按明确的用户流程逐项取用。来源信息恢复若扩展，先复核原件归档身份并只读重新授权。Mac 视频和 SSD1 迁移按实际回归或发布需求复验。自动化测试使用独立合成数据。11 月 23 日的实机准备只观察了日常界面的来源状态和聚合数量，当时 HDD2 未挂载。[ADR-123](ADR-123-IPHONE-SOURCE-INFORMATION-BACKUP.md)
 
 ## 2026-11-27 main 构建复验

@@ -904,6 +904,8 @@ final class LocalLibraryModel: ObservableObject {
 
     func streamSelectedArchive(to remote: RemoteCompanionModel, includeAlbumCatalog: Bool = false,
                                expectedScope: LocalSharedSnapshot? = nil, expectedTransportID: UUID? = nil, sealVerifiedSubset: Bool = false) async throws -> ImageAllMigrationTransferSealReceipt {
+        // A resumed or subset task may lack the first upload from an earlier run.
+        var measuresNewTransfer = shareTaskRecord.migrationID == nil && !sealVerifiedSubset
         let connection = try remote.migrationStreamingConnection()
         guard expectedTransportID == nil || expectedTransportID == connection.transportID else { throw ImageAllUSBError.disconnected }
         if includeAlbumCatalog { try remote.requireMigrationAlbumCatalogSupport() }
@@ -965,11 +967,13 @@ final class LocalLibraryModel: ObservableObject {
                 try bindShareTaskMigration(migrationID)
                 remote.setMigrationPhase("恢复 Mac 接收进度")
                 try await boundaryCheck()
-                _ = try await transferClient.beginMigrationTransfer(migrationID: migrationID,
+                let progress = try await transferClient.beginMigrationTransfer(migrationID: migrationID,
                     sourceInstallID: snapshot.installID)
                 let receipts = try await transferClient.migrationResumeCheckpoint(migrationID: migrationID,
                     deviceID: connection.deviceID, sourceInstallID: snapshot.installID, allowDurableCustody: true)
                 try await check()
+                measuresNewTransfer = measuresNewTransfer && receipts.isEmpty
+                    && progress.files.allSatisfy { $0.committedBytes == 0 }
                 remote.recordMigrationRecovery(id: migrationID, receiptCount: receipts.count)
                 remote.setMigrationPhase("接收进度已恢复，完整性待核验")
                 return receipts
@@ -1002,6 +1006,7 @@ final class LocalLibraryModel: ObservableObject {
                     _ = try await transferClient.uploadMigrationFile(
                         at: file, migrationID: migrationID, relativePath: path,
                         byteCount: size, sha256: hash, sourceInstallID: snapshot.installID, beforeChunk: check,
+                        onFirstChunkUploadStarted: measuresNewTransfer ? remote.firstMigrationResourceUploadRecorder : nil,
                         onCommittedBytes: { count in
                             await remote.setMigrationPhase("传输原件")
                             await remote.recordMigrationBytes(count)
@@ -1042,6 +1047,7 @@ final class LocalLibraryModel: ObservableObject {
                 self.shareTaskRecord = pending
                 let receipt = try await transferClient.finishPreparedMigration(
                     at: root, header: header, items: items, handoffToMac: true, beforeChunk: check)
+                remote.recordMigrationHandoff()
                 // The authenticated response is the disconnect boundary. Do not
                 // require a still-live transport after this durable acceptance.
                 try ImageAllMigrationStreamRecord(hostID: connection.hostID, deviceID: connection.deviceID,

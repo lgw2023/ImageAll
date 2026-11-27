@@ -13,6 +13,11 @@ public struct RemoteMigrationTransferMetrics: Sendable {
     private var startedAt: TimeInterval?
     private var uploadStartedAt: TimeInterval?
     private var uploadSeconds: TimeInterval = 0
+    private var firstChunkStartedAt: TimeInterval?
+    public var awaitsFirstResourceUpload: Bool {
+        startedAt != nil && finishedAt == nil && firstChunkStartedAt == nil
+    }
+    public private(set) var resourceUploadToHandoffSeconds: TimeInterval?
     private var finishedAt: TimeInterval?
     public init() {}
     public mutating func begin(at now: TimeInterval) {
@@ -46,6 +51,15 @@ public struct RemoteMigrationTransferMetrics: Sendable {
     public mutating func recordCommittedBytes(_ count: Int64) {
         guard count > 0, count <= Int64.max - confirmedBytes else { return }
         confirmedBytes += count
+    }
+    public mutating func recordFirstResourceUpload(at now: TimeInterval) {
+        guard awaitsFirstResourceUpload, let startedAt, now >= startedAt else { return }
+        firstChunkStartedAt = now
+    }
+    public mutating func recordDurableHandoff(at now: TimeInterval) {
+        guard let firstChunkStartedAt, now >= firstChunkStartedAt,
+              finishedAt == nil, resourceUploadToHandoffSeconds == nil else { return }
+        resourceUploadToHandoffSeconds = now - firstChunkStartedAt
     }
     public mutating func finish(at now: TimeInterval) {
         endUpload(at: now)

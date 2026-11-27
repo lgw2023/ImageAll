@@ -141,6 +141,18 @@ final class RemoteCompanionModel: ObservableObject {
         setMigrationPhase("传输原件")
     }
     func endMigrationUpload() { migrationMetrics.endUpload(at: ProcessInfo.processInfo.systemUptime) }
+    var firstMigrationResourceUploadRecorder: (@Sendable (TimeInterval) async -> Void)? {
+        guard migrationMetrics.awaitsFirstResourceUpload else { return nil }
+        return { [weak self] started in
+            await self?.recordFirstMigrationResourceUpload(at: started)
+        }
+    }
+    private func recordFirstMigrationResourceUpload(at started: TimeInterval) {
+        migrationMetrics.recordFirstResourceUpload(at: started)
+    }
+    func recordMigrationHandoff() {
+        migrationMetrics.recordDurableHandoff(at: ProcessInfo.processInfo.systemUptime)
+    }
     func finishMigrationProgress() {
         migrationDiagnosticHeartbeat.stop()
         sourceRevalidation.stopReading()
@@ -175,6 +187,9 @@ final class RemoteCompanionModel: ObservableObject {
             "elapsedSeconds": migrationMetrics.elapsedSeconds(at: migrationLastDiagnosticAt),
             "activeUploadSeconds": migrationMetrics.activeUploadSeconds(at: migrationLastDiagnosticAt),
             "phaseSeconds": migrationMetrics.phaseSeconds(at: migrationLastDiagnosticAt)]
+        if outcome == "received", let seconds = migrationMetrics.resourceUploadToHandoffSeconds {
+            record["resourceUploadToHandoffSeconds"] = seconds
+        }
         if let rate = migrationMetrics.uploadBytesPerSecond(at: migrationLastDiagnosticAt) {
             record["uploadBytesPerSecond"] = rate
         }

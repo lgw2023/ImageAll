@@ -42,4 +42,23 @@ final class RemoteMigrationTransferMetricsTests: XCTestCase {
         XCTAssertEqual(meter.confirmedBytes, 0)
         XCTAssertNil(meter.uploadBytesPerSecond(at: 100))
     }
+
+    func testHandoffIntervalStartsAtFirstChunkAndRequiresAReceipt() {
+        var meter = RemoteMigrationTransferMetrics()
+        meter.begin(at: 10)
+        meter.recordDurableHandoff(at: 19)
+        XCTAssertNil(meter.resourceUploadToHandoffSeconds)
+        meter.recordFirstResourceUpload(at: 20)
+        meter.recordFirstResourceUpload(at: 23)
+        XCTAssertNil(meter.resourceUploadToHandoffSeconds)
+        meter.recordDurableHandoff(at: 25)
+        meter.recordDurableHandoff(at: 27)
+        meter.finish(at: 30)
+        XCTAssertEqual(meter.resourceUploadToHandoffSeconds, 5)
+        meter.begin(at: 40)
+        meter.recordFirstResourceUpload(at: 41)
+        meter.finish(at: 42)
+        meter.recordDurableHandoff(at: 45)
+        XCTAssertNil(meter.resourceUploadToHandoffSeconds)
+    }
 }

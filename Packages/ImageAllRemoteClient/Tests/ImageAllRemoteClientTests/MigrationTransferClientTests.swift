@@ -71,14 +71,26 @@ final class MigrationTransferClientTests: XCTestCase {
         _ = try await store.append(migrationID: migrationID, authenticatedDeviceID: deviceID,
             relativePath: path, offset: 0, bytes: resourcePrefix, sha256: hash(resourcePrefix))
         let confirmed = ConfirmedTransferBytes()
+        let beforeUpload = ProcessInfo.processInfo.systemUptime
         let uploaded = try await client.uploadMigrationFile(
             at: resourceURL, migrationID: migrationID, relativePath: path,
             byteCount: Int64(resourceBytes.count), sha256: hash(resourceBytes), sourceInstallID: installID,
+            onFirstChunkUploadStarted: { await confirmed.recordStart($0) },
             onCommittedBytes: { await confirmed.add($0) }
         )
         let confirmedTotal = await confirmed.total
+        let starts = await confirmed.uploadStarts
+        XCTAssertEqual(starts.count, 1)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(starts.first), beforeUpload)
         XCTAssertEqual(confirmedTotal, Int64(resourceBytes.count - resourcePrefix.count),
                        "resumed bytes must not inflate the current transfer speed")
+        _ = try await client.uploadMigrationFile(
+            at: resourceURL, migrationID: migrationID, relativePath: path,
+            byteCount: Int64(resourceBytes.count), sha256: hash(resourceBytes), sourceInstallID: installID,
+            onFirstChunkUploadStarted: { await confirmed.recordStart($0) }
+        )
+        let startsAfterReplay = await confirmed.uploadStarts
+        XCTAssertEqual(startsAfterReplay, starts)
         XCTAssertFalse(uploaded.sealed)
         XCTAssertEqual(uploaded.files.first { $0.relativePath == path }?.committedBytes,
                        Int64(resourceBytes.count))
@@ -621,7 +633,9 @@ private actor PreparedFileGate {
 
 private actor ConfirmedTransferBytes {
     private(set) var total: Int64 = 0
+    private(set) var uploadStarts: [TimeInterval] = []
     func add(_ count: Int64) { total += count }
+    func recordStart(_ start: TimeInterval) { uploadStarts.append(start) }
 }
 
 private actor InvalidProgressTransport: RemoteHTTPTransporting {

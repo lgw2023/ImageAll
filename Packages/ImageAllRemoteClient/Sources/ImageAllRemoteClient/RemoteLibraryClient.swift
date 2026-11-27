@@ -248,7 +248,8 @@ public struct RemoteLibraryClient: Sendable {
 
     public func uploadMigrationChunk(
         migrationID: UUID, relativePath: String, offset: Int64, bytes: Data,
-        fileProgressOnly: Bool = false
+        fileProgressOnly: Bool = false,
+        onUploadStarted: (@Sendable (TimeInterval) async -> Void)? = nil
     ) async throws -> ImageAllMigrationTransferProgress {
         guard !bytes.isEmpty,
               bytes.count <= ImageAllMigrationTransferStore.defaultMaximumChunkBytes else {
@@ -270,9 +271,12 @@ public struct RemoteLibraryClient: Sendable {
         )
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.httpBody = bytes
+        let startedAt = onUploadStarted.map { _ in ProcessInfo.processInfo.systemUptime }
         let (data, response) = try await transport.data(for: request)
         try Self.validate(response: response, data: data)
-        return try decoder.decode(ImageAllMigrationTransferProgress.self, from: data)
+        let progress = try decoder.decode(ImageAllMigrationTransferProgress.self, from: data)
+        if let startedAt { await onUploadStarted?(startedAt) }
+        return progress
     }
 
     public func verifyMigrationResource(
@@ -353,11 +357,14 @@ public struct RemoteLibraryClient: Sendable {
     /// interrupted upload. This is a durable byte-count acknowledgement only;
     /// callers must still seal and compare the complete archive before claiming
     /// verification. This method never deletes or modifies the source file.
+    /// The optional first-chunk callback reports the upload start after its ACK.
+    /// A fully committed file takes no new upload sample.
     @discardableResult
     public func uploadMigrationFile(
         at file: URL, migrationID: UUID, relativePath: String,
         byteCount: Int64, sha256: String, sourceInstallID: UUID? = nil,
         beforeChunk: @Sendable () async throws -> Void = {},
+        onFirstChunkUploadStarted: (@Sendable (TimeInterval) async -> Void)? = nil,
         onCommittedBytes: @Sendable (Int64) async -> Void = { _ in }
     ) async throws -> ImageAllMigrationTransferProgress {
         guard byteCount > 0, sha256.count == 64,
@@ -423,7 +430,7 @@ public struct RemoteLibraryClient: Sendable {
             if offset >= committed {
                 progress = try await uploadMigrationChunk(
                     migrationID: migrationID, relativePath: relativePath, offset: offset, bytes: bytes,
-                    fileProgressOnly: true
+                    fileProgressOnly: true, onUploadStarted: offset == committed ? onFirstChunkUploadStarted : nil
                 )
                 guard try committedOffset(progress) == offset + Int64(bytes.count) else {
                     throw RemoteAPIError(code: .conflict, message: "receiver did not commit chunk")
