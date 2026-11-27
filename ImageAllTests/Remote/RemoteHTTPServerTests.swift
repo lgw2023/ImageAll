@@ -4436,6 +4436,7 @@ final class RemoteHTTPServerTests: XCTestCase {
         let pairingStore = makePairingStore(listenPort: Int(port))
         let (server, store) = makeServer(port: port, pairingStore: pairingStore)
         try await server.start()
+        defer { Task { await server.stop() } }
         try await Task.sleep(nanoseconds: 150_000_000)
 
         let offer = await store.issueOffer()
@@ -4451,13 +4452,22 @@ final class RemoteHTTPServerTests: XCTestCase {
             )
         )
         let (data, response) = try await URLSession.shared.data(for: request)
-        await server.stop()
 
         let http = try XCTUnwrap(response as? HTTPURLResponse)
         XCTAssertEqual(http.statusCode, 200)
         let tokens = try JSONDecoder().decode(RemoteSessionTokens.self, from: data)
         XCTAssertFalse(tokens.accessToken.isEmpty)
         XCTAssertFalse(tokens.refreshToken.isEmpty)
+
+        let mobile = RemoteLibraryClient(endpoint: try .init(host: "127.0.0.1", port: Int(port), accessToken: ""))
+        let replacement = String(repeating: "a", count: 64)
+        let refresh = RemoteTokenRefreshRequest(deviceID: tokens.deviceID, refreshToken: tokens.refreshToken,
+                                                replacementRefreshToken: replacement)
+        _ = try await mobile.refreshSession(refresh)
+        let replay = try await mobile.refreshSession(refresh)
+        XCTAssertEqual(replay.deviceID, tokens.deviceID)
+        XCTAssertEqual(replay.refreshToken, replacement)
+        await server.stop()
     }
 
     func testWebPairingURLKeepsOneTimeTokenInFragment() throws {

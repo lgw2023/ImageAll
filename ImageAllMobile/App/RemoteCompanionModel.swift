@@ -2192,7 +2192,7 @@ final class RemoteCompanionModel: ObservableObject {
                 sendAuthorization: false
             )
             let tokens = try await bootstrap.refreshSession(
-                RemoteTokenRefreshRequest(deviceID: deviceID, refreshToken: refresh)
+                credentialVault.prepareRefresh(deviceID: deviceID, refreshToken: refresh)
             )
             try RemoteSessionIdentityValidator.validate(
                 tokens,
@@ -2234,9 +2234,10 @@ final class RemoteCompanionModel: ObservableObject {
                 return "配对二维码已过期，请在 Mac 上刷新后重新扫码。"
             case (.badRequest, "invalidToken"):
                 return "配对二维码已失效或已使用，请在 Mac 上刷新后重新扫码。"
-            case (.unauthorized, "unknownDevice"),
-                 (.unauthorized, "invalidRefreshToken"):
-                return "此设备的配对授权已失效。请先清除此 iPhone 的配对，再扫描 Mac 上的新二维码。"
+            case (.unauthorized, "unknownDevice"):
+                return "Mac 找不到这台 iPhone 的配对记录。请核对 Mac 身份后，通过 USB 或二维码重新配对。"
+            case (.unauthorized, "invalidRefreshToken"):
+                return "Mac 无法验证此 iPhone 的旧配对凭据。请核对 Mac 身份后，通过 USB 或二维码重新配对。"
             default:
                 return apiError.localizedDescription
             }
@@ -2349,16 +2350,13 @@ final class RemoteCompanionModel: ObservableObject {
         var storageWarning: String?
         do {
             try credentialVault.saveRefreshToken(tokens.refreshToken)
-            storedRefreshToken = tokens.refreshToken
-            hasStoredPairing = true
+            defaults.removeObject(forKey: DefaultsKey.token)
+            defaults.removeObject(forKey: DefaultsKey.refresh)
         } catch {
-            storedRefreshToken = tokens.refreshToken
-            hasStoredPairing = true
-            try? credentialVault.deleteRefreshToken()
-            storageWarning = "Keychain 保存失败，当前会话可用，重启后需重新配对：\(error.localizedDescription)"
+            storageWarning = "Keychain 未能保存最新凭据，当前会话仍可用：\(error.localizedDescription)"
         }
-        defaults.removeObject(forKey: DefaultsKey.token)
-        defaults.removeObject(forKey: DefaultsKey.refresh)
+        storedRefreshToken = tokens.refreshToken
+        hasStoredPairing = true
         defaults.set(tokens.deviceID.uuidString, forKey: DefaultsKey.deviceID)
         defaults.set(tokens.hostID.uuidString, forKey: DefaultsKey.hostID)
         defaults.set(tokens.certificateFingerprintSHA256, forKey: DefaultsKey.fingerprint)
@@ -2631,7 +2629,7 @@ final class RemoteCompanionModel: ObservableObject {
             sendAuthorization: false
         )
         let tokens = try await bootstrap.refreshSession(
-            RemoteTokenRefreshRequest(deviceID: deviceID, refreshToken: refresh)
+            credentialVault.prepareRefresh(deviceID: deviceID, refreshToken: refresh)
         )
         try RemoteSessionIdentityValidator.validate(
             tokens,

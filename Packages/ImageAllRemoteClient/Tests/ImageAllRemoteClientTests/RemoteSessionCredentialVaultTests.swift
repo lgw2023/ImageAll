@@ -92,6 +92,41 @@ final class RemoteSessionCredentialVaultTests: XCTestCase {
         XCTAssertNil(try vault.loadRefreshToken())
     }
 
+    func testPreparedRefreshSurvivesRestartAndFailedCommit() throws {
+        let store = InMemoryRemoteSecureCredentialStore()
+        let deviceID = UUID()
+        let original = RemoteSessionCredentialVault(secureStore: store)
+        try original.saveRefreshToken("current-token")
+        let request = try original.prepareRefresh(deviceID: deviceID, refreshToken: "current-token")
+        let next = try XCTUnwrap(request.replacementRefreshToken)
+        XCTAssertNotEqual(next, request.refreshToken)
+
+        let restarted = RemoteSessionCredentialVault(secureStore: store)
+        let reloaded = try XCTUnwrap(restarted.loadRefreshToken())
+        XCTAssertEqual(reloaded, "current-token")
+        XCTAssertEqual(try restarted.prepareRefresh(deviceID: deviceID, refreshToken: reloaded), request)
+        store.saveError = TestStoreError.unavailable
+        XCTAssertThrowsError(try restarted.saveRefreshToken(next))
+        XCTAssertEqual(try restarted.prepareRefresh(deviceID: deviceID, refreshToken: next), request)
+        XCTAssertThrowsError(try restarted.prepareRefresh(deviceID: UUID(), refreshToken: reloaded))
+
+        store.saveError = nil
+        try restarted.saveRefreshToken(next)
+        XCTAssertEqual(try restarted.loadRefreshToken(), next)
+        let later = try restarted.prepareRefresh(deviceID: deviceID, refreshToken: next)
+        XCTAssertEqual(later.refreshToken, next)
+        XCTAssertNotEqual(later.replacementRefreshToken, next)
+    }
+
+    func testUnableToStageRefreshPreservesCurrentTokenAndProducesNoRequest() throws {
+        let store = InMemoryRemoteSecureCredentialStore()
+        let vault = RemoteSessionCredentialVault(secureStore: store)
+        try vault.saveRefreshToken("current-token")
+        store.saveError = TestStoreError.unavailable
+        XCTAssertThrowsError(try vault.prepareRefresh(deviceID: UUID(), refreshToken: "current-token"))
+        XCTAssertEqual(try vault.loadRefreshToken(), "current-token")
+    }
+
     func testPreservesStoredRefreshTokenWhenDeleteFails() throws {
         let secureStore = InMemoryRemoteSecureCredentialStore()
         secureStore.data = Data("secure-refresh".utf8)

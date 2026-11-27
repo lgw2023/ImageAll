@@ -58,6 +58,7 @@ actor RemotePairingStore {
         var deviceName: String
         let publicKeyFingerprint: String
         var refreshTokenHash: String
+        var refreshPredecessorHash: String? = nil
         let pairedAtMs: Int64
         var lastSeenAtMs: Int64?
     }
@@ -174,23 +175,36 @@ actor RemotePairingStore {
         guard var record = devices[request.deviceID] else {
             throw PairingError.unknownDevice
         }
-        guard record.refreshTokenHash == Self.sha256Hex(request.refreshToken) else {
+        if let replacement = request.replacementRefreshToken,
+           (!RemoteTokenRefreshRequest.isValidReplacementRefreshToken(replacement) || replacement == request.refreshToken) {
             throw PairingError.invalidRefreshToken
         }
+        let predecessor = Self.sha256Hex(request.refreshToken)
+        let refreshToken = request.replacementRefreshToken ?? Self.randomURLSafeToken(byteCount: 48)
+        let successor = Self.sha256Hex(refreshToken)
         let now = Date()
+        if record.refreshTokenHash == predecessor {
+            record.refreshTokenHash = successor
+            record.refreshPredecessorHash = request.replacementRefreshToken == nil ? nil : predecessor
+            record.lastSeenAtMs = Self.milliseconds(now)
+            var updated = devices
+            updated[record.deviceID] = record
+            try persist(updated)
+            devices = updated
+        } else {
+            // A replay must prove possession of the committed successor as well as its predecessor.
+            guard request.replacementRefreshToken != nil, record.refreshTokenHash == successor,
+                  record.refreshPredecessorHash == predecessor else { throw PairingError.invalidRefreshToken }
+            touchLastSeen(deviceID: record.deviceID)
+        }
         let (accessToken, accessExpiresAt) = issueAccessToken(deviceID: record.deviceID, now: now)
-        let newRefreshToken = Self.randomURLSafeToken(byteCount: 48)
-        record.refreshTokenHash = Self.sha256Hex(newRefreshToken)
-        record.lastSeenAtMs = Self.milliseconds(now)
-        devices[record.deviceID] = record
-        save()
 
         return RemoteSessionTokens(
             deviceID: record.deviceID,
             hostID: hostContext.hostID,
             accessToken: accessToken,
             accessExpiresAtMs: Self.milliseconds(accessExpiresAt),
-            refreshToken: newRefreshToken,
+            refreshToken: refreshToken,
             certificateFingerprintSHA256: hostContext.certificateFingerprintSHA256,
             usesTLS: hostContext.usesTLS,
             listenPort: hostContext.listenPort,
@@ -276,17 +290,17 @@ actor RemotePairingStore {
     }
 
     private func save() {
-        let state = PersistedState(devices: Array(devices.values))
         do {
-            try FileManager.default.createDirectory(
-                at: storageURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: storageURL, options: .atomic)
+            try persist(devices)
         } catch {
             logger.error("Remote pairing state save failed: \(String(describing: error), privacy: .public)")
         }
+    }
+
+    private func persist(_ records: [UUID: PairedDeviceRecord]) throws {
+        try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let state = PersistedState(devices: Array(records.values))
+        try JSONEncoder().encode(state).write(to: storageURL, options: .atomic)
     }
 
     private static func milliseconds(_ date: Date) -> Int64 {

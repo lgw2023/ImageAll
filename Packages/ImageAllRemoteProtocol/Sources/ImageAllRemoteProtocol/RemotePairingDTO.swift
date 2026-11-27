@@ -83,10 +83,18 @@ public struct RemoteSessionTokens: Codable, Sendable, Equatable {
 public struct RemoteTokenRefreshRequest: Codable, Sendable, Equatable {
     public let deviceID: UUID
     public let refreshToken: String
+    public let replacementRefreshToken: String?
 
-    public init(deviceID: UUID, refreshToken: String) {
+    public init(deviceID: UUID, refreshToken: String, replacementRefreshToken: String? = nil) {
         self.deviceID = deviceID
         self.refreshToken = refreshToken
+        self.replacementRefreshToken = replacementRefreshToken
+    }
+
+    public static func isValidReplacementRefreshToken(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { byte in
+            (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 || byte == 95
+        }
     }
 }
 

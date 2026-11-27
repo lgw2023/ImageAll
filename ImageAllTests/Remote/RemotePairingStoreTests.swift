@@ -199,6 +199,71 @@ final class RemotePairingStoreTests: XCTestCase {
         }
     }
 
+    func testCommittedRefreshCanBeReplayedAfterRestartWithoutAcceptingTheOldTokenAlone() async throws {
+        let storage = tempStorageURL()
+        defer { try? FileManager.default.removeItem(at: storage.deletingLastPathComponent()) }
+        let context = makeContext()
+        let original = RemotePairingStore(hostContext: context, storageURL: storage)
+        let offer = await original.issueOffer()
+        let paired = try await original.completePairing(.init(pairingToken: offer.pairingToken,
+            deviceName: "Synthetic iPhone", devicePublicKeySPKI_SHA256: "synthetic"))
+        let successor = String(repeating: "a", count: 64)
+        let request = RemoteTokenRefreshRequest(deviceID: paired.deviceID, refreshToken: paired.refreshToken,
+                                                replacementRefreshToken: successor)
+        _ = try await original.refresh(request) // The first response never reaches the phone's credential store.
+
+        let restarted = RemotePairingStore(hostContext: context, storageURL: storage)
+        let replay = try await restarted.refresh(request)
+        XCTAssertEqual(replay.deviceID, paired.deviceID)
+        XCTAssertEqual(replay.hostID, paired.hostID)
+        XCTAssertEqual(replay.refreshToken, successor)
+        XCTAssertNotEqual(replay.accessToken, paired.accessToken)
+
+        for rejected in [
+            RemoteTokenRefreshRequest(deviceID: paired.deviceID, refreshToken: paired.refreshToken),
+            .init(deviceID: paired.deviceID, refreshToken: paired.refreshToken, replacementRefreshToken: String(repeating: "b", count: 64)),
+            .init(deviceID: paired.deviceID, refreshToken: "unrelated-predecessor", replacementRefreshToken: successor),
+        ] {
+            do { _ = try await restarted.refresh(rejected); XCTFail("expected an invalid refresh") }
+            catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .invalidRefreshToken) }
+        }
+        let later = RemoteTokenRefreshRequest(deviceID: paired.deviceID, refreshToken: successor,
+                                              replacementRefreshToken: String(repeating: "c", count: 64))
+        _ = try await restarted.refresh(later)
+        do { _ = try await restarted.refresh(request); XCTFail("previous rotation remained replayable") }
+        catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .invalidRefreshToken) }
+        await restarted.revoke(deviceID: paired.deviceID)
+        let afterRevocation = RemotePairingStore(hostContext: context, storageURL: storage)
+        do { _ = try await afterRevocation.refresh(later); XCTFail("revoked device refreshed") }
+        catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .unknownDevice) }
+    }
+
+    func testRefreshPersistenceFailureKeepsThePriorCredentialCurrent() async throws {
+        let storage = tempStorageURL()
+        defer { try? FileManager.default.removeItem(at: storage.deletingLastPathComponent()) }
+        let store = RemotePairingStore(hostContext: makeContext(), storageURL: storage)
+        let offer = await store.issueOffer()
+        let paired = try await store.completePairing(.init(pairingToken: offer.pairingToken,
+            deviceName: "Synthetic iPhone", devicePublicKeySPKI_SHA256: "synthetic"))
+        let backup = storage.deletingLastPathComponent().appendingPathComponent("saved.json")
+        try FileManager.default.moveItem(at: storage, to: backup)
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: false)
+        let first = RemoteTokenRefreshRequest(deviceID: paired.deviceID, refreshToken: paired.refreshToken,
+                                               replacementRefreshToken: String(repeating: "a", count: 64))
+        do {
+            _ = try await store.refresh(first)
+            XCTFail("refresh succeeded without durable storage")
+        } catch is RemotePairingStore.PairingError {
+            XCTFail("persistence failure must not reject the current credential")
+        } catch { }
+        try FileManager.default.removeItem(at: storage)
+        try FileManager.default.moveItem(at: backup, to: storage)
+        let next = String(repeating: "b", count: 64)
+        let result = try await store.refresh(.init(deviceID: paired.deviceID, refreshToken: paired.refreshToken,
+                                                   replacementRefreshToken: next))
+        XCTAssertEqual(result.refreshToken, next)
+    }
+
     func testPublicEndpointIsBoundIntoOfferAndRotatedSession() async throws {
         let publicURL = "https://imageall.ultrahardcore.net"
         let store = RemotePairingStore(

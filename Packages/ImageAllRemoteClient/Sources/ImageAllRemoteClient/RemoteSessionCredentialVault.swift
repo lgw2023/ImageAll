@@ -1,8 +1,10 @@
 import Foundation
+import ImageAllRemoteProtocol
 import Security
 
 public enum RemoteSessionCredentialVaultError: Error, Equatable, Sendable {
     case invalidRefreshToken
+    case refreshEntropyUnavailable
 }
 
 extension RemoteSessionCredentialVaultError: LocalizedError {
@@ -10,6 +12,8 @@ extension RemoteSessionCredentialVaultError: LocalizedError {
         switch self {
         case .invalidRefreshToken:
             "会话刷新凭据无效"
+        case .refreshEntropyUnavailable:
+            "无法生成安全的会话刷新凭据"
         }
     }
 }
@@ -37,6 +41,7 @@ public struct RemoteSessionCredentialLoadResult: Equatable, Sendable {
 
 public struct RemoteSessionCredentialVault {
     private let secureStore: any RemoteSecureCredentialStoring
+    private static let pendingPrefix = Data("ImageAll.PendingRefresh.1\n".utf8)
 
     public init(service: String, account: String) {
         secureStore = RemoteKeychainCredentialStore(
@@ -59,11 +64,46 @@ public struct RemoteSessionCredentialVault {
 
     public func loadRefreshToken() throws -> String? {
         guard let data = try secureStore.load() else { return nil }
+        if let pending = try Self.pendingRequest(in: data) { return pending.refreshToken }
         guard let refreshToken = String(data: data, encoding: .utf8) else {
             throw RemoteSessionCredentialVaultError.invalidRefreshToken
         }
         try Self.validate(refreshToken)
         return refreshToken
+    }
+
+    /// Persist the proposed successor before the caller can send this refresh.
+    /// A saved request survives timeout, cancellation and process exit.
+    public func prepareRefresh(deviceID: UUID, refreshToken: String) throws -> RemoteTokenRefreshRequest {
+        try Self.validate(refreshToken)
+        if let data = try secureStore.load(), let pending = try Self.pendingRequest(in: data) {
+            guard pending.deviceID == deviceID else { throw RemoteSessionCredentialVaultError.invalidRefreshToken }
+            if pending.refreshToken == refreshToken || pending.replacementRefreshToken == refreshToken { return pending }
+        }
+        var bytes = Data(count: 48)
+        let status = bytes.withUnsafeMutableBytes { buffer in
+            SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
+        }
+        guard status == errSecSuccess else { throw RemoteSessionCredentialVaultError.refreshEntropyUnavailable }
+        let successor = bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+        let request = RemoteTokenRefreshRequest(deviceID: deviceID, refreshToken: refreshToken,
+                                                replacementRefreshToken: successor)
+        var encoded = Self.pendingPrefix
+        encoded.append(try JSONEncoder().encode(request))
+        try secureStore.save(encoded)
+        return request
+    }
+
+    private static func pendingRequest(in data: Data) throws -> RemoteTokenRefreshRequest? {
+        guard data.starts(with: pendingPrefix) else { return nil }
+        guard let request = try? JSONDecoder().decode(RemoteTokenRefreshRequest.self, from: data.dropFirst(pendingPrefix.count)),
+              let replacement = request.replacementRefreshToken, replacement != request.refreshToken,
+              RemoteTokenRefreshRequest.isValidReplacementRefreshToken(replacement) else {
+            throw RemoteSessionCredentialVaultError.invalidRefreshToken
+        }
+        try validate(request.refreshToken)
+        return request
     }
 
     public func loadMigratingLegacy(
