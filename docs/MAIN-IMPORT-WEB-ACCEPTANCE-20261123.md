@@ -31,6 +31,6 @@
 
 本批接收计时与实体 USB 观察均已启动，证据位于 `MainImportWeb-20261123.mIae7H/Phone/Live-20261127.0M7843`。面板仍在等待手机 ImageAll，设备查询确认手机已重新锁屏。需要在手机重新解锁并回到前台后观察自动连接，并由用户确认和发送新增批次。此时接收端尚未观察到本批数据，Mac App 和观察器保持运行。
 
-手机再次解锁后，iOS 拒绝启动已安装的 ImageAll。旧开发描述文件已于 11 月 2 日过期。用 `7a067c38` 对原 iPhone 重新签名构建并原位续装，团队、Bundle ID、签名证书和签名权限均相同。新描述文件包含原 iPhone，有效至 12 月 4 日 10:22（北京时间）。设备安装成功，续装前后 `active-task.json` 的 SHA-256 一致。iPhone 的 SpringBoard 日志明确要求用户信任新描述文件，待用户在手机端完成系统确认后再继续实机导入。签名、安装及启动证据位于 `MainImportWeb-20261123.mIae7H/Phone/Signing-20261127.AWFCFX`。
+手机再次解锁后，iOS 拒绝启动已安装的 ImageAll。旧开发描述文件已于 11 月 2 日过期。用 `7a067c38` 对原 iPhone 重新签名构建并原位续装，团队、Bundle ID、签名证书和签名权限均相同。新描述文件包含原 iPhone，有效至 12 月 4 日 10:22（北京时间）。设备安装成功，续装前后 `active-task.json` 的 SHA-256 一致。iPhone 的 SpringBoard 日志明确要求用户信任新描述文件。用户在手机完成系统确认后，实机启动成功，Mac 既有来源面板随即自动显示「USB 已连接」。签名、安装及启动证据位于 `MainImportWeb-20261123.mIae7H/Phone/Signing-20261127.AWFCFX`。
 
 Companion 后续按明确的用户流程逐项取用。来源信息恢复若扩展，先复核原件归档身份并只读重新授权。Mac 视频和 SSD1 迁移按实际回归或发布需求复验。自动化测试使用独立合成数据。11 月 23 日的实机准备只观察了日常界面的来源状态和聚合数量，当时 HDD2 未挂载。[ADR-123](ADR-123-IPHONE-SOURCE-INFORMATION-BACKUP.md)
