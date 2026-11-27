@@ -591,6 +591,19 @@ enum RemoteHostProcessHolder {
         return await pairingStore.issueOffer(ttl: ttl)
     }
 
+    static func sourceRecoveryOffer(deviceID: UUID, install: UUID, epoch: UUID) async throws -> RemotePairingOffer {
+        guard let pairing = await state.pairingStore, let sync = try await state.syncStoreForUI(),
+              let projection = await sync.projection(deviceID: deviceID),
+              projection.installID == install, projection.sourceEpoch == epoch else {
+            throw RemoteAPIError(code: .conflict, message: "原设备与来源的整理记录不匹配。")
+        }
+        return try await pairing.issueSourceRecovery(deviceID: deviceID)
+    }
+
+    static func cancelSourceRecovery(_ token: String) async {
+        await state.pairingStore?.cancelSourceRecovery(token: token)
+    }
+
     static func currentOffer() async -> RemotePairingOffer? {
         await state.pairingStore?.currentOffer()
     }

@@ -3256,6 +3256,17 @@ public actor LocalLibraryStore {
         )
     }
 
+    /// Read the original pairing even while a newer credential is installed.
+    public func boundSyncDevice(for hostID: UUID) throws -> UUID? {
+        let host = try requiredIdentity("sync_host_id")
+        let device = try requiredIdentity("sync_device_id")
+        if host.isEmpty && device.isEmpty { return nil }
+        guard UUID(uuidString: host) == hostID, let id = UUID(uuidString: device) else {
+            throw LocalLibraryError.syncIdentityChanged
+        }
+        return id
+    }
+
     private func bindSyncIdentity(hostID: UUID, deviceID: UUID) throws {
         let savedHost = try requiredIdentity("sync_host_id")
         let savedDevice = try requiredIdentity("sync_device_id")

@@ -7,6 +7,7 @@ public struct RemotePairingOffer: Codable, Sendable, Equatable {
     public let usesTLS: Bool
     public let certificateFingerprintSHA256: String
     public let pairingToken: String
+    public let restoresUSBSource: Bool?
     public let expiresAtMs: Int64
     public let protocolVersion: Int
     public let publicBaseURL: String?
@@ -20,8 +21,10 @@ public struct RemotePairingOffer: Codable, Sendable, Equatable {
         pairingToken: String,
         expiresAtMs: Int64,
         protocolVersion: Int = RemoteProtocolVersion.current,
-        publicBaseURL: String? = nil
+        publicBaseURL: String? = nil,
+        restoresUSBSource: Bool? = nil
     ) {
+        self.restoresUSBSource = restoresUSBSource
         self.hostID = hostID
         self.hostDisplayName = hostDisplayName
         self.listenPort = listenPort
@@ -39,7 +42,10 @@ public struct RemotePairingCompleteRequest: Codable, Sendable, Equatable {
     public let deviceName: String
     public let devicePublicKeySPKI_SHA256: String
 
-    public init(pairingToken: String, deviceName: String, devicePublicKeySPKI_SHA256: String) {
+    public let restoringDeviceID: UUID?
+
+    public init(pairingToken: String, deviceName: String, devicePublicKeySPKI_SHA256: String, restoringDeviceID: UUID? = nil) {
+        self.restoringDeviceID = restoringDeviceID
         self.pairingToken = pairingToken
         self.deviceName = deviceName
         self.devicePublicKeySPKI_SHA256 = devicePublicKeySPKI_SHA256

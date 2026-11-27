@@ -23,6 +23,8 @@ private struct RemotePreviewImageCacheEntry {
 
 @MainActor
 final class RemoteCompanionModel: ObservableObject {
+    static let sourcePairingInstructions = "请在 Mac 的原 iPhone 来源打开“从此 iPhone 继续导入”，点“恢复原 iPhone 配对”。"
+    var boundSourceDevice: ((UUID) async throws -> UUID?)?
     @Published var host: String
     @Published var port: String
     @Published var accessToken: String
@@ -446,7 +448,8 @@ final class RemoteCompanionModel: ObservableObject {
             self.usbStatus = "USB 通道已连接，正在验证 Mac 配对身份"
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.hasStoredPairing { await self.reconnectStoredSession() }
+                if offer.restoresUSBSource == true { await self.pair(using: offer, requiresSavedCredential: true) }
+                else if self.hasStoredPairing { await self.reconnectStoredSession() }
                 else { await self.pair(using: offer) }
                 guard self.transportGeneration == transportID, self.usbOffer == offer else { return }
                 self.usbStatus = self.isConnected ? "USB 有线已连接 · 数据沿线缆传输" : "USB 通道已建立，但配对未完成：\(self.statusMessage ?? "请重试")"
@@ -569,6 +572,17 @@ final class RemoteCompanionModel: ObservableObject {
         defer { isBusy = false }
         do {
             try RemotePairingPayloadDecoder.validate(offer)
+            var restoringDevice: UUID?
+            if offer.restoresUSBSource == true {
+                guard requiresSavedCredential, usbOffer == offer, usbSelected, canAutomaticallyResumeUSB(offer),
+                      let original = try await boundSourceDevice?(offer.hostID) else {
+                    throw RemoteAPIError(code: .conflict, message: "此手机的原来源或已保存的 Mac 身份不匹配。")
+                }
+                restoringDevice = original
+            } else if requiresSavedCredential, try await boundSourceDevice?(offer.hostID) != nil {
+                throw RemoteAPIError(code: .conflict, message: Self.sourcePairingInstructions)
+            }
+            guard recoveryMachine.isCurrent(generation) else { throw CancellationError() }
             let publicURL = RemotePublicEndpoint.normalizedHTTPSBaseURL(
                 offer.publicBaseURL
             )
@@ -609,7 +623,7 @@ final class RemoteCompanionModel: ObservableObject {
                 RemotePairingCompleteRequest(
                     pairingToken: offer.pairingToken,
                     deviceName: UIDevice.current.name,
-                    devicePublicKeySPKI_SHA256: deviceKey
+                    devicePublicKeySPKI_SHA256: deviceKey, restoringDeviceID: restoringDevice
                 )
             )
             try RemoteSessionIdentityValidator.validate(
@@ -620,6 +634,7 @@ final class RemoteCompanionModel: ObservableObject {
                 expectedPublicBaseURL: publicURL
             )
             guard recoveryMachine.isCurrent(generation) else { throw CancellationError() }
+            if let restoringDevice, restoringDevice != tokens.deviceID { throw RemoteAPIError(code: .conflict, message: "原来源设备身份不匹配。") }
             let storageWarning = try applySession(tokens, requiresSavedCredential: requiresSavedCredential)
             let pairedClient = try makeClient(
                 accessToken: tokens.accessToken,
@@ -913,6 +928,7 @@ final class RemoteCompanionModel: ObservableObject {
                 message: "请先以配对设备连接支持本机图库同步的 Mac"
             )
         }
+        try await validateSourcePairing(sessionTokens)
         let request = Self.localLibraryRequest(snapshot, hostID: sessionTokens.hostID)
         let receipt: RemoteLocalLibrarySnapshotReceipt
         if try JSONEncoder().encode(request).count > 200 * 1_024 || request.selectedAssetIDs.count > 1_024 {
@@ -946,6 +962,7 @@ final class RemoteCompanionModel: ObservableObject {
               capabilities.hostID == sessionTokens.hostID else {
             throw RemoteAPIError(code: .unauthorized, message: "请先连接已配对的 Mac")
         }
+        try await validateSourcePairing(sessionTokens)
         let request = Self.localLibraryRequest(snapshot, hostID: sessionTokens.hostID)
         let lookup = try RemoteLocalLibrarySnapshotReceiptLookup(request: request)
         let result: RemoteLocalLibrarySnapshotReceiptLookupResult
@@ -964,6 +981,15 @@ final class RemoteCompanionModel: ObservableObject {
             }
         }
         return (true, result.receipt)
+    }
+
+    private func validateSourcePairing(_ tokens: RemoteSessionTokens) async throws {
+        if let original = try await boundSourceDevice?(tokens.hostID), original != tokens.deviceID {
+            throw RemoteAPIError(code: .conflict, message: Self.sourcePairingInstructions)
+        }
+        guard self.sessionTokens?.deviceID == tokens.deviceID, self.sessionTokens?.hostID == tokens.hostID else {
+            throw ImageAllUSBError.disconnected
+        }
     }
 
     private static func localLibraryRequest(

@@ -58,6 +58,7 @@ private struct ImageAllMobileRootView: View {
             RemoteCompanionRootView(model: model)
                 .tabItem { Label("Mac 图库", systemImage: "desktopcomputer") }
         }
+        .onAppear { model.boundSourceDevice = { try await localModel.boundSyncDevice(for: $0) } }
         .sheet(isPresented: Binding(
             get: { model.requiresUSBIdentityConfirmation },
             set: { _ in }

@@ -78,6 +78,7 @@ actor RemotePairingStore {
     private var hostContext: HostContext
     private var devices: [UUID: PairedDeviceRecord] = [:]
     private var activeOffer: RemotePairingOffer?
+    private var sourceRecovery: (deviceID: UUID, offer: RemotePairingOffer)?
     private var accessTokens: [String: AccessTokenRecord] = [:]
 
     init(
@@ -95,9 +96,27 @@ actor RemotePairingStore {
 
     @discardableResult
     func issueOffer(ttl: TimeInterval = RemotePairingStore.defaultOfferLifetime) -> RemotePairingOffer {
+        let offer = makeOffer(ttl: ttl)
+        activeOffer = offer
+        return offer
+    }
+
+    /// Sent directly to one physical USB peer, never returned by currentOffer().
+    func issueSourceRecovery(deviceID: UUID) throws -> RemotePairingOffer {
+        guard hostContext.usesTLS, devices[deviceID] != nil else { throw PairingError.unknownDevice }
+        let offer = makeOffer(ttl: Self.defaultOfferLifetime, restoresUSBSource: true)
+        sourceRecovery = (deviceID, offer)
+        return offer
+    }
+
+    func cancelSourceRecovery(token: String) {
+        if sourceRecovery?.offer.pairingToken == token { sourceRecovery = nil }
+    }
+
+    private func makeOffer(ttl: TimeInterval, restoresUSBSource: Bool? = nil) -> RemotePairingOffer {
         let token = Self.randomURLSafeToken()
         let expiresAt = Date().addingTimeInterval(ttl)
-        let offer = RemotePairingOffer(
+        return RemotePairingOffer(
             hostID: hostContext.hostID,
             hostDisplayName: hostContext.hostDisplayName,
             listenPort: hostContext.listenPort,
@@ -106,10 +125,9 @@ actor RemotePairingStore {
             pairingToken: token,
             expiresAtMs: Self.milliseconds(expiresAt),
             protocolVersion: hostContext.protocolVersion,
-            publicBaseURL: hostContext.publicBaseURL
+            publicBaseURL: hostContext.publicBaseURL,
+            restoresUSBSource: restoresUSBSource
         )
-        activeOffer = offer
-        return offer
     }
 
     /// The currently active offer, or `nil` if none was issued or it has expired.
@@ -131,29 +149,38 @@ actor RemotePairingStore {
     /// Consumes the active offer (single-use) and mints a new paired device with session
     /// tokens. Throws `PairingError` on missing/expired/mismatched token.
     func completePairing(_ request: RemotePairingCompleteRequest) throws -> RemoteSessionTokens {
-        guard let offer = currentOffer() else {
-            throw PairingError.noActiveOffer
-        }
-        guard offer.pairingToken == request.pairingToken else {
-            throw PairingError.invalidToken
-        }
-        // Single-use: consume regardless of downstream outcome once the token has matched.
-        activeOffer = nil
-
-        let deviceID = UUID()
         let now = Date()
-        let (accessToken, accessExpiresAt) = issueAccessToken(deviceID: deviceID, now: now)
+        let deviceID: UUID
+        let pairedAtMs: Int64
+        if let requested = request.restoringDeviceID {
+            guard let grant = sourceRecovery, grant.offer.expiresAtMs > Self.milliseconds(now),
+                  grant.offer.pairingToken == request.pairingToken, grant.deviceID == requested,
+                  let original = devices[requested] else { throw PairingError.invalidToken }
+            deviceID = original.deviceID
+            pairedAtMs = original.pairedAtMs
+        } else {
+            guard let offer = currentOffer() else { throw PairingError.noActiveOffer }
+            guard offer.pairingToken == request.pairingToken else { throw PairingError.invalidToken }
+            deviceID = UUID()
+            pairedAtMs = Self.milliseconds(now)
+        }
         let refreshToken = Self.randomURLSafeToken(byteCount: 48)
-        let record = PairedDeviceRecord(
-            deviceID: deviceID,
-            deviceName: request.deviceName,
+        var updated = devices
+        updated[deviceID] = PairedDeviceRecord(
+            deviceID: deviceID, deviceName: request.deviceName,
             publicKeyFingerprint: request.devicePublicKeySPKI_SHA256,
             refreshTokenHash: Self.sha256Hex(refreshToken),
-            pairedAtMs: Self.milliseconds(now),
-            lastSeenAtMs: Self.milliseconds(now)
+            pairedAtMs: pairedAtMs, lastSeenAtMs: Self.milliseconds(now)
         )
-        devices[deviceID] = record
-        save()
+        try persist(updated)
+        devices = updated
+        if request.restoringDeviceID != nil {
+            sourceRecovery = nil
+            accessTokens = accessTokens.filter { $0.value.deviceID != deviceID }
+        } else {
+            activeOffer = nil
+        }
+        let (accessToken, accessExpiresAt) = issueAccessToken(deviceID: deviceID, now: now)
 
         return RemoteSessionTokens(
             deviceID: deviceID,

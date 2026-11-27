@@ -132,6 +132,61 @@ final class RemotePairingStoreTests: XCTestCase {
         XCTAssertEqual(outcome, .device(tokens.deviceID))
     }
 
+    func testPrivateUSBRecoveryKeepsPublishedDeviceAcrossRestart() async throws {
+        let storage = tempStorageURL()
+        let context = makeContext()
+        let store = RemotePairingStore(hostContext: context, storageURL: storage)
+        func request(_ offer: RemotePairingOffer, recoveryID: UUID? = nil) -> RemotePairingCompleteRequest {
+            .init(pairingToken: offer.pairingToken, deviceName: "Synthetic phone",
+                  devicePublicKeySPKI_SHA256: "test-key", restoringDeviceID: recoveryID)
+        }
+        let first = try await store.completePairing(request(await store.issueOffer()))
+        let unrelated = try await store.completePairing(request(await store.issueOffer()))
+        let general = await store.issueOffer()
+        let recovery = try await store.issueSourceRecovery(deviceID: first.deviceID)
+        let advertised = await store.currentOffer()
+        XCTAssertEqual(advertised, general)
+        XCTAssertNotEqual(advertised?.pairingToken, recovery.pairingToken)
+        for invalid in [request(general, recoveryID: first.deviceID), request(recovery),
+                        request(recovery, recoveryID: unrelated.deviceID)] {
+            do {
+                _ = try await store.completePairing(invalid)
+                XCTFail("A private grant and its independent original identity are both required")
+            } catch let error as RemotePairingStore.PairingError {
+                XCTAssertEqual(error, .invalidToken)
+            }
+        }
+        let before = await store.listDevices()
+        let repaired = try await store.completePairing(request(recovery, recoveryID: first.deviceID))
+        XCTAssertEqual(repaired.deviceID, first.deviceID)
+        let oldAccess = await store.authenticate(bearer: first.accessToken)
+        let otherAccess = await store.authenticate(bearer: unrelated.accessToken)
+        XCTAssertEqual(oldAccess, .unauthorized)
+        XCTAssertEqual(otherAccess, .device(unrelated.deviceID))
+        do {
+            _ = try await store.completePairing(request(recovery, recoveryID: first.deviceID))
+            XCTFail("Consumed grant accepted twice")
+        } catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .invalidToken) }
+        let restarted = RemotePairingStore(hostContext: context, storageURL: storage)
+        let after = await restarted.listDevices()
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: before.map { ($0.deviceID, $0.pairedAtMs) }),
+                       Dictionary(uniqueKeysWithValues: after.map { ($0.deviceID, $0.pairedAtMs) }))
+        let refreshed = try await restarted.refresh(.init(deviceID: first.deviceID, refreshToken: repaired.refreshToken))
+        XCTAssertEqual(refreshed.deviceID, first.deviceID)
+        let cancelled = try await restarted.issueSourceRecovery(deviceID: first.deviceID)
+        await restarted.cancelSourceRecovery(token: cancelled.pairingToken)
+        do {
+            _ = try await restarted.completePairing(request(cancelled, recoveryID: first.deviceID))
+            XCTFail("Cancelled grant accepted")
+        } catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .invalidToken) }
+        let revoked = try await restarted.issueSourceRecovery(deviceID: first.deviceID)
+        await restarted.revoke(deviceID: first.deviceID)
+        do {
+            _ = try await restarted.completePairing(request(revoked, recoveryID: first.deviceID))
+            XCTFail("Revoked identity recovered")
+        } catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .invalidToken) }
+    }
+
     func testExpiredOfferIsRejected() async throws {
         let store = RemotePairingStore(hostContext: makeContext(), storageURL: tempStorageURL())
         let offer = await store.issueOffer(ttl: -1)

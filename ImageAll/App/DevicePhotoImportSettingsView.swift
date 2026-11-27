@@ -83,6 +83,53 @@ final class USBPhotoImportLink: ObservableObject {
         guard let offer, offer.usesTLS else {
             isConnecting = false; status = "Mac 安全连接服务尚未就绪"; scheduleRetry(); return
         }
+        startTunnel(device: device, offer: offer)
+    }
+
+    func recoverSource(sourceID: UUID, install: UUID, epoch: UUID, path: String) async throws {
+        func unavailable() -> RemoteAPIError {
+            .init(code: .conflict, message: "请只接入原 iPhone，并核对此来源的已完成批次和保存位置。")
+        }
+        guard let target = RemoteHostProcessHolder.migrationTransferTargetURL(), target.path == path,
+              let importer = PhoneArchiveImportProcessHolder.importer(),
+              let phone = devices.first, devices.count == 1, activeDevice == phone, isReady else {
+            throw unavailable()
+        }
+        let generation = attemptID
+        let access = target.startAccessingSecurityScopedResource()
+        defer { if access { target.stopAccessingSecurityScopedResource() } }
+        let receiver = try PhoneHostImportReceivers.shared.receiver(at: target)
+        let jobs = try await receiver.hostJobs().filter { $0.sourceInstallID == install && $0.sourceEpoch == epoch }
+        guard !jobs.isEmpty, jobs.allSatisfy({ $0.phase == .complete }) else { throw unavailable() }
+        let deviceIDs = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
+            try importer.database.pool.read { db in
+                var matches = Set<UUID>()
+                for job in jobs {
+                    let digest = try String.fetchOne(db, sql: """
+                        SELECT p.manifest_sha256 FROM phone_library_publication p
+                        JOIN phone_library_source s USING(source_id)
+                        WHERE s.source_id=? AND s.install_id=? AND s.epoch=? AND s.parent_path=? AND p.migration_id=?
+                        """, arguments: [sourceID.uuidString.lowercased(), install.uuidString.lowercased(),
+                                         epoch.uuidString.lowercased(), path, job.id.uuidString.lowercased()])
+                    if digest == job.receipt.manifestSHA256 { matches.insert(job.deviceID) }
+                }
+                return matches
+            }
+        }
+        guard deviceIDs.count == 1, let original = deviceIDs.first else { throw unavailable() }
+        let offer = try await RemoteHostProcessHolder.sourceRecoveryOffer(deviceID: original, install: install, epoch: epoch)
+        let attached = try? await Task.detached { try ImageAllUSBMux.devices() }.value
+        guard attached == [phone], generation == attemptID, activeDevice == phone, isReady,
+              RemoteHostProcessHolder.migrationTransferTargetURL()?.path == path else {
+            await RemoteHostProcessHolder.cancelSourceRecovery(offer.pairingToken)
+            throw unavailable()
+        }
+        stopTransport()
+        isConnecting = true
+        startTunnel(device: phone, offer: offer, remainingRecoveryRetries: 3)
+    }
+
+    private func startTunnel(device: ImageAllUSBDevice, offer: RemotePairingOffer, remainingRecoveryRetries: Int = 0) {
         do {
             let session = try ImageAllUSBMacTunnel(device: device, offer: offer)
             tunnel = session; activeDevice = device
@@ -99,14 +146,29 @@ final class USBPhotoImportLink: ObservableObject {
                         }
                     }.value
                 } catch {
-                    guard let self, self.tunnel === session else { return }
-                    self.status = "等待手机 ImageAll；打开后将自动重连"
+                    // The phone may still be releasing the previous control socket.
+                    if let self, self.tunnel === session, remainingRecoveryRetries > 0, !self.isReady {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        let attached = try? await Task.detached { try ImageAllUSBMux.devices() }.value
+                        if self.tunnel === session, attached == [device] {
+                            self.startTunnel(device: device, offer: offer,
+                                             remainingRecoveryRetries: remainingRecoveryRetries - 1)
+                            return
+                        }
+                    }
+                    if self?.tunnel === session { self?.status = "等待手机 ImageAll；打开后将自动重连" }
                 }
+                if offer.restoresUSBSource == true { await RemoteHostProcessHolder.cancelSourceRecovery(offer.pairingToken) }
                 guard let self, self.tunnel === session else { return }
                 self.tunnel = nil; self.activeDevice = nil; self.isReady = false; self.isConnecting = false
                 self.scheduleRetry()
             }
-        } catch { isConnecting = false; status = error.localizedDescription; scheduleRetry() }
+        } catch {
+            if offer.restoresUSBSource == true {
+                Task { await RemoteHostProcessHolder.cancelSourceRecovery(offer.pairingToken) }
+            }
+            isConnecting = false; status = error.localizedDescription; scheduleRetry()
+        }
     }
     private func scheduleRetry() {
         nextAttemptAt = ProcessInfo.processInfo.systemUptime + retryDelay
@@ -254,6 +316,8 @@ private struct SourcePhoneImportStatusView: View {
     let sourceID: UUID
     @StateObject private var imports = PhoneArchiveImportModel()
     @StateObject private var host = RemoteHostSettingsModel()
+    @ObservedObject private var usb = USBPhotoImportLink.shared
+    @State private var recovering = false
     @State private var scope: (install: UUID, epoch: UUID, path: String)?
     @State private var error: String?
     private func phaseTitle(_ phase: ImageAllMigrationHostJob.Phase) -> String {
@@ -278,6 +342,21 @@ private struct SourcePhoneImportStatusView: View {
                     Text("此来源保存位置：\(scope.path)").textSelection(.enabled)
                     if matchesTarget {
                         Text("在原 iPhone 点“导入新增内容”，预览并确认后发送。手机显示“可以拔线”后，Mac 会自动完成。")
+                        if usb.isReady && usb.devices.count == 1 {
+                            Button("恢复原 iPhone 配对") {
+                                recovering = true
+                                error = nil
+                                Task {
+                                    defer { recovering = false }
+                                    do {
+                                        try await usb.recoverSource(sourceID: sourceID, install: scope.install,
+                                                                    epoch: scope.epoch, path: scope.path)
+                                    } catch { self.error = error.localizedDescription }
+                                }
+                            }
+                            .help("将此来源的原配对恢复到当前唯一接入的 iPhone。")
+                            .disabled(recovering)
+                        }
                         ForEach(imports.hostJobs.filter { $0.sourceInstallID == scope.install && $0.sourceEpoch == scope.epoch }) { job in
                             VStack(alignment: .leading) {
                                 Text("\(job.receipt.itemCount) 项 · \(phaseTitle(job.phase))")

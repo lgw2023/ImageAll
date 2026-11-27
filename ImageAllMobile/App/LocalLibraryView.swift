@@ -338,6 +338,11 @@ final class LocalLibraryModel: ObservableObject {
     private var photoChanges: LocalPhotoChangeObserver?
     private let photoVisibilityGeneration = LocalLibraryVisibilityGeneration()
 
+    func boundSyncDevice(for hostID: UUID) async throws -> UUID? {
+        guard let store else { throw LocalFavoriteSourceError.storeUnavailable }
+        return try await store.boundSyncDevice(for: hostID)
+    }
+
     func validateCleanupRecheckIdentity(_ request: RemotePhoneCleanupRecheck) async throws {
         guard let store else { throw RemoteAPIError(code: .internalError, message: "本机资料库不可用") }
         let install = try await store.installID()
