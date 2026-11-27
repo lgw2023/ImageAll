@@ -97,3 +97,9 @@ macOS 普通 Debug 和 `build-for-testing` 成功，签名校验通过。原 iPh
 记录时双端新版待启用。已经在旧版判为无效的凭据仍需同一台 Mac 的显式配对确认。三张新增待发送，待同批验证交接提示后拔线、Mac 独立完成、原来源零重复追加及后处理时间预算。旧批次保持既有归档和历史。
 
 补充合成 HTTP 验收为 `testPairingRefreshRecoversLostHTTPResponseAcrossHostRestart`。使用 Companion 的真实客户端和内存凭据库，主动丢弃 Mac Host 成功提交后的 HTTP 响应。重新创建 Host 和配对存储后，同一设备仅凭旧值的刷新返回 `401 invalidRefreshToken`，提交手机已保存的完整请求可恢复同一配对，并以新访问令牌读取 Host 能力。签名 `build-for-testing` 和完整 HTTP Host 84 项通过。验收日志位于 `MainImportWeb-20261123.mIae7H/Phone/PairingHTTPRecovery-20261127.SuWlkbLf`。日常 Xcode 界面复查看到 HDD2 原保存位置、USB 通道和三条既有批次的完成记录。实机续期、发送和拔线尚待双端启用新版及用户确认配对。
+
+## 2026-11-27 同一台 Mac 的旧凭据恢复入口
+
+修复提交 `51f9eb34`，包含既有的续期恢复 `017d7ffd`。同一 Mac 通过已固定证书的 USB 通道拒绝旧凭据时，iPhone 显示该 Mac ID 和证书指纹，提供「重新配对这台 Mac」。本机旧凭据保留到新会话经身份校验并成功写入 Keychain。该操作只在用户确认后开始，保留原 Mac 设备记录和既有导入任务。[ADR-122](ADR-122-USB-AUTOMATIC-CONNECTION.md)
+
+隔离 iOS 模拟器用本机合成 TLS Host 和真实 USB 回环协议运行 Companion 连接模型。验证明确拒绝后显示同一 Mac 确认状态、取消与旧确认均保留原凭据、Mac 拒绝配对请求时保留原凭据和设备 ID、确认后写入经过核验的新配对并以新会话访问 Host。证据 `MainImportWeb-20261123.mIae7H/Phone/SameMacReauthorization-20261127.Xm2RRLNH`。Mac 签名 Debug 与 `build-for-testing` 通过，客户端 SwiftPM 89 项、直接 XCTest 的 HTTP Host 84 项及来源导入 9 项通过。原 iPhone 的签名构建保持相同 App 标识、权限和包含该设备的描述文件。签名新版待启用，三张实际新增仍待发送和验收。
