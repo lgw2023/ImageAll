@@ -216,6 +216,12 @@ struct LocalShareTaskRecord: Codable {
                      sourceEpoch: sourceEpoch, manifestSHA256: sealedManifestSHA256)
     }
 
+    var canReplaceUnsentAttempt: Bool {
+        (task.phase == .failed || task.phase == .paused) && task.intent == .transferSelection
+            && migrationID == nil && exportStagingName == nil && sealedManifestSHA256 == nil
+            && task.receivedItemCount == nil && task.macOwnsProcessing != true
+    }
+
     mutating func observe(_ status: RemoteImportTaskStatus) throws {
         guard status.query == statusQuery,
               status.itemCount == nil || status.itemCount == task.receivedItemCount,
@@ -323,6 +329,29 @@ struct LocalShareTaskJournal {
         #else
         try bytes.write(to: url, options: .atomic)
         #endif
+    }
+
+    /// The media sender persists the migration ID before contacting the receiver.
+    /// Keep pre-transfer attempts separately from completed imports and resume records.
+    func replaceUnsentAttempt(taskID: UUID) throws -> LocalShareTaskRecord {
+        guard let record = try load(), record.taskID == taskID, record.canReplaceUnsentAttempt else {
+            throw LocalShareTaskRecoveryError.bindingChanged
+        }
+        let archives = directory.appendingPathComponent("UnsentAttempts", isDirectory: true)
+        try FileManager.default.createDirectory(at: archives, withIntermediateDirectories: true)
+        try LocalShareTaskJournal(directory: archives).validateDirectory()
+        let attempt = archives.appendingPathComponent(record.taskID.uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: attempt, withIntermediateDirectories: true)
+        let history = LocalShareTaskJournal(directory: attempt)
+        if let saved = try history.load() {
+            guard saved.taskID == record.taskID, saved.selectionIDs == record.selectionIDs,
+                  saved.canReplaceUnsentAttempt else { throw LocalShareTaskRecoveryError.bindingChanged }
+        } else {
+            try history.save(record)
+        }
+        let next = LocalShareTaskRecord()
+        try save(next)
+        return next
     }
 }
 

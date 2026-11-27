@@ -6,6 +6,7 @@ struct ShareTaskRecoveryTests {
         try verifyFreshProcessRecovery()
         let root = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try verifyUnsentAttemptReplacement(in: root.appendingPathComponent("unsent-recovery"))
         let journal = LocalShareTaskJournal(directory: root)
         precondition(tryLoad(journal) == nil)
         let selection = Set((0..<2_889).map { _ in UUID() })
@@ -88,6 +89,35 @@ struct ShareTaskRecoveryTests {
 
     private static func tryLoad(_ journal: LocalShareTaskJournal) -> LocalShareTaskRecord? {
         try! journal.load()
+    }
+
+    private static func verifyUnsentAttemptReplacement(in root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let journal = LocalShareTaskJournal(directory: root)
+        let selection = Set((0..<4).map { _ in UUID() })
+        var first = LocalShareTaskRecord()
+        try first.begin(selectionIDs: selection, includeAlbumCatalog: true, hostID: UUID().uuidString,
+                        fingerprint: "synthetic-pin", target: "Fixture Mac", intent: .transferSelection)
+        try first.bind(sourceInstallID: UUID(), sourceEpoch: UUID())
+        first.task.phase = .failed
+        try journal.save(first)
+
+        let next = try journal.replaceUnsentAttempt(taskID: first.taskID)
+        precondition(next.task.phase == .idle && next.taskID != first.taskID)
+        precondition(tryLoad(journal)?.taskID == next.taskID)
+        let archive = root.appendingPathComponent("UnsentAttempts").appendingPathComponent(first.taskID.uuidString.lowercased())
+        let retained = tryLoad(LocalShareTaskJournal(directory: archive))
+        precondition(retained?.taskID == first.taskID && retained?.selectionIDs == selection)
+
+        let migrationID = UUID()
+        try first.bind(migrationID: migrationID)
+        try journal.save(first)
+        do {
+            _ = try journal.replaceUnsentAttempt(taskID: first.taskID)
+            preconditionFailure("an attempt with a negotiated migration must remain resumable")
+        } catch LocalShareTaskRecoveryError.bindingChanged { }
+        precondition(tryLoad(journal)?.migrationID == migrationID)
+        print("PASS: a failed four-item attempt can be retained and replaced before media negotiation only")
     }
 
     private static func verifyFreshProcessRecovery() throws {

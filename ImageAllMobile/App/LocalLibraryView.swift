@@ -118,6 +118,20 @@ final class LocalLibraryModel: ObservableObject {
     var shareTaskAlbumCatalog: Bool { shareTaskRecord.includeAlbumCatalog }
     var shareTaskHostID: String { shareTaskRecord.hostID }
     var shareTaskFingerprint: String { shareTaskRecord.fingerprint }
+    var canReplaceUnsentShareTask: Bool { shareTaskRecord.canReplaceUnsentAttempt }
+
+    func replaceUnsentShareTask() -> Bool {
+        guard !shareSelectionEditing, shareTaskPersistenceError == nil, canReplaceUnsentShareTask,
+              let shareTaskJournal, !sharedSelections.isEmpty else { return false }
+        do {
+            shareTaskRecord = try shareTaskJournal.replaceUnsentAttempt(taskID: shareTaskRecord.taskID)
+            macImportStatusMessage = nil
+            return true
+        } catch {
+            errorMessage = "无法保留上次任务并开始新批次：\(error.localizedDescription)"
+            return false
+        }
+    }
 
     func receiveShareTask(_ receipt: ImageAllMigrationTransferSealReceipt) throws {
         var record = shareTaskRecord
@@ -2319,6 +2333,7 @@ private struct LocalShareScopeView: View {
     @State private var tagAliasCandidate: LocalSharedTagAliasCandidate?
     @State private var collectionAliasCandidate: LocalSharedCollectionAliasCandidate?
     @State private var shareSheet: LocalShareSheet?
+    @State private var confirmsUnsentReplacement = false
 
     private var workBusy: Bool {
         model.exportCleanupBusy || model.legacyAssociationInProgress || isStreamingArchive || model.shareTask.phase == .running || model.shareTask.phase == .pausing
@@ -2427,7 +2442,19 @@ private struct LocalShareScopeView: View {
                             NavigationLink("预览并批量加入已授权照片／视频") { LocalBulkShareView(model: model) }
                             if !selectionMatches, model.shareTask.phase == .paused || model.shareTask.phase == .failed {
                                 Button("恢复本次任务的选择与选项") { Task { await model.restoreShareTaskSelection() } }
+                                if model.canReplaceUnsentShareTask, !model.sharedSelections.isEmpty {
+                                    Button("按当前选择开始新批次…") { confirmsUnsentReplacement = true }
+                                }
                             }
+                        }
+                        .confirmationDialog("按当前选择开始新批次？", isPresented: $confirmsUnsentReplacement, titleVisibility: .visible) {
+                            Button("保留上次任务，使用当前选择") {
+                                guard !workBusy, !selectionMatches else { return }
+                                if model.replaceUnsentShareTask() { shareSheet = nil }
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("上次任务在原件传输前停止，记录将保留。请返回待分享后确认并发送当前选择。")
                         }
                     case .connection:
                         Form {
