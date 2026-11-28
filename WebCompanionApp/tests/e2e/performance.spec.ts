@@ -79,7 +79,7 @@ async function install10kFixture(page: Page) {
   });
 }
 
-type ViewerPerformanceWindow = Window & { __imageAllViewerFrameMs: number[] };
+type ViewerPerformanceWindow = Window & { __imageAllViewerFrameMs?: number[] };
 
 function percentile95(values: number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
@@ -192,7 +192,7 @@ test('10k production fixture stays virtual, responsive, and anchored', async ({
     viewerSamples.push(performance.now() - startedAt);
     // Keep the modal open until the browser has had a frame opportunity.
     await page.waitForFunction(
-      (i) => (window as ViewerPerformanceWindow).__imageAllViewerFrameMs.length > i,
+      (i) => ((window as ViewerPerformanceWindow).__imageAllViewerFrameMs?.length ?? 0) > i,
       index,
     );
     await page.getByRole('button', { name: '关闭照片详情' }).click();
@@ -200,7 +200,7 @@ test('10k production fixture stays virtual, responsive, and anchored', async ({
   }
   const viewerP95Ms = percentile95(viewerSamples);
   const clickToDialogFrameMs = await page.evaluate(
-    () => (window as ViewerPerformanceWindow).__imageAllViewerFrameMs,
+    () => (window as ViewerPerformanceWindow).__imageAllViewerFrameMs ?? [],
   );
   const anchorAfter = await grid.evaluate((element) => element.scrollTop);
   expect(Math.abs(anchorAfter - anchorBefore)).toBeLessThan(360);
