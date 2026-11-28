@@ -187,8 +187,9 @@ export function GalleryToolbar({
           </button>
         </div>
         <label className="compact-field">
-          <span>来源</span>
+          <span id="gallery-filter-source">来源</span>
           <select
+            aria-labelledby="gallery-filter-source"
             onChange={(event) =>
               onApply({
                 ...filters,
@@ -209,8 +210,9 @@ export function GalleryToolbar({
         </label>
 
         <label className="compact-field">
-          <span>媒体</span>
+          <span id="gallery-filter-media">媒体</span>
           <select
+            aria-labelledby="gallery-filter-media"
             onChange={(event) => {
               const mediaKind = event.target.value ? (event.target.value as AssetMediaKind) : null;
               const permittedTypes = new Set<string>(
@@ -453,8 +455,9 @@ export function GalleryToolbar({
         </fieldset>
 
         <label className="compact-field">
-          <span>排序</span>
+          <span id="gallery-filter-sort">排序</span>
           <select
+            aria-labelledby="gallery-filter-sort"
             onChange={(event) => {
               const sort = event.target.value as AssetSort;
               onApply({

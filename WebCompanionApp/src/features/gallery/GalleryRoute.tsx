@@ -341,7 +341,7 @@ export function GalleryRoute() {
   const assetsQuery = useInfiniteQuery({
     queryKey: ['assets', assetQuery],
     enabled: (!needsVideoQuery && !needsMapMediaScope) || !capabilities.isPending,
-    retry: needsVideoQuery || needsMapMediaScope ? false : 3,
+    retry: needsVideoQuery || needsMapMediaScope ? false : 1,
     queryFn: ({ pageParam, signal }) => {
       if (needsVideoQuery && !supportsVideoQueries)
         throw new Error('此 Mac 尚不支持视频条件，请升级 Host 或重置筛选与排序。');
@@ -874,31 +874,12 @@ export function GalleryRoute() {
   return (
     <section className="gallery-workspace" aria-labelledby="gallery-title">
       <div className="gallery-heading">
-        <div className="gallery-title-lockup">
-          <p className="eyebrow">LIBRARY / LIVE</p>
-          <h2 id="gallery-title">{favoritesOnly ? '我的收藏' : '全部照片'}</h2>
-          <span className="gallery-title-translation" aria-hidden="true">
-            {favoritesOnly ? 'FAVORITES' : 'VISUAL MEMORY'}
+        <h2 id="gallery-title">{favoritesOnly ? '我的收藏' : '全部照片'}</h2>
+        {thumbnailRecovery.recovering ? (
+          <span className="thumbnail-recovery-status" role="status">
+            正在恢复可见缩略图…
           </span>
-          <p>搜索、整理和重新发现你的每一段视觉记忆。</p>
-        </div>
-        <div className="gallery-heading-aside">
-          <dl className="gallery-heading-stats">
-            <div>
-              <dt>LOADED</dt>
-              <dd>{assets.length.toLocaleString('zh-CN')}</dd>
-            </div>
-            <div>
-              <dt>SOURCE</dt>
-              <dd>MAC · LIVE</dd>
-            </div>
-          </dl>
-          {thumbnailRecovery.recovering ? (
-            <span className="thumbnail-recovery-status" role="status">
-              正在恢复可见缩略图…
-            </span>
-          ) : null}
-        </div>
+        ) : null}
       </div>
 
       {worldMapSelection ? (

@@ -1,7 +1,7 @@
 'use strict';
 
 const CACHE_PREFIX = 'imageall-web-v2-shell-';
-const CACHE_NAME = `${CACHE_PREFIX}4305b7b8b2d59105`;
+const CACHE_NAME = `${CACHE_PREFIX}a2c06ebc8f994a93`;
 let accountAuthorization = null;
 
 function requestAuthorizationFromSpecificClient(client) {

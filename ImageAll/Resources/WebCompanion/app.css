@@ -850,7 +850,6 @@ select:focus-visible,
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(320px, 1fr) var(--inspector-width);
   min-height: 0;
-  transition: grid-template-columns 160ms ease;
 }
 
 .thumbnail-recovery-status {
@@ -6253,7 +6252,6 @@ img.thumbnail-load-failed {
   display: grid;
   grid-template-columns: minmax(320px, 1fr) var(--review-inspector-width);
   min-height: 0;
-  transition: grid-template-columns 160ms ease;
 }
 
 .review-queue-resize-handle {
@@ -6282,7 +6280,6 @@ img.thumbnail-load-failed {
   grid-template-columns: var(--review-model-width) minmax(360px, 1fr);
   min-height: 100%;
   height: 100%;
-  transition: grid-template-columns 160ms ease;
 }
 
 .review-overview-resize-handle {

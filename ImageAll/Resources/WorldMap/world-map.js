@@ -13,6 +13,7 @@ const mapWorkerBase64 = globalThis.ImageAllMapLibreWorkerBase64;
 const naturalEarthCountries = globalThis.ImageAllNaturalEarthCountries;
 const requestedInitialCamera = globalThis.ImageAllWorldMapInitialCamera;
 
+const reducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 let overlay = null;
 let detailedBasemap = false;
 let basemapController = null;
@@ -292,6 +293,8 @@ function moveKeyboardCluster(target) {
   renderLayers();
 }
 
+reducedMotion?.addEventListener("change", () => renderLayers());
+
 function renderLayers() {
   if (!overlay) return;
   const selected = clusters.find((cluster) => cluster.id === selectedClusterID);
@@ -355,9 +358,9 @@ function renderLayers() {
         shininess: 18,
         specularColor: [235, 232, 222]
       },
-      transitions: {
-        getElevation: { duration: 850, type: "spring", stiffness: 0.16, damping: 0.34 },
-        getFillColor: 420
+      transitions: reducedMotion?.matches ? {} : {
+        getElevation: 180,
+        getFillColor: 120
       },
       onHover: ({ object, x, y }) => showTooltip(object, x, y),
       onClick: ({ object }) => selectCluster(object)

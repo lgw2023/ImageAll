@@ -74,7 +74,7 @@ let browser;
   assert.equal(await navigator.getAttribute("aria-label"), "当前视口照片塔");
   assert.match(await current.innerText(), /上海/);
   assert.match(await current.innerText(), /1 \/ 3/);
-  assert.match(await current.getAttribute("aria-label"), /上海.*42 张照片.*第 1 个，共 3 个/);
+  assert.match(await current.getAttribute("aria-label"), /上海.*42 项影像.*第 1 个，共 3 个/);
   assert.equal(await page.locator("#cluster-navigator-previous").isDisabled(), true);
   assert.equal(await page.locator("#cluster-navigator-next").isEnabled(), true);
 
@@ -113,7 +113,7 @@ let browser;
   assert.equal(await page.locator("#cluster-navigator-next").isDisabled(), true);
 
   await page.evaluate(() => ImageAllWorldMap.updateClusters({ revision: 3, clusters: [] }));
-  assert.match(await current.innerText(), /当前视口没有照片塔/);
+  assert.match(await current.innerText(), /当前视口没有影像塔/);
   assert.equal(await current.isDisabled(), true);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);

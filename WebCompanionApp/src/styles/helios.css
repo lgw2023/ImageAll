@@ -1,3 +1,10 @@
+/* Feedback and presentation timings are shared by all Helios workspaces. */
+:root,
+:root[data-theme] {
+  --transition-fast: 120ms ease-out;
+  --transition-panel: 180ms ease-out;
+}
+
 /*
  * ImageAll Helios
  *
@@ -357,8 +364,8 @@ body::after {
   pointer-events: none;
   transform: translateX(-5px);
   transition:
-    opacity 140ms ease,
-    transform 140ms ease;
+    opacity var(--transition-fast),
+    transform var(--transition-fast);
 }
 
 .navigation-link:hover::before,
@@ -436,18 +443,25 @@ body::after {
   border: 1px solid var(--helios-line);
   border-radius: 28px;
   color: var(--helios-ink);
-  background: var(--helios-glass);
+  background: var(--helios-solid);
   box-shadow: var(--shadow-float);
-  backdrop-filter: blur(28px) saturate(150%);
+  backdrop-filter: none;
   transform: translateX(0);
   transition:
-    opacity 180ms ease,
-    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    visibility 180ms;
+    transform var(--transition-panel),
+    visibility var(--transition-panel);
+}
+
+.inspector[data-open='true'] {
+  visibility: visible;
+  transition: transform var(--transition-panel);
 }
 
 .inspector[data-open='false'] {
-  display: none;
+  display: flex;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateX(10px);
 }
 
 .inspector-header h2 {
@@ -465,6 +479,7 @@ body::after {
 }
 
 .inspector-note {
+  color: var(--helios-ink);
   border-color: var(--helios-line);
   border-radius: 18px;
   background: var(--helios-soft);
@@ -773,7 +788,7 @@ body::after {
 
 .gallery-heading {
   position: relative;
-  min-height: 152px;
+  min-height: 84px;
   padding-inline: 8px;
   overflow: hidden;
   border: 0;
@@ -807,7 +822,7 @@ body::after {
 }
 
 .gallery-heading h2 {
-  font-size: clamp(58px, 6vw, 92px);
+  font-size: clamp(36px, 4vw, 54px);
 }
 
 .gallery-title-translation {
@@ -904,9 +919,11 @@ body::after {
   border-radius: 20px;
   background: var(--helios-solid);
   box-shadow: 0 10px 28px rgb(28 25 32 / 9%);
-  transition:
-    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    box-shadow 220ms ease;
+  transition: transform var(--transition-fast);
+}
+
+.asset-card:is(:hover, :focus-within) .asset-thumbnail img {
+  transform: none;
 }
 
 .asset-card:is(:hover, :focus-within) {
@@ -943,8 +960,8 @@ body::after {
   border-color: rgb(255 255 255 / 35%);
   border-radius: 50%;
   color: white;
-  background: rgb(18 16 24 / 58%);
-  backdrop-filter: blur(14px);
+  background: rgb(18 16 24 / 80%);
+  backdrop-filter: none;
 }
 
 .asset-select-button[aria-pressed='true'] {
@@ -955,8 +972,8 @@ body::after {
 
 @media (hover: hover) and (pointer: fine) {
   .asset-card:hover {
-    transform: translateY(-5px) scale(1.008);
-    box-shadow: 0 24px 58px rgb(28 25 32 / 20%);
+    box-shadow: 0 10px 28px rgb(28 25 32 / 9%);
+    transform: translateY(-2px);
   }
 }
 
@@ -1468,10 +1485,15 @@ body::after {
     overflow: auto;
     border-radius: 28px;
     transform: translateX(calc(-100% - 20px));
-    transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    visibility: hidden;
+    transition:
+      transform var(--transition-panel),
+      visibility var(--transition-panel);
   }
 
   .sidebar[data-open='true'] {
+    visibility: visible;
+    transition: transform var(--transition-panel);
     transform: translateX(0);
   }
 
@@ -1601,8 +1623,12 @@ body::after {
     padding: 15px 12px 26px;
   }
 
-  .domain-heading,
   .gallery-heading {
+    min-height: 60px;
+    padding-inline: 2px;
+  }
+
+  .domain-heading {
     min-height: 124px;
     padding-inline: 2px;
   }
@@ -1709,7 +1735,24 @@ body::after {
   }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  :is(.button, .icon-button, .segment, .asset-favorite-button):enabled:active {
+    scale: 0.98;
+  }
+  @starting-style {
+    :is(.command-palette[open] .command-palette-panel) {
+      opacity: 0;
+    }
+  }
+  :is(.command-palette[open] .command-palette-panel) {
+    transition: opacity var(--transition-panel);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .asset-card:hover {
+    transform: none;
+  }
   .navigation-link,
   .sidebar,
   .inspector,
