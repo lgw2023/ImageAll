@@ -726,7 +726,7 @@ test('gallery preserves source, folder, density, selection, and viewer return co
     const url = new URL(request.url());
     return url.pathname === '/v1/assets' && url.searchParams.get('sourceIDs') === sourceID;
   });
-  await page.getByLabel('来源').selectOption(sourceID);
+  await page.getByRole('combobox', { name: '来源', exact: true }).selectOption(sourceID);
   await sourceRequest;
   await expect.poll(() => new URL(page.url()).searchParams.get('source')).toBe(sourceID);
 

@@ -823,7 +823,7 @@ test('settings save partial fields and protect the current paired device', async
 
   await page.getByRole('checkbox', { name: /启用本地模型/ }).uncheck();
   await page.getByLabel('Mac 工具栏显示').selectOption('iconOnly');
-  await page.getByLabel('每标签最多待处理建议').fill('320');
+  await expect(page.getByLabel('每标签最多待处理建议')).toHaveCount(0);
   await page.getByRole('button', { name: '保存设置' }).click();
   await expect(page.getByText('设置已由 Mac 保存。')).toBeVisible();
 

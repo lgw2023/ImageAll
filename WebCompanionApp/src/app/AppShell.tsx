@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+} from 'react';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -71,6 +79,15 @@ function CommandPalette({ onClose, onNavigate, onTheme }: CommandPaletteProps) {
     <dialog
       aria-labelledby="command-palette-title"
       className="command-palette"
+      onKeyDown={(event) => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        const items = Array.from(event.currentTarget.querySelectorAll('button'));
+        const index = items.indexOf(document.activeElement as HTMLButtonElement);
+        event.preventDefault();
+        items[
+          (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+        ]?.focus();
+      }}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -154,11 +171,42 @@ const routeTitles = new Map(
 routeTitles.set('/assets', '照片详情');
 
 export function AppShell() {
+  const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 899px)').matches);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const commandTriggerRef = useRef<HTMLButtonElement>(null);
+  const commandOriginRef = useRef<HTMLElement | null>(null);
+  const navigationTriggerRef = useRef<HTMLButtonElement>(null);
   const inspectorTriggerRef = useRef<HTMLButtonElement>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const navigationRef = useRef<HTMLElement>(null);
+  const inspectorCloseRef = useRef<HTMLButtonElement>(null);
+  const panelCoversWorkspace = compact && (navigationOpen || inspectorOpen);
+
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 899px)');
+    const update = () => {
+      setCompact(query.matches);
+      if (!query.matches) setNavigationOpen(false);
+    };
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      if (inspectorOpen) inspectorCloseRef.current?.focus({ preventScroll: true });
+      if (navigationOpen) {
+        const nav = navigationRef.current;
+        (
+          nav?.querySelector<HTMLAnchorElement>('a.active') ??
+          nav?.querySelector<HTMLAnchorElement>('nav a')
+        )?.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [inspectorOpen, navigationOpen]);
+
   const [workspaceInspector, setWorkspaceInspector] = useState<{
     ownerID: string;
     descriptor: WorkspaceInspectorDescriptor;
@@ -223,7 +271,14 @@ export function AppShell() {
 
   function closeCommandPalette() {
     setCommandPaletteOpen(false);
-    requestAnimationFrame(() => commandTriggerRef.current?.focus());
+    const origin = commandOriginRef.current;
+    requestAnimationFrame(() =>
+      (origin?.isConnected && origin !== document.body ? origin : commandTriggerRef.current)?.focus(
+        {
+          preventScroll: true,
+        },
+      ),
+    );
   }
 
   function closeInspector() {
@@ -239,25 +294,40 @@ export function AppShell() {
         target instanceof HTMLTextAreaElement ||
         target instanceof HTMLSelectElement ||
         (target instanceof HTMLElement && target.isContentEditable);
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      if (event.defaultPrevented) return;
+      const shortcut = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
+      if (shortcut || (event.key === '?' && !editing)) {
+        if (!commandPaletteOpen && document.querySelector('dialog[open]')) return;
         event.preventDefault();
-        setCommandPaletteOpen(true);
-      } else if (event.key === '?' && !editing) {
-        event.preventDefault();
-        setCommandPaletteOpen(true);
+        if (event.repeat) return;
+        if (commandPaletteOpen) {
+          closeCommandPalette();
+        } else {
+          commandOriginRef.current =
+            document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          setCommandPaletteOpen(true);
+        }
+      } else if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        if (inspectorOpen) closeInspector();
+        else if (navigationOpen) {
+          setNavigationOpen(false);
+          requestAnimationFrame(() => navigationTriggerRef.current?.focus({ preventScroll: true }));
+        }
       }
     };
     window.addEventListener('keydown', openFromKeyboard);
     return () => window.removeEventListener('keydown', openFromKeyboard);
-  }, []);
+  }, [commandPaletteOpen, inspectorOpen, navigationOpen]);
 
   return (
     <div className="app-frame" data-visual-system="helios">
-      <a className="skip-link" href="#main-content">
+      <a inert={panelCoversWorkspace} className="skip-link" href="#main-content">
         跳到主要内容
       </a>
-      <header className="titlebar">
+      <header className="titlebar" inert={panelCoversWorkspace}>
         <button
+          ref={navigationTriggerRef}
+          aria-controls="workspace-navigation"
           aria-expanded={navigationOpen}
           aria-label={navigationOpen ? '关闭导航' : '打开导航'}
           className="icon-button navigation-toggle"
@@ -297,7 +367,10 @@ export function AppShell() {
             aria-haspopup="dialog"
             aria-label="打开命令面板"
             className="command-trigger"
-            onClick={() => setCommandPaletteOpen(true)}
+            onClick={() => {
+              commandOriginRef.current = commandTriggerRef.current;
+              setCommandPaletteOpen(true);
+            }}
             ref={commandTriggerRef}
             type="button"
           >
@@ -314,6 +387,8 @@ export function AppShell() {
             {theme.resolved === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
           </button>
           <button
+            aria-controls="workspace-inspector"
+            aria-expanded={inspectorOpen}
             aria-label={inspectorOpen ? '隐藏检视器' : '显示检视器'}
             className="icon-button inspector-toggle"
             onClick={() =>
@@ -331,7 +406,13 @@ export function AppShell() {
         </div>
       </header>
 
-      <aside className="sidebar" data-open={navigationOpen}>
+      <aside
+        ref={navigationRef}
+        inert={compact && !navigationOpen}
+        id="workspace-navigation"
+        className="sidebar"
+        data-open={navigationOpen}
+      >
         <div className="sidebar-brand">
           <div className="sidebar-brand-mark" aria-hidden="true">
             <span>IA</span>
@@ -341,7 +422,20 @@ export function AppShell() {
             <span>Photo intelligence</span>
           </div>
         </div>
-        <p className="sidebar-edition">YOUR ENTIRE VISUAL LIFE · ONE PLACE</p>
+        {compact && navigationOpen ? (
+          <button
+            className="button"
+            type="button"
+            onClick={() => {
+              setNavigationOpen(false);
+              requestAnimationFrame(() =>
+                navigationTriggerRef.current?.focus({ preventScroll: true }),
+              );
+            }}
+          >
+            收起导航
+          </button>
+        ) : null}
         <nav aria-label="主导航">
           {navigationGroups.map((group, groupIndex) => (
             <section className="navigation-group" key={group.label}>
@@ -351,9 +445,17 @@ export function AppShell() {
                 return (
                   <NavLink
                     className={({ isActive }) => `navigation-link${isActive ? ' active' : ''}`}
+                    aria-label={item.label}
                     data-label={item.label}
                     key={item.to}
-                    onClick={() => setNavigationOpen(false)}
+                    onClick={() => {
+                      if (navigationOpen) {
+                        setNavigationOpen(false);
+                        requestAnimationFrame(() =>
+                          document.getElementById('main-content')?.focus({ preventScroll: true }),
+                        );
+                      }
+                    }}
                     to={item.to}
                   >
                     <span className="navigation-index" aria-hidden="true">
@@ -375,14 +477,20 @@ export function AppShell() {
 
       {navigationOpen ? (
         <button
+          tabIndex={-1}
           className="sidebar-scrim"
           aria-label="关闭导航"
-          onClick={() => setNavigationOpen(false)}
+          onClick={() => {
+            setNavigationOpen(false);
+            requestAnimationFrame(() =>
+              navigationTriggerRef.current?.focus({ preventScroll: true }),
+            );
+          }}
           type="button"
         />
       ) : null}
 
-      <main className="workspace" id="main-content" tabIndex={-1}>
+      <main inert={panelCoversWorkspace} className="workspace" id="main-content" tabIndex={-1}>
         {connection.phase === 'offline' || connection.phase === 'retrying' ? (
           <div className="connection-banner" role="status">
             <div>
@@ -435,11 +543,25 @@ export function AppShell() {
           </p>
         ) : null}
         <WorkspaceInspectorContext.Provider value={workspaceInspectorRegistry}>
-          <Outlet />
+          <Suspense
+            fallback={
+              <div className="route-loading" role="status">
+                正在载入工作区…
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </WorkspaceInspectorContext.Provider>
       </main>
 
-      <aside className="inspector" data-open={inspectorOpen} aria-label="检视器">
+      <aside
+        id="workspace-inspector"
+        inert={!inspectorOpen}
+        className="inspector"
+        data-open={inspectorOpen}
+        aria-label="检视器"
+      >
         <div className="inspector-header">
           <div>
             <p className="eyebrow">
@@ -451,6 +573,7 @@ export function AppShell() {
             <span aria-hidden="true" /> LIVE
           </span>
           <button
+            ref={inspectorCloseRef}
             className="icon-button inspector-close"
             aria-label="关闭检视器"
             onClick={closeInspector}
@@ -506,7 +629,12 @@ export function AppShell() {
           onClose={closeCommandPalette}
           onNavigate={(path) => {
             setCommandPaletteOpen(false);
+            setNavigationOpen(false);
+            setInspectorOpen(false);
             void navigate(path);
+            requestAnimationFrame(() =>
+              document.getElementById('main-content')?.focus({ preventScroll: true }),
+            );
           }}
           onTheme={(mode) => {
             theme.setMode(mode);

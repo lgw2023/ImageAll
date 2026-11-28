@@ -147,7 +147,9 @@ test('authenticated users get the responsive workbench shell', async ({ page }, 
 
   await page.goto('gallery');
   await expect(page.getByRole('heading', { name: '图库', level: 1 })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: '主导航' })).toBeVisible();
+  const navigation = page.getByRole('navigation', { name: '主导航' });
+  if (testInfo.project.name === 'chromium-mobile') await expect(navigation).toBeHidden();
+  else await expect(navigation).toBeVisible();
   await page.getByRole('button', { name: '显示检视器' }).click();
   await expect(page.getByText('Synthetic Host')).toBeVisible();
   if (testInfo.project.name === 'chromium-mobile') {
@@ -160,6 +162,11 @@ test('authenticated users get the responsive workbench shell', async ({ page }, 
     await expect(page.getByRole('complementary', { name: '检视器' })).not.toBeInViewport();
     await page.getByRole('button', { name: '打开导航' }).click();
     await expect(page.getByRole('navigation', { name: '主导航' })).toBeInViewport();
+    await expect(navigation.getByRole('link', { name: '图库', exact: true })).toBeFocused();
+    await page.keyboard.press('Control+K');
+    await page.getByRole('button', { name: '打开设置', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '设置', level: 2 })).toBeVisible();
+    await expect(page.getByRole('main')).toBeFocused();
     await expect(page.getByRole('complementary', { name: '检视器' })).not.toBeInViewport();
   }
 
@@ -244,8 +251,17 @@ test('command palette supports keyboard discovery, focus return, navigation, and
   await page.keyboard.press('Control+K');
   await expect(page.getByRole('dialog', { name: '命令面板' })).toBeVisible();
   await expect(page.getByRole('button', { name: '打开图库', exact: true })).toBeFocused();
-  await page.keyboard.press('Escape');
+  await page.keyboard.press('ArrowDown');
+  await expect(page.getByRole('button', { name: '打开审查' })).toBeFocused();
+  await page.keyboard.press('Control+K');
   await expect(page.getByRole('button', { name: '打开命令面板' })).toBeFocused();
+  const search = page.getByRole('searchbox', { name: '搜索文件名或相对路径' });
+  await search.focus();
+  await page.keyboard.press('Control+K');
+  await expect(page.getByRole('dialog', { name: '命令面板' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(search).toBeFocused();
+  await page.getByRole('button', { name: '打开命令面板' }).focus();
 
   await page.keyboard.press('?');
   await page
