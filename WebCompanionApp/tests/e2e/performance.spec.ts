@@ -79,6 +79,12 @@ async function install10kFixture(page: Page) {
   });
 }
 
+declare global {
+  interface Window {
+    __imageAllViewerFrameMs: number[];
+  }
+}
+
 function percentile95(values: number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.max(0, Math.ceil(sorted.length * 0.95) - 1)] ?? Number.POSITIVE_INFINITY;
@@ -159,17 +165,43 @@ test('10k production fixture stays virtual, responsive, and anchored', async ({
     );
   });
   if (!visibleLabel) throw new Error('visible anchor missing');
+  // Start in the browser at the actual click. The runner measurement below also
+  // includes locator resolution, actionability checks and the visibility assertion.
+  await page.evaluate(() => {
+    window.__imageAllViewerFrameMs = [];
+    document.addEventListener(
+      'click',
+      (event) => {
+        if (!(event.target instanceof Element) || !event.target.closest('[data-grid-asset-index]'))
+          return;
+        const startedAt = performance.now();
+        const waitForDialog = () => {
+          if (document.querySelector('dialog.asset-viewer[open]')) {
+            requestAnimationFrame(() =>
+              window.__imageAllViewerFrameMs.push(performance.now() - startedAt),
+            );
+          } else if (performance.now() - startedAt < 2_000) {
+            requestAnimationFrame(waitForDialog);
+          }
+        };
+        requestAnimationFrame(waitForDialog);
+      },
+      true,
+    );
+  });
   const viewerSamples: number[] = [];
   for (let index = 0; index < 8; index += 1) {
     const startedAt = performance.now();
     await page.getByRole('button', { name: visibleLabel }).click();
     await expect(page.getByRole('dialog')).toBeVisible();
     viewerSamples.push(performance.now() - startedAt);
+    // Keep the modal open until the browser has had a frame opportunity.
+    await page.waitForFunction((i) => window.__imageAllViewerFrameMs.length > i, index);
     await page.getByRole('button', { name: '关闭照片详情' }).click();
     await expect(page.getByRole('dialog')).toBeHidden();
   }
   const viewerP95Ms = percentile95(viewerSamples);
-  expect(viewerP95Ms).toBeLessThan(250);
+  const clickToDialogFrameMs = await page.evaluate(() => window.__imageAllViewerFrameMs);
   const anchorAfter = await grid.evaluate((element) => element.scrollTop);
   expect(Math.abs(anchorAfter - anchorBefore)).toBeLessThan(360);
   await expect(page.getByRole('button', { name: visibleLabel })).toBeFocused();
@@ -182,8 +214,11 @@ test('10k production fixture stays virtual, responsive, and anchored', async ({
       assetCards,
       selectionP95Ms: Math.round(selectionP95Ms * 10) / 10,
       viewerP95Ms: Math.round(viewerP95Ms * 10) / 10,
+      viewerSamplesMs: viewerSamples.map((ms) => Math.round(ms * 10) / 10),
+      clickToDialogFrameMs: clickToDialogFrameMs.map((ms) => Math.round(ms * 10) / 10),
       longTaskCount: longTasks.length,
       anchorDelta: Math.round(Math.abs(anchorAfter - anchorBefore)),
     })}`,
   );
+  expect(viewerP95Ms).toBeLessThan(250);
 });
