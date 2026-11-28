@@ -11208,6 +11208,40 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(model.inspectorDetail?.assetID, second.assetID)
     }
 
+    func testClosingViewerWhileInspectorIsLoadingKeepsItClosed() async {
+        let sourceID = UUID()
+        let asset = Self.makeAsset(sourceID: sourceID, fileName: "first.jpg")
+        let next = Self.makeAsset(sourceID: sourceID, fileName: "next.jpg")
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset, next]
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.start()
+        await model.connectFolder()
+        await waitForCatalogScanToFinish(model)
+
+        await model.selectAsset(asset.assetID)
+        XCTAssertEqual(model.inspectorDetail?.assetID, asset.assetID)
+        service.blockNextInspectorReadUntilFailure()
+        let opening = Task { await model.openSinglePhotoView(assetID: next.assetID) }
+        for _ in 0 ..< 10_000 where !service.hasStartedBlockedInspectorDetailFetch {
+            await Task.yield()
+        }
+        XCTAssertTrue(service.hasStartedBlockedInspectorDetailFetch)
+        XCTAssertEqual(model.primarySelectedAssetID, next.assetID)
+        XCTAssertNil(model.inspectorDetail)
+        XCTAssertTrue(model.isSinglePhotoPresented)
+        model.closeSinglePhotoView()
+
+        await model.selectAsset(next.assetID)
+        XCTAssertEqual(model.inspectorDetail?.assetID, next.assetID)
+        service.releaseBlockedInspectorDetailFetch()
+        await opening.value
+        XCTAssertFalse(model.isSinglePhotoPresented)
+        XCTAssertEqual(model.inspectorDetail?.assetID, next.assetID)
+    }
+
     func testSinglePhotoNavigationDescribesCatalogPositionAndBoundaries() async {
         let sourceID = UUID()
         let first = Self.makeAsset(sourceID: sourceID, fileName: "first.jpg")
@@ -12856,7 +12890,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await model.setMediaKind(.video)
         if isReview { await model.enterReviewQueue(tagID: tag.id, displayName: tag.displayName) }
         let host = NSHostingView(rootView: LibraryWorkspaceView(model: model, initialSelection: .all)
-            .environmentObject(ToolbarDisplayModeSettingsModel()).frame(width: 1400, height: 900))
+            .environmentObject(ToolbarDisplayModeSettingsModel()))
+        host.sizingOptions = []
         let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1400, height: 900),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -12868,16 +12903,21 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         NSApplication.shared.activate(ignoringOtherApps: true)
         defer { model.videoViewingSession.stop(); window.close() }
         var samples: [[String: Any]] = []
+        var observationCostsMs: [Double] = []
         let finish = evidence.appendingPathComponent("finish"), deadline = Date().addingTimeInterval(300)
         while Date() < deadline, !FileManager.default.fileExists(atPath: finish.path) {
+            let observationStart = ProcessInfo.processInfo.systemUptime
             samples.append(["selectedCount": model.selectedAssetIDs.count, "mutationCount": service.mutateTagCallCount, "selected": model.primarySelectedAssetID?.uuidString ?? "", "single": model.isSinglePhotoPresented,
                 "firstDecision": String(describing: try? service.fetchInspectorDetail(assetID: first.assetID).tags.first { $0.tagID == tag.id }?.decision),
                 "secondDecision": String(describing: try? service.fetchInspectorDetail(assetID: second.assetID).tags.first { $0.tagID == tag.id }?.decision),
                 "time": model.videoViewingSession.player.currentTime().seconds.isFinite ? model.videoViewingSession.player.currentTime().seconds : -1,
                 "rate": model.videoViewingSession.player.rate, "state": String(describing: model.videoViewingSession.state)])
             try JSONSerialization.data(withJSONObject: samples).write(to: evidence.appendingPathComponent("gallery-observations.json"), options: .atomic)
+            observationCostsMs.append((ProcessInfo.processInfo.systemUptime - observationStart) * 1_000)
             try await Task.sleep(for: .milliseconds(200))
         }
+        try JSONEncoder().encode(observationCostsMs)
+            .write(to: evidence.appendingPathComponent("gallery-observation-costs-ms.json"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: finish.path))
         if let analysisEnvironment {
             let times = try await analysisEnvironment.database.pool.read { db in
@@ -18127,6 +18167,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     private let reconcileGate = DispatchSemaphore(value: 0)
     private var storedHasStartedBlockedReconcile = false
     private let inspectorDetailGate = DispatchSemaphore(value: 0)
+    private var failBlockedInspectorRead = false
     private var remainingBlockedInspectorDetailFetches = 0
     private var storedHasStartedBlockedInspectorDetailFetch = false
     private var storedInspectorDetailFetchCallCount = 0
@@ -18344,6 +18385,14 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
 
     func releaseBlockedReconcile() {
         reconcileGate.signal()
+    }
+
+    func blockNextInspectorReadUntilFailure() {
+        lock.withLock {
+            remainingBlockedInspectorDetailFetches = 1
+            failBlockedInspectorRead = true
+            storedHasStartedBlockedInspectorDetailFetch = false
+        }
     }
 
     func releaseBlockedInspectorDetailFetch() {
@@ -19318,6 +19367,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         }
         if shouldBlock {
             inspectorDetailGate.wait()
+            if lock.withLock({ failBlockedInspectorRead }) { throw FakeWorkspaceError.notFound }
         }
         if inspectorDetailFails {
             throw FakeWorkspaceError.notFound

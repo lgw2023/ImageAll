@@ -512,7 +512,7 @@ private struct LibraryVideoPlayerSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
-        view.player = player
+        if view.player !== player { view.player = player }
     }
 
     static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {

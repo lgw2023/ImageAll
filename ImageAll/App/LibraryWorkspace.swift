@@ -1610,6 +1610,8 @@ final class LibraryWorkspaceModel: ObservableObject {
     @Published private(set) var items: [AssetGridItemProjection] = []
     @Published private(set) var selectedAssetIDs: Set<UUID> = []
     @Published private(set) var isSinglePhotoPresented = false
+    private var inspectorSelection: Set<UUID> = []
+    private var inspectorRequestID = UUID()
     @Published private(set) var inspectorDetail: AssetInspectorDetail?
     @Published private(set) var inspectorTags: [LibraryInspectorTagPresentation] = []
     @Published private(set) var tags: [TagListItem] = []
@@ -7766,7 +7768,17 @@ final class LibraryWorkspaceModel: ObservableObject {
         additive: Bool = false,
         extendRange: Bool = false
     ) async {
-        let orderedAssetIDs = displayedAssetIDsInGridOrder
+        await selectAsset(assetID, additive: additive, extendRange: extendRange, reviewItemID: nil, openViewer: false)
+    }
+
+    private func selectAsset(
+        _ assetID: UUID,
+        additive: Bool = false,
+        extendRange: Bool = false,
+        reviewItemID: ReviewQueueItemID?,
+        openViewer: Bool
+    ) async {
+        let orderedAssetIDs = extendRange ? displayedAssetIDsInGridOrder : []
         if extendRange,
            let anchorID = selectionAnchorID,
            let anchorIndex = orderedAssetIDs.firstIndex(of: anchorID),
@@ -7788,20 +7800,22 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
         if reviewMode != nil {
             if selectedAssetIDs.count == 1, let selectedAssetID = selectedAssetIDs.first {
-                selectedReviewItemID = reviewQueueItems.first(where: {
+                selectedReviewItemID = reviewItemID ?? reviewQueueItems.first(where: {
                     $0.assetID == selectedAssetID
                 })?.id
             } else {
                 selectedReviewItemID = nil
             }
         }
-        if selectedAssetIDs.count != 1 {
+        if openViewer {
+            isSinglePhotoPresented = true
+        } else if selectedAssetIDs.count != 1 {
             isSinglePhotoPresented = false
         }
         resetCloudPreviewIfSelectionChanged()
         resetLocalModelSuggestionsForSelection()
         let selectionRefreshed = await refreshInspector()
-        if selectionRefreshed, notice == .tagSelectionRefreshFailed {
+        if selectionRefreshed == .refreshed, notice == .tagSelectionRefreshFailed {
             notice = nil
         }
     }
@@ -7844,15 +7858,14 @@ final class LibraryWorkspaceModel: ObservableObject {
         guard shouldRefreshInspector else { return }
 
         let selectionRefreshed = await refreshInspector()
-        if selectionRefreshed, notice == .tagSelectionRefreshFailed {
+        if selectionRefreshed == .refreshed, notice == .tagSelectionRefreshFailed {
             notice = nil
         }
     }
 
     func selectReviewItem(_ itemID: ReviewQueueItemID) async {
         guard let item = reviewQueueItems.first(where: { $0.id == itemID }) else { return }
-        await selectAsset(item.assetID)
-        selectedReviewItemID = itemID
+        await selectAsset(item.assetID, reviewItemID: itemID, openViewer: false)
     }
 
     func selectAllVisibleAssets(additive: Bool = false) async {
@@ -9262,15 +9275,13 @@ final class LibraryWorkspaceModel: ObservableObject {
             || reviewQueueItems.contains(where: { $0.assetID == assetID })
         else { return }
         stopVideoHoverPlayback()
-        await selectAsset(assetID)
-        isSinglePhotoPresented = true
+        await selectAsset(assetID, reviewItemID: nil, openViewer: true)
     }
 
     func openSinglePhotoView(reviewItemID: ReviewQueueItemID) async {
         guard reviewQueueItems.contains(where: { $0.id == reviewItemID }) else { return }
         stopVideoHoverPlayback()
-        await selectReviewItem(reviewItemID)
-        isSinglePhotoPresented = true
+        await selectAsset(reviewItemID.assetID, reviewItemID: reviewItemID, openViewer: true)
     }
 
     func closeSinglePhotoView() {
@@ -9565,7 +9576,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 await reloadLoadedAssetWindow()
             }
             let selectionRefreshed = await refreshInspector()
-            if !selectionRefreshed {
+            guard selectionRefreshed != .superseded else { return }
+            if selectionRefreshed == .failed {
                 restoreCommittedNewTagPresentation(result, assetIDs: assetIDs)
                 notice = .tagSelectionRefreshFailed
             } else {
@@ -10879,17 +10891,24 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
 
+    private enum InspectorRefreshResult {
+        case refreshed, superseded, failed
+    }
+
     @discardableResult
-    private func refreshInspector() async -> Bool {
+    private func refreshInspector() async -> InspectorRefreshResult {
         resetCloudPreviewIfSelectionChanged()
-        let assetIDs = Array(selectedAssetIDs)
-        let selectionSnapshot = Set(assetIDs)
-        guard !assetIDs.isEmpty else {
-            inspectorDetail = nil
-            inspectorTags = []
-            assetPendingSuggestions = []
-            return true
+        let requestID = UUID()
+        inspectorRequestID = requestID
+        let selectionSnapshot = selectedAssetIDs
+        if inspectorSelection != selectionSnapshot {
+            inspectorSelection = selectionSnapshot
+            if inspectorDetail != nil { inspectorDetail = nil }
+            if !inspectorTags.isEmpty { inspectorTags = [] }
+            if !assetPendingSuggestions.isEmpty { assetPendingSuggestions = [] }
         }
+        let assetIDs = Array(selectionSnapshot)
+        guard !assetIDs.isEmpty else { return .refreshed }
 
         let service = service
         let reviewPort = review
@@ -10902,7 +10921,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 let pending = try await Self.offMain(priority: .high) {
                     try reviewPort.pendingSuggestionsForAsset(assetID: assetID)
                 }
-                guard selectedAssetIDs == selectionSnapshot else { return false }
+                guard inspectorRequestID == requestID, selectedAssetIDs == selectionSnapshot else { return .superseded }
                 inspectorDetail = detail
                 inspectorTags = detail.tags
                     .filter { $0.tagState == .active }
@@ -10918,7 +10937,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 let aggregates = try await Self.offMain {
                     try service.selectionAggregate(tagIDs: availableTags.map(\.id), assetIDs: assetIDs)
                 }
-                guard selectedAssetIDs == selectionSnapshot else { return false }
+                guard inspectorRequestID == requestID, selectedAssetIDs == selectionSnapshot else { return .superseded }
                 let aggregateByTagID = Dictionary(uniqueKeysWithValues: aggregates.map { ($0.tagID, $0) })
                 inspectorDetail = nil
                 assetPendingSuggestions = []
@@ -10941,13 +10960,13 @@ final class LibraryWorkspaceModel: ObservableObject {
                     )
                 }
             }
-            return true
+            return .refreshed
         } catch {
-            guard selectedAssetIDs == selectionSnapshot else { return false }
+            guard inspectorRequestID == requestID, selectedAssetIDs == selectionSnapshot else { return .superseded }
             inspectorDetail = nil
             inspectorTags = []
             assetPendingSuggestions = []
-            return false
+            return .failed
         }
     }
 
@@ -12971,11 +12990,36 @@ private struct LibrarySourceFolderSearchControls: View {
     }
 }
 
-private enum LibraryWorkspaceSheet: String, Identifiable {
-    case commandPalette
-    case keyboardShortcuts
+/// Keep the palette shortcut attached to its window even when the toolbar overflows.
+private struct LibraryCommandShortcut: NSViewRepresentable {
+    let toggle: () -> Void
 
-    var id: String { rawValue }
+    func makeNSView(context: Context) -> ShortcutView { ShortcutView() }
+    func updateNSView(_ view: ShortcutView, context: Context) { view.toggle = toggle }
+    static func dismantleNSView(_ view: ShortcutView, coordinator: ()) { view.stopMonitoring() }
+
+    final class ShortcutView: NSView {
+        var toggle: (() -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopMonitoring()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window, event.window === window, window.attachedSheet == nil,
+                      event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                      event.charactersIgnoringModifiers?.lowercased() == "k" else { return event }
+                if !event.isARepeat { toggle?() }
+                return nil
+            }
+        }
+
+        func stopMonitoring() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+    }
 }
 
 private struct LibraryMediaFormatFilterOption {
@@ -13606,7 +13650,8 @@ struct LibraryWorkspaceView: View {
     @State private var showJobActivityPanel = false
     @State private var showSelectedAssetDeleteConfirmation = false
     @State private var mediaImportSource: LibrarySourceSummary?
-    @State private var activeSheet: LibraryWorkspaceSheet?
+    @State private var showsCommandPalette = false
+    @State private var showsKeyboardShortcuts = false
     @State private var commandSearchText = ""
     @State private var gridColumnCount = 1
     @State private var gridPageItemCount = 1
@@ -13656,6 +13701,16 @@ struct LibraryWorkspaceView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 560)
+        .background(alignment: .top) {
+            if showsBrowseToolbar {
+                LibraryCommandShortcut { showsCommandPalette.toggle() }
+                    .frame(width: 1, height: 1)
+                    .accessibilityHidden(true)
+                    .popover(isPresented: $showsCommandPalette, arrowEdge: .top) {
+                        commandPalette
+                    }
+            }
+        }
         .background {
             GeometryReader { proxy in
                 Color.clear
@@ -13695,16 +13750,11 @@ struct LibraryWorkspaceView: View {
         .toolbar {
             ToolbarItemGroup {
                 libraryToolbarLayoutItems
-                if selection != .galleryOverview,
-                   selection != .worldMap, selection != .timeStory,
-                   !isPhoneSourceSelected
-                {
-                    if selection == .librarySlimming || selection == .contextualTagFeed {
-                        libraryGridPresentationToolbarItems
-                    } else {
-                        libraryToolbarPersonalizationItems
-                        libraryToolbarBrowseAndActionItems
-                    }
+                if showsBrowseToolbar {
+                    libraryToolbarPersonalizationItems
+                    libraryToolbarBrowseAndActionItems
+                } else if selection == .librarySlimming || selection == .contextualTagFeed {
+                    libraryGridPresentationToolbarItems
                 }
             }
         }
@@ -13841,6 +13891,11 @@ struct LibraryWorkspaceView: View {
     private var isPhoneSourceSelected: Bool {
         if selection == .phoneArchive { return true }
         return false
+    }
+
+    private var showsBrowseToolbar: Bool {
+        selection != .galleryOverview && selection != .worldMap && selection != .timeStory
+            && selection != .librarySlimming && selection != .contextualTagFeed && !isPhoneSourceSelected
     }
 
     @ViewBuilder
@@ -14372,13 +14427,8 @@ struct LibraryWorkspaceView: View {
         } message: { _ in
             Text("标签会从侧栏和编辑器隐藏，但已保存的人工确认、拒绝和历史都会保留。")
         }
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
-            case .commandPalette:
-                commandPalette
-            case .keyboardShortcuts:
-                keyboardShortcuts
-            }
+        .sheet(isPresented: $showsKeyboardShortcuts) {
+            keyboardShortcuts
         }
         .task { await model.start() }
         .onChange(of: searchText) { _, _ in
@@ -14531,12 +14581,17 @@ struct LibraryWorkspaceView: View {
         .padding()
         .frame(width: 460, height: 500)
         .accessibilityIdentifier("libraryCommandPalette")
+        .background {
+            LibraryCommandShortcut { showsCommandPalette = false }
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
         .onAppear {
             commandSearchText = ""
             commandSearchFieldFocused = true
         }
         .onExitCommand {
-            activeSheet = nil
+            showsCommandPalette = false
         }
     }
 
@@ -14547,7 +14602,7 @@ struct LibraryWorkspaceView: View {
                     .font(.title2.bold())
                 Spacer()
                 Button("完成") {
-                    activeSheet = nil
+                    showsKeyboardShortcuts = false
                 }
                 .keyboardShortcut(.defaultAction)
                 .persistentHelp("关闭快捷键说明窗口。")
@@ -14564,7 +14619,7 @@ struct LibraryWorkspaceView: View {
         .padding(24)
         .frame(width: 460, height: 330)
         .onExitCommand {
-            activeSheet = nil
+            showsKeyboardShortcuts = false
         }
     }
 
@@ -14579,12 +14634,12 @@ struct LibraryWorkspaceView: View {
     }
 
     private func execute(_ command: LibraryWorkspaceCommand) {
+        showsCommandPalette = false
         if command == .showKeyboardShortcuts {
-            activeSheet = .keyboardShortcuts
+            showsKeyboardShortcuts = true
             return
         }
 
-        activeSheet = nil
         switch command {
         case .showAllPhotos:
             selection = .all
@@ -14675,7 +14730,8 @@ struct LibraryWorkspaceView: View {
         let responder = NSApp.keyWindow?.firstResponder
         guard !(responder is NSTextView),
               !(responder is NSTextField),
-              activeSheet == nil,
+              !showsCommandPalette,
+              !showsKeyboardShortcuts,
               !showSelectedAssetDeleteConfirmation,
               model.canDeleteSelectedAssetsImmediately
         else { return .ignored }
@@ -14839,6 +14895,7 @@ struct LibraryWorkspaceView: View {
                         tagGroupHeader(section, surface: .sidebar)
 
                         if !isCollapsed {
+                            let tagIDs = section.tags.map(\.id)
                             LibraryTagFlowLayout {
                                 ForEach(section.tags, id: \.id) { tag in
                                     tagRow(tag)
@@ -14871,7 +14928,7 @@ struct LibraryWorkspaceView: View {
                                             tagReorderGesture(
                                                 tagID: tag.id,
                                                 groupID: section.group.id,
-                                                tagIDs: section.tags.map(\.id),
+                                                tagIDs: tagIDs,
                                                 surface: .sidebar
                                             )
                                         )
@@ -16464,7 +16521,7 @@ struct LibraryWorkspaceView: View {
 
     private var inspector: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 18) {
                 if model.selectedAssetIDs.isEmpty {
                     ContentUnavailableView(
                         "未选择媒体",
@@ -16567,8 +16624,9 @@ struct LibraryWorkspaceView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
+                let decisions = Dictionary(model.inspectorTags.map { ($0.id, $0.decision) }, uniquingKeysWith: { first, _ in first })
                 ForEach(model.tagGroupSections) { section in
-                    inspectorTagGroupSection(section)
+                    inspectorTagGroupSection(section, decisions: decisions)
                 }
             }
         }
@@ -16581,15 +16639,19 @@ struct LibraryWorkspaceView: View {
         }
     }
 
-    private func inspectorTagGroupSection(_ section: LibraryTagGroupSection) -> some View {
+    private func inspectorTagGroupSection(
+        _ section: LibraryTagGroupSection,
+        decisions: [UUID: LibraryInspectorTagDecisionState]
+    ) -> some View {
         let isCollapsed = model.isTagGroupCollapsed(section.group.id)
         return VStack(alignment: .leading, spacing: 6) {
             tagGroupHeader(section, surface: .inspector)
 
             if !isCollapsed {
+                let tagIDs = section.tags.map(\.id)
                 LibraryTagFlowLayout {
                     ForEach(section.tags, id: \.id) { tag in
-                        inspectorTagChip(tag)
+                        inspectorTagChip(tag, decision: decisions[tag.id] ?? .unknown)
                             .background {
                                 GeometryReader { proxy in
                                     Color.clear.preference(
@@ -16619,7 +16681,7 @@ struct LibraryWorkspaceView: View {
                                 tagReorderGesture(
                                     tagID: tag.id,
                                     groupID: section.group.id,
-                                    tagIDs: section.tags.map(\.id),
+                                    tagIDs: tagIDs,
                                     surface: .inspector
                                 )
                             )
@@ -16665,12 +16727,7 @@ struct LibraryWorkspaceView: View {
         )
     }
 
-    private func inspectorDecision(for tagID: UUID) -> LibraryInspectorTagDecisionState {
-        model.inspectorTags.first(where: { $0.id == tagID })?.decision ?? .unknown
-    }
-
-    private func inspectorTagChip(_ tag: TagListItem) -> some View {
-        let decision = inspectorDecision(for: tag.id)
+    private func inspectorTagChip(_ tag: TagListItem, decision: LibraryInspectorTagDecisionState) -> some View {
         let labelingEnabled = !model.selectedAssetIDs.isEmpty
         return LibraryInspectorTagDecisionChip(
             tag: tag,
@@ -17025,41 +17082,6 @@ struct LibraryWorkspaceView: View {
             )
         }
 
-        if !model.selectedAssetIDs.isEmpty {
-            Button {
-                Task {
-                    await model.setFavorite(
-                        assetIDs: Array(model.selectedAssetIDs),
-                        isFavorite: true
-                    )
-                }
-            } label: {
-                LibraryToolbarLabel(
-                    title: "加入红心",
-                    systemImage: "heart.fill",
-                    displayMode: toolbarDisplayModeSettings.displayMode
-                )
-            }
-            .tint(.red)
-            .libraryToolbarHelp("加入红心", detail: "把当前所选照片或视频加入全 App 共享的红心收藏。")
-
-            Button {
-                Task {
-                    await model.setFavorite(
-                        assetIDs: Array(model.selectedAssetIDs),
-                        isFavorite: false
-                    )
-                }
-            } label: {
-                LibraryToolbarLabel(
-                    title: "取消红心",
-                    systemImage: "heart.slash",
-                    displayMode: toolbarDisplayModeSettings.displayMode
-                )
-            }
-            .libraryToolbarHelp("取消红心", detail: "从全 App 共享的红心收藏中移除当前所选项目。")
-        }
-
         if model.favoritePendingSyncCount > 0 || model.favoriteFailedSyncCount > 0 {
             Button {
                 Task { await model.retryPendingFavoriteSync() }
@@ -17166,7 +17188,7 @@ struct LibraryWorkspaceView: View {
         )
 
         Button {
-            activeSheet = .commandPalette
+            showsCommandPalette.toggle()
         } label: {
             LibraryToolbarLabel(
                 title: "命令",
@@ -17209,6 +17231,41 @@ struct LibraryWorkspaceView: View {
             model.rescanToolbarTitle,
             detail: "重新扫描当前来源或同步 Apple Photos，更新索引与可用状态。"
         )
+
+        if !model.selectedAssetIDs.isEmpty {
+            Button {
+                Task {
+                    await model.setFavorite(
+                        assetIDs: Array(model.selectedAssetIDs),
+                        isFavorite: true
+                    )
+                }
+            } label: {
+                LibraryToolbarLabel(
+                    title: "加入红心",
+                    systemImage: "heart.fill",
+                    displayMode: toolbarDisplayModeSettings.displayMode
+                )
+            }
+            .tint(.red)
+            .libraryToolbarHelp("加入红心", detail: "把当前所选照片或视频加入全 App 共享的红心收藏。")
+
+            Button {
+                Task {
+                    await model.setFavorite(
+                        assetIDs: Array(model.selectedAssetIDs),
+                        isFavorite: false
+                    )
+                }
+            } label: {
+                LibraryToolbarLabel(
+                    title: "取消红心",
+                    systemImage: "heart.slash",
+                    displayMode: toolbarDisplayModeSettings.displayMode
+                )
+            }
+            .libraryToolbarHelp("取消红心", detail: "从全 App 共享的红心收藏中移除当前所选项目。")
+        }
     }
 
     private var filterMenu: some View {
@@ -18395,27 +18452,17 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
                     .padding(6)
                 }
             }
-            .overlay(alignment: .topTrailing) {
-                MediaFavoriteButton(
-                    state: state.favoriteState,
-                    isVisible: isHovered || isSelected
-                ) {
-                    Task { await model.toggleFavorite(assetID: item.assetID) }
-                }
-                .padding(6)
-            }
             .accessibilityLabel(item.fileName ?? item.mediaKind.displayName)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
         .aspectRatio(thumbnailFrameAspectRatio, contentMode: .fit)
         .contentShape(Rectangle())
-        .gesture(
-            TapGesture(count: 2)
-                .onEnded { onOpen() }
-                .exclusively(
-                    before: TapGesture().onEnded { onSelect() }
-                )
-        )
+        .gesture(TapGesture().onEnded {
+            // macOS selects on the first click. The second click opens that selection.
+            guard (NSApp.currentEvent?.clickCount ?? 1) < 2 else { return }
+            onSelect()
+        })
+        .simultaneousGesture(TapGesture(count: 2).onEnded { onOpen() })
         .accessibilityAddTraits(.isButton)
         .accessibilityValue(isSelected ? "已选择" : "未选择")
         .accessibilityHint(
@@ -18457,6 +18504,15 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
             Button(state.favoriteState.isFavorite ? "取消红心" : "加入红心") {
                 Task { await model.toggleFavorite(assetID: item.assetID) }
             }
+        }
+        .overlay(alignment: .topTrailing) {
+            MediaFavoriteButton(
+                state: state.favoriteState,
+                isVisible: isHovered || isSelected
+            ) {
+                Task { await model.toggleFavorite(assetID: item.assetID) }
+            }
+            .padding(6)
         }
         .task(id: thumbnailLoadID) {
             await loadGridThumbnailWhileVisible()
