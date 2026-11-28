@@ -38,12 +38,11 @@ struct RootView: View {
                migration.phase != .completed
             {
                 storageMigrationPanel(migration)
-            } else {
+            } else if isStarting {
                 ProgressView()
-                    .opacity(isStarting ? 1 : 0)
             }
-            Text(presentation.catalogState.displayToken)
-                .font(.body.monospaced())
+            Text(startupMessage)
+                .multilineTextAlignment(.center)
                 .accessibilityIdentifier("catalogStateToken")
             if case .catalogUnavailable = presentation.catalogState {
                 Button("重试启动") {
@@ -96,6 +95,28 @@ struct RootView: View {
 
     private func formattedBytes(_ value: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+
+    private var startupMessage: String {
+        switch presentation.catalogState {
+        case .starting(.paths): "正在准备图库…"
+        case .starting(.lock), .starting(.catalog): "正在打开图库…"
+        case .starting(.recovery): "正在恢复上次的工作…"
+        case .catalogReady: "图库已就绪"
+        case .anotherInstanceRunning: "这个图库已在另一个 ImageAll 窗口中打开。"
+        case .catalogUnavailable(let reason):
+            switch reason {
+            case .insufficientSpace(let requiredBytes):
+                "打开图库需要至少 \(formattedBytes(Int64(clamping: requiredBytes))) 可用空间。请释放空间后重试。"
+            case .schemaUnsupported: "当前版本无法打开这个图库格式。请检查 ImageAll 版本。"
+            case .pathsFailed, .lockIOFailed: "无法访问图库目录。请检查磁盘连接和目录权限。"
+            case .storageMigrationCancelled: "已取消迁移。准备好后可以重试。"
+            case .snapshotFailed: "无法创建图库备份。请检查磁盘空间和写入权限。"
+            case .integrityFailed, .recoveryFailed: "图库未通过完整性检查，暂时无法打开。"
+            case .migrationFailed, .publicationFailed: "图库更新未完成，请重试。"
+            case .finalOpenFailed: "无法打开图库，请重试。"
+            }
+        }
     }
 
     private var isStarting: Bool {

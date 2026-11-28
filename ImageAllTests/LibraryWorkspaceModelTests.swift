@@ -5554,6 +5554,54 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertTrue(model.favoriteState(for: favorite.assetID).isFavorite)
     }
 
+    func testFavoriteCommittedBeforeSyncErrorUsesPersistedState() async throws {
+        let asset = Self.makeAsset(sourceID: UUID(), fileName: "fixture.jpg")
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: asset.sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset],
+            failAfterFavoriteCommit: true
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.toggleFavorite(assetID: asset.assetID)
+        XCTAssertTrue(model.favoriteState(for: asset.assetID).isFavorite)
+        XCTAssertEqual(model.favoriteState(for: asset.assetID), try service.fetchFavoriteStates(assetIDs: [asset.assetID])[asset.assetID])
+        XCTAssertEqual(model.favoriteStatusMessage, "红心操作未全部完成，已重新读取当前状态。")
+    }
+
+    func testRapidFavoriteReversalKeepsLatestIntentWhileFirstWriteIsBlocked() async throws {
+        let entered = expectation(description: "First write reached the service")
+        let release = DispatchSemaphore(value: 0)
+        let asset = Self.makeAsset(sourceID: UUID(), fileName: "fixture.jpg")
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: asset.sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset],
+            beforeFavoriteWrite: { favorite in
+                if favorite {
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.ensureFavoriteStatesLoaded(assetIDs: [asset.assetID])
+        let first = Task { await model.toggleFavorite(assetID: asset.assetID) }
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertTrue(model.favoriteState(for: asset.assetID).isFavorite)
+        let second = Task { await model.toggleFavorite(assetID: asset.assetID) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.favoriteState(for: asset.assetID).isFavorite && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertFalse(model.favoriteState(for: asset.assetID).isFavorite)
+        release.signal()
+        await first.value
+        await second.value
+        let saved = try XCTUnwrap(service.fetchFavoriteStates(assetIDs: [asset.assetID])[asset.assetID])
+        XCTAssertEqual(saved.intentRevision, 2)
+        XCTAssertFalse(saved.isFavorite)
+        XCTAssertEqual(model.favoriteState(for: asset.assetID), saved)
+    }
+
     func testConcurrentFavoriteStateRequestsUseBoundedBatchedLoads() async {
         let sourceID = UUID()
         let assets = (0 ..< 12).map {
@@ -18095,6 +18143,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     private var storedActiveThumbnailLoads = 0
     private var storedPeakConcurrentThumbnailLoads = 0
     private let thumbnailLoadDelayNanoseconds: UInt64
+    private let failAfterFavoriteCommit: Bool
+    private let beforeFavoriteWrite: (@Sendable (Bool) -> Void)?
     private let favoriteStateFetchDelayNanoseconds: UInt64
     private var storedPreviewLoadCallCount = 0
     private var storedOriginalAspectPrewarmCallCount = 0
@@ -18196,6 +18246,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         blocksInspectorDetailFetches: Int = 0,
         blocksCatalogSourceMonitoring: Bool = false,
         favoriteStates: [UUID: MediaFavoriteState] = [:],
+        failAfterFavoriteCommit: Bool = false,
+        beforeFavoriteWrite: (@Sendable (Bool) -> Void)? = nil,
         favoriteStateFetchDelayNanoseconds: UInt64 = 0,
         sourceFolders: [LibrarySourceFolder] = []
     ) {
@@ -18220,6 +18272,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         self.thumbnailFailureError = thumbnailFailureError
         self.thumbnailCancelOnCall = thumbnailCancelOnCall
         self.thumbnailLoadDelayNanoseconds = thumbnailLoadDelayNanoseconds
+        self.failAfterFavoriteCommit = failAfterFavoriteCommit
+        self.beforeFavoriteWrite = beforeFavoriteWrite
         self.favoriteStateFetchDelayNanoseconds = favoriteStateFetchDelayNanoseconds
         storedRemainingThumbnailFailures = thumbnailFailureCount
         self.cloudPreviewData = cloudPreviewData
@@ -19042,7 +19096,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         assetIDs: [UUID],
         isFavorite: Bool
     ) throws -> FavoriteMutationSummary {
-        lock.withLock {
+        beforeFavoriteWrite?(isFavorite)
+        return try lock.withLock {
             let uniqueIDs = Set(assetIDs)
             for assetID in uniqueIDs {
                 let previous = storedFavoriteStates[assetID] ?? .none(assetID: assetID)
@@ -19057,6 +19112,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
                     lastErrorCode: nil
                 )
             }
+            if failAfterFavoriteCommit { throw CocoaError(.fileReadUnknown) }
             return FavoriteMutationSummary(
                 changedCount: uniqueIDs.count,
                 localOnlyCount: uniqueIDs.count,

@@ -2756,6 +2756,7 @@ private struct RemoteReviewFilterBar: View {
 }
 
 private struct RemoteAssetPreviewView: View {
+    private var motion = InteractionMotion()
     let target: RemotePreviewTarget
     @ObservedObject var model: RemoteCompanionModel
     @Environment(\.dismiss) private var dismiss
@@ -3091,7 +3092,7 @@ private struct RemoteAssetPreviewView: View {
                     proxy.scrollTo(currentAssetID, anchor: .center)
                 }
                 .onChange(of: currentAssetID) { _, nextID in
-                    withAnimation(.easeInOut(duration: 0.22)) {
+                    withAnimation(motion.presentation) {
                         proxy.scrollTo(nextID, anchor: .center)
                     }
                 }
@@ -3525,13 +3526,7 @@ private struct RemoteAssetPreviewView: View {
         guard target.context == .review else { return }
         guard !reviewControlsDisabled else { return }
         reviewDragOffset = min(190, max(-190, width))
-        let nextAction: RemoteReviewDecisionAction? = if reviewDragOffset >= 88 {
-            .accept
-        } else if reviewDragOffset <= -88 {
-            .reject
-        } else {
-            nil
-        }
+        let nextAction = reviewAction(for: width)
         if nextAction != reviewDragAction {
             reviewDragAction = nextAction
             if nextAction != nil {
@@ -3540,8 +3535,13 @@ private struct RemoteAssetPreviewView: View {
         }
     }
 
+    private func reviewAction(for width: CGFloat) -> RemoteReviewDecisionAction? {
+        if width >= 88 { return .accept }
+        if width <= -88 { return .reject }
+        return nil
+    }
+
     private func handleNativeHorizontalDragEnded(_ width: CGFloat) {
-        guard !isPreviewZoomed else { return }
         if target.context == .library {
             if width < -60 {
                 navigate(by: 1)
@@ -3551,12 +3551,12 @@ private struct RemoteAssetPreviewView: View {
             return
         }
 
-        let action = reviewDragAction
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+        let action = reviewAction(for: width)
+        withAnimation(motion.presentation) {
             reviewDragOffset = 0
             reviewDragAction = nil
         }
-        if let action {
+        if let action, !reviewControlsDisabled {
             submitReview(action)
         }
     }
@@ -3844,10 +3844,15 @@ private struct RemoteZoomableImageView: UIViewRepresentable {
 
         @objc
         func handleHorizontalPan(_ recognizer: UIPanGestureRecognizer) {
-            guard let scrollView = recognizer.view as? UIScrollView,
-                  parent.horizontalSwipeEnabled,
-                  scrollView.zoomScale <= scrollView.minimumZoomScale + 0.01
-            else { return }
+            if recognizer.state == .cancelled || recognizer.state == .failed {
+                parent.onHorizontalDragEnded(0)
+                return
+            }
+            guard let scrollView = recognizer.view as? UIScrollView else { return }
+            if !parent.horizontalSwipeEnabled || scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 {
+                if recognizer.state == .ended { parent.onHorizontalDragEnded(0) }
+                return
+            }
             let translation = recognizer.translation(in: scrollView)
             guard abs(translation.x) > abs(translation.y) * 1.15 else {
                 if recognizer.state == .ended
@@ -3865,7 +3870,7 @@ private struct RemoteZoomableImageView: UIViewRepresentable {
             case .ended:
                 parent.onHorizontalDragEnded(width)
             case .cancelled, .failed:
-                parent.onHorizontalDragEnded(0)
+                break
             case .possible:
                 break
             @unknown default:
@@ -3877,7 +3882,7 @@ private struct RemoteZoomableImageView: UIViewRepresentable {
         func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
             guard let scrollView = recognizer.view as? UIScrollView else { return }
             if scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 {
-                scrollView.setZoomScale(scrollView.minimumZoomScale, animated: true)
+                scrollView.setZoomScale(scrollView.minimumZoomScale, animated: !UIAccessibility.isReduceMotionEnabled)
                 return
             }
 
@@ -3892,7 +3897,7 @@ private struct RemoteZoomableImageView: UIViewRepresentable {
                     width: width,
                     height: height
                 ),
-                animated: true
+                animated: !UIAccessibility.isReduceMotionEnabled
             )
         }
 

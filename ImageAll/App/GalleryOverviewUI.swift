@@ -4,7 +4,7 @@ import SwiftUI
 struct GalleryOverviewView: View {
     @ObservedObject var model: LibraryWorkspaceModel
     @State private var snapshot: GalleryOverviewSnapshot?
-    @State private var isLoading = true
+    @State private var isLoading = false
     @State private var loadFailed = false
     @State private var refreshedAt: Date?
 
@@ -19,7 +19,7 @@ struct GalleryOverviewView: View {
                 ContentUnavailableView {
                     Label("无法读取图库统计", systemImage: "chart.bar.xaxis")
                 } description: {
-                    Text("目录库没有被修改。请稍后重试。")
+                    Text("请重新载入图库统计。")
                 } actions: {
                     Button("重试") { Task { await refresh() } }
                 }
@@ -65,10 +65,6 @@ struct GalleryOverviewView: View {
     private func hero(_ snapshot: GalleryOverviewSnapshot) -> some View {
         HStack(alignment: .top, spacing: 24) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("LIBRARY ATLAS")
-                    .font(.caption.weight(.bold).monospaced())
-                    .tracking(2.2)
-                    .foregroundStyle(photoColor)
                 Text("图库总览")
                     .font(.system(size: 34, weight: .bold, design: .rounded))
                 Text("从规模、精确冗余、来源、时间与正样本标签，看清你的整座图库。")
@@ -88,6 +84,11 @@ struct GalleryOverviewView: View {
                 .disabled(isLoading)
                 .persistentHelp("重新读取 ImageAll 目录库中的聚合统计；不会扫描或修改原照片。")
 
+                if loadFailed {
+                    Text("刷新失败，仍显示上次统计")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if let refreshedAt {
                     Text("更新于 \(refreshedAt.formatted(date: .omitted, time: .shortened))")
                         .font(.caption.monospacedDigit())
@@ -512,20 +513,21 @@ struct GalleryOverviewView: View {
 
     @MainActor
     private func refresh() async {
-        guard !isLoading || snapshot == nil else { return }
+        guard !isLoading else { return }
         isLoading = true
         loadFailed = false
         do {
             snapshot = try await model.fetchGalleryOverview()
             refreshedAt = Date()
         } catch {
-            loadFailed = snapshot == nil
+            loadFailed = true
         }
         isLoading = false
     }
 }
 
 private struct OverviewMetricCard: View {
+    var motion = InteractionMotion()
     let eyebrow: String
     let value: Int
     let caption: String
@@ -544,7 +546,8 @@ private struct OverviewMetricCard: View {
             }
             Text(value.formatted())
                 .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
-                .contentTransition(.numericText())
+                .contentTransition(.numericText(value: Double(value)))
+                .animation(motion.feedback, value: value)
             Text(caption)
                 .font(.caption)
                 .foregroundStyle(.secondary)

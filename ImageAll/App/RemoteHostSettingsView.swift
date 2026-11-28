@@ -695,6 +695,7 @@ struct RemotePhoneLibraryView: View {
 }
 
 struct RemoteHostSettingsView: View {
+    var motion = InteractionMotion()
     @StateObject private var model = RemoteHostSettingsModel()
     @State private var selectedPhoneProjection: RemoteLocalLibrarySyncStore.Projection?
 
@@ -716,9 +717,12 @@ struct RemoteHostSettingsView: View {
                         DevicePhotoConnectionCard()
                         Divider()
                         PhoneArchiveImportCard()
-                        if let statusMessage = model.statusMessage {
-                            Text(statusMessage).font(.caption).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 0) {
+                            if let statusMessage = model.statusMessage {
+                                Text(statusMessage).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
+                        .animation(motion.feedback, value: model.statusMessage)
                     }
                 }
                 pairingCard
@@ -739,7 +743,6 @@ struct RemoteHostSettingsView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .animation(.easeInOut(duration: 0.2), value: model.statusMessage)
         .task { await model.refreshUntilStartupSettles() }
         .sheet(item: $selectedPhoneProjection) { projection in
             RemotePhoneLibraryView(

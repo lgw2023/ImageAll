@@ -1838,6 +1838,11 @@ final class LibraryWorkspaceModel: ObservableObject {
     private var pendingVideoHoverAssetID: UUID?
     private var pendingFavoriteStateLoadAssetIDs: Set<UUID> = []
     private var favoriteStateLoadInFlightAssetIDs: Set<UUID> = []
+    @Published private var optimisticFavorites: [UUID: (intent: UUID, state: MediaFavoriteState)] = [:]
+    // A write can commit even if its verification read fails. Keep that display
+    // separate from the revisioned rows returned by the catalog.
+    private var unverifiedFavoriteStates: [UUID: MediaFavoriteState] = [:]
+    private var favoriteWriteTask: Task<Void, Never>?
     private var favoriteStateLoadTask: Task<Void, Never>?
     private var assetPageRequestID: UUID?
     private var reviewPageRequestID: UUID?
@@ -3542,11 +3547,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 librarySlimmingRecycleActionMessage = message
                 return false
             }
-            favoriteStates.merge(refreshed) { current, latestRead in
-                current.intentRevision > latestRead.intentRevision
-                    ? current
-                    : latestRead
-            }
+            mergeFavoriteStates(refreshed)
             return true
         } catch {
             let message = "无法核验红心保护，未删除或回收任何项目"
@@ -7317,7 +7318,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             let page = result.0
             guard assetPageRequestID == requestID else { return }
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             items.append(contentsOf: page.items)
             nextCursor = page.nextCursor
         } catch {
@@ -10166,7 +10167,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             let page = result.0
             guard assetPageRequestID == requestID else { return }
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             let visibleItems = page.items.filter {
                 !hiddenRecycledAssetIDs.contains($0.assetID)
             }
@@ -10252,7 +10253,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             guard assetPageRequestID == requestID else { return }
             let page = result.0
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             let visibleItems = page.items.filter {
                 !hiddenRecycledAssetIDs.contains($0.assetID)
             }
@@ -10605,7 +10606,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func favoriteState(for assetID: UUID) -> MediaFavoriteState {
-        favoriteStates[assetID] ?? .none(assetID: assetID)
+        optimisticFavorites[assetID]?.state ?? unverifiedFavoriteStates[assetID] ?? favoriteStates[assetID] ?? .none(assetID: assetID)
     }
 
     var favoritePendingSyncCount: Int {
@@ -10618,7 +10619,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func ensureFavoriteStatesLoaded(assetIDs: [UUID]) async {
         let requestedIDs = Set(assetIDs)
-        let missingIDs = requestedIDs.filter { favoriteStates[$0] == nil }
+        let missingIDs = requestedIDs.filter { favoriteStates[$0] == nil || unverifiedFavoriteStates[$0] != nil }
         pendingFavoriteStateLoadAssetIDs.formUnion(
             missingIDs.subtracting(favoriteStateLoadInFlightAssetIDs)
         )
@@ -10642,7 +10643,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let queuedIDs = pendingFavoriteStateLoadAssetIDs
             pendingFavoriteStateLoadAssetIDs.removeAll()
             let batchIDs = queuedIDs.filter {
-                favoriteStates[$0] == nil
+                favoriteStates[$0] == nil || unverifiedFavoriteStates[$0] != nil
             }
             guard !batchIDs.isEmpty else { continue }
 
@@ -10652,7 +10653,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 let fetched = try await Self.offMain(priority: .utility) {
                     try service.fetchFavoriteStates(assetIDs: Array(batchIDs))
                 }
-                favoriteStates.merge(fetched) { _, newest in newest }
+                mergeFavoriteStates(fetched)
+                for id in fetched.keys { unverifiedFavoriteStates.removeValue(forKey: id) }
             } catch {
                 favoriteStatusMessage = "无法读取红心状态。"
             }
@@ -10662,21 +10664,29 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func toggleFavorite(assetID: UUID) async {
-        await ensureFavoriteStatesLoaded(assetIDs: [assetID])
-        let target = !favoriteState(for: assetID).isFavorite
-        await setFavorite(assetIDs: [assetID], isFavorite: target)
+        if favoriteStates[assetID] == nil || unverifiedFavoriteStates[assetID] != nil {
+            await ensureFavoriteStatesLoaded(assetIDs: [assetID])
+            guard favoriteStates[assetID] != nil, unverifiedFavoriteStates[assetID] == nil else {
+                favoriteStatusMessage = "无法确认当前红心状态，请再试一次。"
+                return
+            }
+        }
+        await writeFavorite(assetIDs: [assetID], isFavorite: !favoriteState(for: assetID).isFavorite)
     }
 
     func setFavorite(assetIDs: [UUID], isFavorite: Bool) async {
         let uniqueIDs = Array(Set(assetIDs))
         guard !uniqueIDs.isEmpty else { return }
         await ensureFavoriteStatesLoaded(assetIDs: uniqueIDs)
-        let previous = uniqueIDs.reduce(into: [UUID: MediaFavoriteState]()) {
-            $0[$1] = favoriteState(for: $1)
-        }
+        await writeFavorite(assetIDs: uniqueIDs, isFavorite: isFavorite)
+    }
+
+    private func writeFavorite(assetIDs uniqueIDs: [UUID], isFavorite: Bool) async {
+        let intent = UUID()
+        var targets: [UUID: MediaFavoriteState] = [:]
         for assetID in uniqueIDs {
             let old = favoriteState(for: assetID)
-            favoriteStates[assetID] = MediaFavoriteState(
+            let target = MediaFavoriteState(
                 assetID: assetID,
                 isFavorite: isFavorite,
                 photosObservedValue: old.photosObservedValue,
@@ -10686,20 +10696,43 @@ final class LibraryWorkspaceModel: ObservableObject {
                 photosObservedModifiedAtMs: old.photosObservedModifiedAtMs,
                 lastErrorCode: nil
             )
+            optimisticFavorites[assetID] = (intent, target)
+            targets[assetID] = target
         }
         if isBrowsingFavorites, !isFavorite {
             removeUnfavoritedItemsFromLoadedWindow(Set(uniqueIDs))
         }
 
-        let service = service
-        do {
-            let summary = try await Self.offMain {
+        let preceding = favoriteWriteTask
+        let write = Task {
+            await preceding?.value
+            let service = service
+            let summary = try? await Self.offMain {
                 try service.setFavorite(assetIDs: uniqueIDs, isFavorite: isFavorite)
             }
-            let refreshed = try await Self.offMain {
+            let refreshed = try? await Self.offMain {
                 try service.fetchFavoriteStates(assetIDs: uniqueIDs)
             }
-            favoriteStates.merge(refreshed) { _, newest in newest }
+            if let refreshed { mergeFavoriteStates(refreshed) }
+            for id in uniqueIDs {
+                if refreshed?[id] != nil {
+                    unverifiedFavoriteStates.removeValue(forKey: id)
+                } else if summary != nil {
+                    unverifiedFavoriteStates[id] = targets[id]
+                } else {
+                    unverifiedFavoriteStates[id] = unverifiedFavoriteStates[id] ?? favoriteStates[id] ?? .none(assetID: id)
+                }
+            }
+            guard finishFavoriteIntent(intent, assetIDs: uniqueIDs) else { return }
+            if summary == nil && isBrowsingFavorites && !isFavorite { await reloadLoadedAssetWindow() }
+            guard uniqueIDs.allSatisfy({ refreshed?[$0] != nil }) else {
+                favoriteStatusMessage = "暂时无法核对红心状态，下次操作时会重新读取。"
+                return
+            }
+            guard let summary else {
+                favoriteStatusMessage = "红心操作未全部完成，已重新读取当前状态。"
+                return
+            }
             let action = isFavorite ? "已加入红心" : "已取消红心"
             if summary.failedCount > 0 {
                 favoriteStatusMessage = "\(action) \(summary.changedCount) 项；\(summary.failedCount) 项 Photos 同步失败，可重试。"
@@ -10708,12 +10741,21 @@ final class LibraryWorkspaceModel: ObservableObject {
             } else {
                 favoriteStatusMessage = "\(action) \(summary.changedCount) 项。"
             }
-        } catch {
-            favoriteStates.merge(previous) { _, old in old }
-            if isBrowsingFavorites, !isFavorite {
-                await reloadLoadedAssetWindow()
-            }
-            favoriteStatusMessage = "红心操作失败，原状态已恢复。"
+        }
+        favoriteWriteTask = write
+        await write.value
+        if optimisticFavorites.isEmpty { favoriteWriteTask = nil }
+    }
+
+    private func finishFavoriteIntent(_ intent: UUID, assetIDs: [UUID]) -> Bool {
+        let current = assetIDs.filter { optimisticFavorites[$0]?.intent == intent }
+        for assetID in current { optimisticFavorites.removeValue(forKey: assetID) }
+        return !current.isEmpty
+    }
+
+    private func mergeFavoriteStates(_ states: [UUID: MediaFavoriteState]) {
+        favoriteStates.merge(states) { current, latest in
+            current.intentRevision > latest.intentRevision ? current : latest
         }
     }
 
@@ -10727,7 +10769,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let refreshed = try await Self.offMain {
                 try service.fetchFavoriteStates(assetIDs: visibleIDs)
             }
-            favoriteStates.merge(refreshed) { _, newest in newest }
+            mergeFavoriteStates(refreshed)
             favoriteStatusMessage = summary.failedCount == 0 && summary.pendingCount == 0
                 ? "Photos 红心同步已完成。"
                 : "仍有 \(summary.pendingCount) 项待同步、\(summary.failedCount) 项失败。"
@@ -12063,7 +12105,7 @@ extension LibraryWorkspaceModel {
             }
             guard reviewPageRequestID == requestID else { return }
             let page = result.0
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             let refreshedItems = page.items.filter {
                 !hiddenRecycledAssetIDs.contains($0.assetID)
             }
@@ -12130,7 +12172,7 @@ extension LibraryWorkspaceModel {
             }
             guard reviewPageRequestID == requestID else { return }
             let page = result.0
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             let existing = Set(reviewQueueItems.map(\.id))
             reviewQueueItems.append(contentsOf: page.items.filter {
                 !hiddenRecycledAssetIDs.contains($0.assetID) && !existing.contains($0.id)
@@ -18222,6 +18264,7 @@ private struct SinglePhotoNavigationBar: View {
 }
 
 struct MediaFavoriteButton: View {
+    var motion = InteractionMotion()
     let state: MediaFavoriteState
     let isVisible: Bool
     let action: () -> Void
@@ -18231,6 +18274,8 @@ struct MediaFavoriteButton: View {
             Button(action: action) {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: state.isFavorite ? "heart.fill" : "heart")
+                        .contentTransition(.opacity)
+                        .animation(motion.feedback, value: state.isFavorite)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(state.isFavorite ? Color.red : Color.white)
                         .shadow(color: .black.opacity(0.45), radius: 2)

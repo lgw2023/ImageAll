@@ -455,6 +455,7 @@ private struct LibrarySlimmingClusterListRefreshModifier: ViewModifier {
 }
 
 struct LibrarySlimmingWorkspaceView: View {
+    var motion = InteractionMotion()
     @ObservedObject var model: LibraryWorkspaceModel
     let onReturnToLibrary: () -> Void
     @FocusState private var keyboardFocused: Bool
@@ -500,7 +501,7 @@ struct LibrarySlimmingWorkspaceView: View {
                                     clusterDetail
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
-                                .animation(.easeInOut(duration: 0.16), value: showsAnalysisNavigator)
+                                .animation(motion.presentation, value: showsAnalysisNavigator)
                             }
                         }
                     }
@@ -1755,9 +1756,7 @@ struct LibrarySlimmingWorkspaceView: View {
         let count = scope.count(in: entries)
 
         return Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                librarySlimmingRecycleScope = scope
-            }
+            librarySlimmingRecycleScope = scope
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: scope.systemImage)
@@ -1770,6 +1769,7 @@ struct LibrarySlimmingWorkspaceView: View {
                     .background(tint.opacity(isSelected ? 0.16 : 0.07), in: Capsule())
             }
             .font(.callout.weight(isSelected ? .semibold : .regular))
+            .animation(motion.feedback, value: isSelected)
             .foregroundStyle(isSelected ? tint : Color.primary)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)

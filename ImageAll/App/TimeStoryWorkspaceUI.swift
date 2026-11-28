@@ -49,6 +49,7 @@ private enum OpenMontageResultSaveError: LocalizedError {
 final class TimeStoryWorkspaceModel: ObservableObject {
     @Published private(set) var project: TimeStoryProject? {
         didSet {
+            if oldValue?.id != project?.id { creativePreparationIssue = nil }
             if var current = project, var selection = current.styleTemplate,
                let ids = selection.shotIDs, ids != current.shots.map(\.id) {
                 let map = Dictionary(zip(ids, selection.lines), uniquingKeysWith: { first, _ in first })
@@ -129,6 +130,7 @@ final class TimeStoryWorkspaceModel: ObservableObject {
 
     @Published private(set) var lastExportURL: URL?
     @Published private(set) var lastPackageURL: URL?
+    @Published private(set) var creativePreparationIssue: String?
     @Published private(set) var creativeStatus = "自动创作 · 返回方案后可人工调整"
     @Published private(set) var creativePlan: StoryCreativePlan?
     @Published private(set) var isSubmittingRender = false
@@ -357,6 +359,7 @@ final class TimeStoryWorkspaceModel: ObservableObject {
         guard let current = project, !isInputLocked else { return }
         isBusy = true
         isCreativeRunning = true
+        creativePreparationIssue = nil
         creativeStatus = "正在发布限定范围的创作请求…"
         defer { isBusy = false }
         do {
@@ -376,7 +379,9 @@ final class TimeStoryWorkspaceModel: ObservableObject {
             await refreshProjects()
         } catch {
             isCreativeRunning = false
-            creativeStatus = error is CancellationError ? "已取消创作准备；可继续编辑。" : error.localizedDescription
+            guard project?.id == current.id else { return }
+            creativeStatus = error is CancellationError ? "已取消创作准备，可继续编辑。" : error.localizedDescription
+            creativePreparationIssue = creativeStatus
         }
     }
     func pollCreativeRequest() {
@@ -1415,18 +1420,6 @@ struct TimeStoryWorkspaceView: View {
             selectedShotIDs.formIntersection(Set(ids ?? []))
             if let selectedShotID, !(ids ?? []).contains(selectedShotID) { self.selectedShotID = nil; selectedCandidateID = nil }
         }
-        .onChange(of: model.isCreativeRunning) { _, running in
-            if running { inspectorTab = "制作"; productionPage = "进度" }
-        }
-        .onChange(of: model.creativePlan != nil) { _, ready in
-            if ready { inspectorTab = "制作"; productionPage = "方案" }
-        }
-        .onChange(of: model.isSubmittingRender) { _, submitting in
-            if submitting { inspectorTab = "制作"; productionPage = "进度" }
-        }
-        .onChange(of: model.openMontageTask?.taskID) { _, id in
-            if id != nil { inspectorTab = "制作"; productionPage = "进度" }
-        }
         .task {
             while !Task.isCancelled {
                 model.pollCreativeRequest()
@@ -2103,6 +2096,7 @@ struct TimeStoryWorkspaceView: View {
                                 if productionMode == "当前编排" {
                                     Button("按当前编排制作 · " + productionAspect.displayName) {
                                         model.submitToOpenMontage(aspect: productionAspect)
+                                        if model.isSubmittingRender { productionPage = "进度" }
                                     }.buttonStyle(.borderedProminent)
                                         .disabled(project.shots.isEmpty || model.isBusy || model.openMontageTask?.phase.isTerminal == false)
                                 } else if productionMode == "可编辑创作" {
@@ -2125,14 +2119,16 @@ struct TimeStoryWorkspaceView: View {
                 ProgressView().progressViewStyle(.linear)
                 Text("OpenMontage 正在创作").font(.headline)
             }
-            if model.project?.creativeReceipt != nil || model.isCreativeRunning {
+            if let issue = model.creativePreparationIssue {
+                Text(issue).font(.callout).textSelection(.enabled)
+            } else if model.project?.creativeReceipt != nil || model.isCreativeRunning {
                 Text(model.creativeStatus).font(.callout).textSelection(.enabled)
             }
             if model.isSubmittingRender && model.openMontageTask == nil {
                 ProgressView().progressViewStyle(.linear)
                 Text("正在准备素材并提交 OpenMontage…")
                 Button("取消制作") { model.cancelOpenMontageTask() }
-            } else if model.openMontageTask == nil && model.project?.creativeReceipt == nil && !model.isCreativeRunning {
+            } else if model.openMontageTask == nil && model.project?.creativeReceipt == nil && !model.isCreativeRunning && model.creativePreparationIssue == nil {
                 Text("尚未开始制作。提交任务后，这里会持续显示后台阶段与结果。")
                     .foregroundStyle(.secondary)
             }
@@ -2248,6 +2244,7 @@ struct TimeStoryWorkspaceView: View {
                                 Button("同意并生成") {
                                     confirmCreativeSend = false
                                     pendingCreativeAuthorization = nil
+                                    productionPage = "进度"
                                     model.startCreativeRequest(aspect: productionAspect, authorization: authorization)
                                 }.buttonStyle(.borderedProminent).disabled(model.isInputLocked)
                                 Button("取消") { confirmCreativeSend = false; pendingCreativeAuthorization = nil }
@@ -2258,7 +2255,10 @@ struct TimeStoryWorkspaceView: View {
                     if let receipt = project.creativeReceipt, receipt.appliedPlanSHA256 == nil {
                         HStack {
                             Button("刷新状态") { model.refreshCreativeRequest() }.disabled(model.isBusy)
-                            Button("读取方案") { model.readCreativePlan() }
+                            Button("读取方案") {
+                                model.readCreativePlan()
+                                if model.creativePlan != nil { productionPage = "方案" }
+                            }
                             Button("取消创作") { model.cancelCreativeRequest() }
                         }
                     }
@@ -2282,6 +2282,7 @@ struct TimeStoryWorkspaceView: View {
                     Text("方案已应用。切换右侧“镜头”调整字幕和时长，调整完成后在这里制作。")
                     Button("按调整后的编排制作 · " + receipt.aspect.displayName) {
                         model.submitToOpenMontage(aspect: receipt.aspect)
+                        if model.isSubmittingRender { productionPage = "进度" }
                     }.disabled(model.openMontageTask?.phase.isTerminal == false)
                         .accessibilityIdentifier("storyCreativeRender")
                     Text((receipt.observations + receipt.uncertainties.map { "待核对：" + $0 }).joined(separator: "\n"))

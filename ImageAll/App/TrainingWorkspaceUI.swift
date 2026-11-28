@@ -19,6 +19,7 @@ enum TrainingWorkspaceLayout {
 }
 
 struct TrainingWorkspaceView: View {
+    var motion = InteractionMotion()
     @ObservedObject var model: LibraryWorkspaceModel
     let onReturnToLibrary: () -> Void
     @State private var isPresentingTrainingSetup = false
@@ -44,7 +45,7 @@ struct TrainingWorkspaceView: View {
                     detail
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .animation(.easeInOut(duration: 0.16), value: showsRunNavigator)
+                .animation(motion.presentation, value: showsRunNavigator)
             }
         }
         .navigationTitle("训练工程")

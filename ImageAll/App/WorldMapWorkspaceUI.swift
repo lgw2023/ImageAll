@@ -192,6 +192,7 @@ private enum WorldMapResource {
 
 @MainActor
 struct WorldMapWorkspaceView: View {
+    var motion = InteractionMotion()
     private enum Palette {
         static let paper = Color(red: 0.957, green: 0.945, blue: 0.922)
         static let surface = Color(red: 0.988, green: 0.980, blue: 0.965)
@@ -487,7 +488,7 @@ struct WorldMapWorkspaceView: View {
                     }
             }
         }
-        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: selectedClusterID)
+        .animation(motion.presentation, value: selectedCluster != nil)
     }
 
     private var footerLegend: some View {
