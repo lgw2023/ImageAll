@@ -12903,20 +12903,25 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         NSApplication.shared.activate(ignoringOtherApps: true)
         defer { model.videoViewingSession.stop(); window.close() }
         var samples: [[String: Any]] = []
-        var observationCostsMs: [Double] = []
+        let observationLog = GalleryObservationLog(url: evidence.appendingPathComponent("gallery-observations.json"))
+        var collectionCostsMs: [Double] = []
+        var writeCostsMs: [Double] = []
         let finish = evidence.appendingPathComponent("finish"), deadline = Date().addingTimeInterval(300)
         while Date() < deadline, !FileManager.default.fileExists(atPath: finish.path) {
             let observationStart = ProcessInfo.processInfo.systemUptime
-            samples.append(["selectedCount": model.selectedAssetIDs.count, "mutationCount": service.mutateTagCallCount, "selected": model.primarySelectedAssetID?.uuidString ?? "", "single": model.isSinglePhotoPresented,
+            let sample: [String: Any] = ["selectedCount": model.selectedAssetIDs.count, "mutationCount": service.mutateTagCallCount, "selected": model.primarySelectedAssetID?.uuidString ?? "", "single": model.isSinglePhotoPresented,
                 "firstDecision": String(describing: try? service.fetchInspectorDetail(assetID: first.assetID).tags.first { $0.tagID == tag.id }?.decision),
                 "secondDecision": String(describing: try? service.fetchInspectorDetail(assetID: second.assetID).tags.first { $0.tagID == tag.id }?.decision),
                 "time": model.videoViewingSession.player.currentTime().seconds.isFinite ? model.videoViewingSession.player.currentTime().seconds : -1,
-                "rate": model.videoViewingSession.player.rate, "state": String(describing: model.videoViewingSession.state)])
-            try JSONSerialization.data(withJSONObject: samples).write(to: evidence.appendingPathComponent("gallery-observations.json"), options: .atomic)
-            observationCostsMs.append((ProcessInfo.processInfo.systemUptime - observationStart) * 1_000)
+                "rate": model.videoViewingSession.player.rate, "state": String(describing: model.videoViewingSession.state)]
+            samples.append(sample)
+            let encoded = try JSONSerialization.data(withJSONObject: sample)
+            collectionCostsMs.append((ProcessInfo.processInfo.systemUptime - observationStart) * 1_000)
+            let writeCost = try await observationLog.append(encoded)
+            writeCostsMs.append(writeCost)
             try await Task.sleep(for: .milliseconds(200))
         }
-        try JSONEncoder().encode(observationCostsMs)
+        try JSONEncoder().encode(["mainThreadCollection": collectionCostsMs, "backgroundWrite": writeCostsMs])
             .write(to: evidence.appendingPathComponent("gallery-observation-costs-ms.json"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: finish.path))
         if let analysisEnvironment {
@@ -20607,6 +20612,24 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
 
     func releaseBlockedPendingJobs() {
         pendingJobsBlocker.signal()
+    }
+}
+
+/// Publish a complete JSON array for live readers without serializing the history on the UI thread.
+private actor GalleryObservationLog {
+    let url: URL
+    private var contents = Data("[".utf8)
+
+    init(url: URL) { self.url = url }
+
+    func append(_ sample: Data) throws -> Double {
+        let start = ProcessInfo.processInfo.systemUptime
+        if contents.count > 1 { contents.append(contentsOf: ",".utf8) }
+        contents.append(sample)
+        contents.append(contentsOf: "]".utf8)
+        defer { contents.removeLast() }
+        try contents.write(to: url, options: .atomic)
+        return (ProcessInfo.processInfo.systemUptime - start) * 1_000
     }
 }
 
