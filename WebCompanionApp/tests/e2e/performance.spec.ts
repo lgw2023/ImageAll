@@ -79,11 +79,7 @@ async function install10kFixture(page: Page) {
   });
 }
 
-declare global {
-  interface Window {
-    __imageAllViewerFrameMs: number[];
-  }
-}
+type ViewerPerformanceWindow = Window & { __imageAllViewerFrameMs: number[] };
 
 function percentile95(values: number[]): number {
   const sorted = [...values].sort((left, right) => left - right);
@@ -168,7 +164,8 @@ test('10k production fixture stays virtual, responsive, and anchored', async ({
   // Start in the browser at the actual click. The runner measurement below also
   // includes locator resolution, actionability checks and the visibility assertion.
   await page.evaluate(() => {
-    window.__imageAllViewerFrameMs = [];
+    const frameSamples: number[] = [];
+    Object.assign(window, { __imageAllViewerFrameMs: frameSamples });
     document.addEventListener(
       'click',
       (event) => {
@@ -177,9 +174,7 @@ test('10k production fixture stays virtual, responsive, and anchored', async ({
         const startedAt = performance.now();
         const waitForDialog = () => {
           if (document.querySelector('dialog.asset-viewer[open]')) {
-            requestAnimationFrame(() =>
-              window.__imageAllViewerFrameMs.push(performance.now() - startedAt),
-            );
+            requestAnimationFrame(() => frameSamples.push(performance.now() - startedAt));
           } else if (performance.now() - startedAt < 2_000) {
             requestAnimationFrame(waitForDialog);
           }
@@ -196,12 +191,17 @@ test('10k production fixture stays virtual, responsive, and anchored', async ({
     await expect(page.getByRole('dialog')).toBeVisible();
     viewerSamples.push(performance.now() - startedAt);
     // Keep the modal open until the browser has had a frame opportunity.
-    await page.waitForFunction((i) => window.__imageAllViewerFrameMs.length > i, index);
+    await page.waitForFunction(
+      (i) => (window as ViewerPerformanceWindow).__imageAllViewerFrameMs.length > i,
+      index,
+    );
     await page.getByRole('button', { name: '关闭照片详情' }).click();
     await expect(page.getByRole('dialog')).toBeHidden();
   }
   const viewerP95Ms = percentile95(viewerSamples);
-  const clickToDialogFrameMs = await page.evaluate(() => window.__imageAllViewerFrameMs);
+  const clickToDialogFrameMs = await page.evaluate(
+    () => (window as ViewerPerformanceWindow).__imageAllViewerFrameMs,
+  );
   const anchorAfter = await grid.evaluate((element) => element.scrollTop);
   expect(Math.abs(anchorAfter - anchorBefore)).toBeLessThan(360);
   await expect(page.getByRole('button', { name: visibleLabel })).toBeFocused();
