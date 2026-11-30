@@ -11683,7 +11683,7 @@ extension LibraryWorkspaceModel {
                     sourceIDs: sourceFilter
                 )
             }
-            reviewOverviewError = nil
+            if reviewOverviewError != nil { reviewOverviewError = nil }
             if pendingSuggestionTotal != snapshot.totalPendingSuggestionCount {
                 pendingSuggestionTotal = snapshot.totalPendingSuggestionCount
             }

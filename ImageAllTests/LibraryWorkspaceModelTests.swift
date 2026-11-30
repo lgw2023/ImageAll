@@ -1862,7 +1862,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             reconciledItems: [asset],
             startsConnected: true,
             blocksReconcileRuns: true,
-            catalogReconcileProgress: progress
+            catalogReconcileProgress: progress,
+            sourceIsReconcileClean: true
         )
         let model = LibraryWorkspaceModel(
             service: service,
@@ -13833,7 +13834,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await model.selectReviewItem(rows[4].id)
         await model.applyReviewDecision(action: .reject)
         XCTAssertEqual(model.selectedReviewItemID, rows[5].id)
-        XCTAssertEqual(model.reviewFeedback, "已标记不属于 1 张“Fixture”照片")
+        XCTAssertEqual(model.reviewFeedback, "已标记不属于 1 项“Fixture”媒体")
         await model.undoLastReviewMutation()
         XCTAssertEqual(model.reviewQueueItems.map(\.id), rows.map(\.id))
         XCTAssertEqual(model.selectedReviewItemID, rows[4].id)
@@ -17091,6 +17092,7 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = webView
         window.orderBack(nil)
         defer { window.close() }
@@ -17169,6 +17171,7 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = webView
         window.orderBack(nil)
         defer { window.close() }
@@ -17233,6 +17236,7 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = webView
         window.orderBack(nil)
         defer { window.close() }
