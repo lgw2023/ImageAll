@@ -1,0 +1,70 @@
+{
+  "candidate": {
+    "code_license_id": "MIT",
+    "code_license_sha256": "583acc0d9c74def18ec24e56964421bf1fac1fa2d60451e75e6681d5ae58a3f6",
+    "model_id": "wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M",
+    "model_revision": "a2a8c6eaa2549ad66eb7c31b85022bf58273a26c",
+    "preprocessing_revision": "tinyclip-clip-rgb224-v1",
+    "provider": "tinyclip-yfcc15m-scene",
+    "upstream_readme_sha256": "f0358aa986c559a7d80a147b65c1c40892f14ba02920fa2a01903a2347b36f7f",
+    "upstream_revision": "a2a8c6eaa2549ad66eb7c31b85022bf58273a26c",
+    "weights_license_evidence_sha256": "f0358aa986c559a7d80a147b65c1c40892f14ba02920fa2a01903a2347b36f7f",
+    "weights_license_id": "MIT",
+    "weights_license_verified": true,
+    "weights_sha256": "9339ee3d736344d0ddcaa6c03edc9f89688f08caaea5401220885233da726fcc",
+    "weights_sha256_verified": true
+  },
+  "coreml": {
+    "artifact_sha256": "b0f77851d5c1f8ce950348d79a48a2528ceac501af1cb2fd551cf379977f1fe4",
+    "compiled_artifact_sha256": "49d55318d11aa7d95525689a5c74a68dcca26e0eab6521645bbd64a3fdc00b5a",
+    "maximum_relative_l2": 1.4191708816327953e-06,
+    "measured": true,
+    "minimum_cosine": 0.999999999999773,
+    "sample_count": 491,
+    "top1_match_rate": 1.0
+  },
+  "dataset": {
+    "license_sha256": "17cbad1625c168dbafa50e6fda09d83152de25f067e675809b26cb15dd6a02b9",
+    "manifest_sha256": "9f347e31a2937725c8e6f15914f4ece2ff7ea863f1b8ec643224a3078a7d79e7",
+    "verified": true
+  },
+  "pack": {
+    "measured": true,
+    "suggested_only": true,
+    "validated": true
+  },
+  "quality": {
+    "concepts": [
+      {
+        "concept_id": "scene.outdoor",
+        "coverage": 0.7412008281573499,
+        "precision": 0.8324022346368715,
+        "recall": 0.9770491803278688,
+        "support": 305
+      },
+      {
+        "concept_id": "scene.water",
+        "coverage": 0.15942028985507245,
+        "precision": 0.7922077922077922,
+        "recall": 0.782051282051282,
+        "support": 78
+      }
+    ],
+    "measured": true,
+    "micro_coverage": 0.7619047619047619,
+    "micro_precision": 0.825287356321839,
+    "provider_top1_accuracy": 0.432712215320911,
+    "provider_top5_accuracy": 0.7329192546583851
+  },
+  "resources": {
+    "artifact_bytes": 33970345,
+    "cold_load_seconds": 0.21161787502933294,
+    "measured": true,
+    "median_inference_ms": 2.8187294956296682,
+    "p95_inference_ms": 3.2773055892903358,
+    "peak_rss_increment_bytes": 149094400,
+    "sequential_failure_count": 0,
+    "sequential_inference_count": 1000
+  },
+  "schema_revision": 1
+}

@@ -234,3 +234,11 @@ build 通过。测试和 fixture 不含图片、模型权重或本机路径，�
 ```sh
 PYTHONPATH=ModelBackend/src python3 -c 'from imageall_model_backend.standard_admission_cli import main; raise SystemExit(main())' --report ModelBackend/fixtures/standard-admission/tinyclip-yfcc15m-research-v1.json
 ```
+
+### 自建公开场景评测集和 TinyCLIP commons-v1 准入
+
+本轮采用 Wikimedia Commons 上许可明确的照片。每张入选照片留存作者、署名、许可原文摘要、文件页 revision、原文件标识、实测图像 SHA-256 及画面审核理由。转载照片另存原始授权证据。检索词只用于发现候选，审核以画面和可核对的来源说明确定场景。数据和逐图记录保存在仓库外。照片由同一审核方逐张判定，场景分层样本反映本评测集，不能估计日常图库的场景分布。
+
+在运行模型前冻结提示词、类序、映射、分组和阈值选择规则。749 张入选照片中，校准集 266 张，留出集 483 张、365 类。按稳定 Commons ID 分配，剔除重复照片，64 位感知哈希距离不大于 10 的留存照片对为零。公开清单摘要为 `9f347e31a2937725c8e6f15914f4ece2ff7ea863f1b8ec643224a3078a7d79e7`。设备上复验使用研究目录的 freeze_commons_scenes.py，参数为本轮逐图审核目录和冻结输出目录。
+
+首包采用「户外」和「水域」直接建议。校准集选择阈值后封存，留出集 micro precision 82.53%，至少收到一条建议的照片占 76.19%。两个概念的留出支持数分别为 305 和 78。编译后的视觉塔在目标 Mac 的 CPU_ONLY 和 ALL 下均通过 491 项一致性核对和 1,000 次顺序推理。离线 verifier 对 tinyclip-yfcc15m-commons-v1.json 返回 approvedSuggestedOnly。模型只生成审核建议，人工决定沿用原有事务。完整输入摘要和逐项数值见该报告。
