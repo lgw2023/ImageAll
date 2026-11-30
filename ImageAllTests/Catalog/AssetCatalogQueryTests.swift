@@ -1472,6 +1472,7 @@ final class AssetCatalogQueryTests: XCTestCase {
                 queryTimings.joined(separator: " "),
             ].joined(separator: " ")
 
+            print(metrics)
             let attachment = XCTAttachment(string: metrics)
             attachment.name = "ImageAll \(assetCount) synthetic query baseline"
             attachment.lifetime = .keepAlways

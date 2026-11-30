@@ -208,7 +208,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             var arguments = StatementArguments()
             let whereClause = try buildWhereClause(db: db, filter: request.filter, arguments: &arguments)
             let orderClause = orderClause(for: request.sort)
-            let assetFromClause = assetFromClause(for: request.sort)
+            let assetFromClause = assetFromClause(for: request.sort, filter: request.filter)
             if let cursor = request.cursor {
                 let cursorClause = try buildCursorClause(cursor: cursor, arguments: &arguments)
                 let sql = """
@@ -724,7 +724,10 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
     /// Broad gallery pages are already ordered by one of these partial indexes.
     /// Pinning that access path prevents the media-kind index from winning the
     /// cost estimate and forcing SQLite to sort the whole matching result set.
-    private func assetFromClause(for sort: AssetPageSort) -> String {
+    private func assetFromClause(for sort: AssetPageSort, filter: AssetPageFilter) -> String {
+        if filter.folderScope != nil || CatalogQuerySQLHelpers.normalizedSearchText(filter.searchText) != nil {
+            return "FROM asset"
+        }
         switch sort {
         case .durationShortest, .durationLongest, .fileSizeSmallest, .fileSizeLargest:
             return "FROM asset"
@@ -928,22 +931,25 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             // collation, `0` is the immediate byte successor to `/`, so this
             // half-open range covers every possible following filename.
             let upperBound = relativePath + "0"
-            clauses.append(
-                """
-                (asset.source_id = ? AND (
-                    (NOT EXISTS(SELECT 1 FROM phone_library_source p WHERE p.source_id = asset.source_id)
-                     AND asset.locator_kind = 'file' AND asset.relative_path >= ? AND asset.relative_path < ?)
-                    OR EXISTS(SELECT 1 FROM phone_library_member m
-                        WHERE m.asset_id = asset.id AND m.source_id = asset.source_id
-                          AND (m.relative_path = ? OR (m.relative_path >= ? AND m.relative_path < ?)))
-                ))
-                """
-            )
-            arguments += [
-                CatalogQuerySQLHelpers.lowercaseUUID(folderScope.sourceID),
-                lowerBound,
-                upperBound, relativePath, lowerBound, upperBound,
-            ]
+            let sourceID = CatalogQuerySQLHelpers.lowercaseUUID(folderScope.sourceID)
+            let isPhoneLibrary = try Bool.fetchOne(db, sql:
+                "SELECT EXISTS(SELECT 1 FROM phone_library_source WHERE source_id = ?)",
+                arguments: [sourceID]) == true
+            if isPhoneLibrary {
+                clauses.append("""
+                    asset.source_id = ? AND asset.id IN (
+                        SELECT asset_id FROM phone_library_member WHERE source_id = ?
+                          AND (relative_path = ? OR (relative_path >= ? AND relative_path < ?))
+                    )
+                    """)
+                arguments += [sourceID, sourceID, relativePath, lowerBound, upperBound]
+            } else {
+                clauses.append("""
+                    asset.source_id = ? AND asset.locator_kind = 'file'
+                      AND asset.relative_path >= ? AND asset.relative_path < ?
+                    """)
+                arguments += [sourceID, lowerBound, upperBound]
+            }
         }
 
         if !filter.availabilities.isEmpty {
