@@ -408,7 +408,9 @@ final class TimeStoryFeatureTests: XCTestCase {
         let planner = TimeStoryPlanner()
         let snapshot = makeSnapshot([photo, video])
         let automatic = try planner.makeProject(snapshot: snapshot, nowMs: 1)
-        XCTAssertEqual(automatic.shots.map(\.assetID), [photo.assetID])
+        XCTAssertEqual(automatic.shots.map(\.assetID), [photo.assetID, video.assetID])
+        XCTAssertEqual(automatic.shots.last?.videoClip,
+                       TimeStoryVideoClip(inPointMs: 0, outPointMs: 3500, sourceDurationMs: 4000))
         var manual = planner.makeFreeformProject(snapshot: snapshot, nowMs: 1)
         XCTAssertThrowsError(try planner.manuallyInserting(video, in: manual, nowMs: 2))
         let first = TimeStoryVideoClip(inPointMs: 0, outPointMs: 1000, sourceDurationMs: 4000)
