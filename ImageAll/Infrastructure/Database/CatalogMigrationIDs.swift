@@ -102,6 +102,7 @@ enum CatalogMigrationID {
     static let v062AddIndependentMigrationBackup = "v062_add_independent_migration_backup"
 
     static let v064PhoneNativeLibrary = "v064_phone_native_library"
+    static let v065StrictMediaEvidence = "v065_strict_media_evidence"
 
     static let knownOrdered: [String] = [
         v001CreateCatalogCore,
@@ -168,5 +169,6 @@ enum CatalogMigrationID {
         v062AddIndependentMigrationBackup,
         v063ProtectMigrationLocations,
         v064PhoneNativeLibrary,
+        v065StrictMediaEvidence,
     ]
 }

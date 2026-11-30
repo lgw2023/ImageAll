@@ -3,6 +3,54 @@ import XCTest
 @testable import ImageAll
 
 final class CatalogMigrationTests: XCTestCase {
+    func testV065PreservesEvidenceAndRollsBackAnInvalidLegacyValue() throws {
+        let database = try DatabaseTestSupport.historicalDatabase(
+            at: makeTempDatabaseURL(), through: CatalogMigrationID.v064PhoneNativeLibrary
+        )
+        let source = UUID(), asset = UUID()
+        try DatabaseTestSupport.makeFolderSourceWithFileAsset(
+            repository: CatalogRepository(database: database), sourceID: source, assetID: asset
+        )
+        let tables = ["asset_original_content_digest", "asset_photos_original_video_digest",
+                      "video_analysis_frame", "video_analysis_feature"]
+        try database.pool.write { db in
+            let id = asset.uuidString.lowercased(), sourceID = source.uuidString.lowercased()
+            try db.execute(sql: """
+                INSERT INTO asset_original_content_digest VALUES (
+                    ?, 1, ?, 'folder-original-sha256-v1', 'fixture.jpg', 10, 1, 'fixture', NULL, zeroblob(32), 1
+                )
+                """, arguments: [id, sourceID])
+            try db.execute(sql: """
+                INSERT INTO asset_photos_original_video_digest VALUES (
+                    ?, 1, ?, 'fixture', 'photokit-video-resource-sha256-v1', 'resource', 0, 10, zeroblob(32), 'verified', 1
+                )
+                """, arguments: [id, sourceID])
+            try db.execute(sql: "INSERT INTO video_analysis_frame VALUES (?, 1, 'p', 's', 0, 0, x'FF', zeroblob(32), 0)",
+                           arguments: [id])
+            try db.execute(sql: """
+                INSERT INTO video_analysis_feature VALUES (?, 1, 's', 'r', zeroblob(32), x'FF', zeroblob(32), 'invalid')
+                """, arguments: [id])
+        }
+        func rows() throws -> [[Row]] {
+            try database.pool.read { db in
+                try tables.map { try Row.fetchAll(db, sql: "SELECT * FROM \($0)") }
+            }
+        }
+        let invalid = try rows()
+        XCTAssertThrowsError(try database.migrate())
+        XCTAssertEqual(try rows(), invalid)
+        XCTAssertEqual(try database.appliedMigrationIDs().last, CatalogMigrationID.v064PhoneNativeLibrary)
+        try database.pool.write { db in try db.execute(sql: "UPDATE video_analysis_feature SET created_at_ms = 1") }
+        let valid = try rows()
+        try database.migrate()
+        try database.migrate()
+        XCTAssertEqual(try rows(), valid)
+        try database.pool.read { db in
+            for table in tables { XCTAssertTrue(try DatabaseTestSupport.isStrictTable(db, table: table)) }
+            XCTAssertTrue(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").isEmpty)
+        }
+    }
+
     func testV056CreatesIndependentPhotoKitEvidenceWithoutPromotingLegacyBytes() throws {
         let url = try makeTempDatabaseURL()
         let pool = try DatabasePool(path: url.path)
@@ -756,7 +804,7 @@ final class CatalogMigrationTests: XCTestCase {
 
     func testV034BackfillsOnlyResolvedHistoricalClustersWithoutOverwritingReviewState() throws {
         let url = try makeTempDatabaseURL()
-        let seeded = try CatalogDatabase.open(at: url)
+        let seeded = try DatabaseTestSupport.historicalDatabase(at: url, through: CatalogMigrationID.v033AddSlimmingClusterReviewQueue)
         let repository = CatalogRepository(database: seeded)
         let assetIDs = (0 ..< 7).map { _ in UUID() }
         for assetID in assetIDs {
@@ -877,14 +925,6 @@ final class CatalogMigrationTests: XCTestCase {
                     ]
                 )
             }
-            try Self.dropV035AndLaterTables(db)
-            try db.execute(
-                sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?)",
-                arguments: [
-                    CatalogMigrationID.v034BackfillSlimmingConfirmedHistory,
-                    CatalogMigrationID.v035AddAssetFavoriteState,
-                ]
-            )
         }
         try seeded.pool.close()
 
@@ -920,46 +960,16 @@ final class CatalogMigrationTests: XCTestCase {
         let sourceID = UUID()
         let assetID = UUID()
         let writableBookmark = Data("write-authorization".utf8)
-        let legacy = try CatalogDatabase.open(at: url)
+        let legacy = try DatabaseTestSupport.historicalDatabase(at: url, through: CatalogMigrationID.v019AddLibrarySlimmingRecycle)
         try DatabaseTestSupport.makeFolderSourceWithFileAsset(
             repository: CatalogRepository(database: legacy),
             sourceID: sourceID,
             assetID: assetID
         )
         try legacy.pool.write { db in
-            try db.execute(sql: "DROP TABLE source_mutation_authorization")
-            try db.execute(sql: "ALTER TABLE source ADD COLUMN mutation_bookmark BLOB")
             try db.execute(
                 sql: "UPDATE source SET mutation_bookmark = ? WHERE id = ?",
                 arguments: [writableBookmark, sourceID.uuidString.lowercased()]
-            )
-            try Self.stripV022FingerprintColumns(db)
-            try Self.dropV022Tables(db)
-            try Self.dropV023Tables(db)
-            try Self.dropV032Tables(db)
-            try Self.dropV033Tables(db)
-            try Self.dropV035AndLaterTables(db)
-            try db.execute(sql: "DROP TABLE IF EXISTS asset_location")
-            try db.execute(
-                sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                arguments: [
-                    CatalogMigrationID.v020HardenLibrarySlimmingRecycle,
-                    CatalogMigrationID.v021AddPhotosRecycleIdentifier,
-                    CatalogMigrationID.v022HardenLibrarySlimmingAnalysis,
-                    CatalogMigrationID.v023AddSourceSimilarityIndex,
-                    CatalogMigrationID.v024RepairSourceMutationAuthorization,
-                    CatalogMigrationID.v025RetainPurgedAssetKnowledge,
-                    CatalogMigrationID.v026AddMediaKindAndVideoMetadata,
-                    CatalogMigrationID.v027PartitionPersonalizationByMediaKind,
-                    CatalogMigrationID.v028PartitionSlimmingByMediaKind,
-                    CatalogMigrationID.v029AddOriginalAspectThumbnailCache,
-                    CatalogMigrationID.v030AddSimilarityDigestProvenance,
-                    CatalogMigrationID.v031AddAssetLocation,
-                    CatalogMigrationID.v032AddPlaceTagResolution,
-                    CatalogMigrationID.v033AddSlimmingClusterReviewQueue,
-                    CatalogMigrationID.v034BackfillSlimmingConfirmedHistory,
-                    CatalogMigrationID.v035AddAssetFavoriteState,
-                ]
             )
         }
         try legacy.pool.close()
@@ -987,7 +997,7 @@ final class CatalogMigrationTests: XCTestCase {
         let sourceID = UUID()
         let assetID = UUID()
         let writableBookmark = Data("drifted-write-authorization".utf8)
-        let drifted = try CatalogDatabase.open(at: url)
+        let drifted = try DatabaseTestSupport.historicalDatabase(at: url, through: CatalogMigrationID.v023AddSourceSimilarityIndex)
         try DatabaseTestSupport.makeFolderSourceWithFileAsset(
             repository: CatalogRepository(database: drifted),
             sourceID: sourceID,
@@ -1002,30 +1012,6 @@ final class CatalogMigrationTests: XCTestCase {
                 sql: "UPDATE source SET mutation_bookmark = ? WHERE id = ?",
                 arguments: [writableBookmark, sourceID.uuidString.lowercased()]
             )
-            try Self.stripV030FingerprintProvenance(db)
-            try Self.dropV032Tables(db)
-            try Self.dropV033Tables(db)
-            try Self.dropV035AndLaterTables(db)
-            try db.execute(sql: "DROP TABLE IF EXISTS asset_location")
-            try db.execute(
-                sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                arguments: [
-                    CatalogMigrationID.v024RepairSourceMutationAuthorization,
-                    CatalogMigrationID.v025RetainPurgedAssetKnowledge,
-                    CatalogMigrationID.v026AddMediaKindAndVideoMetadata,
-                    CatalogMigrationID.v027PartitionPersonalizationByMediaKind,
-                    CatalogMigrationID.v028PartitionSlimmingByMediaKind,
-                    CatalogMigrationID.v029AddOriginalAspectThumbnailCache,
-                    CatalogMigrationID.v030AddSimilarityDigestProvenance,
-                    CatalogMigrationID.v031AddAssetLocation,
-                    CatalogMigrationID.v032AddPlaceTagResolution,
-                    CatalogMigrationID.v033AddSlimmingClusterReviewQueue,
-                    CatalogMigrationID.v034BackfillSlimmingConfirmedHistory,
-                    CatalogMigrationID.v035AddAssetFavoriteState,
-                ]
-            )
-            XCTAssertFalse(try db.tableExists("source_mutation_authorization"))
-            XCTAssertTrue(try db.columns(in: "source").contains { $0.name == "mutation_bookmark" })
         }
         try drifted.pool.close()
 
@@ -1114,9 +1100,8 @@ final class CatalogMigrationTests: XCTestCase {
     func testV013ClearsPhotosSyncCursorForOneTimeMissingAssetRepair() throws {
         let url = try makeTempDatabaseURL()
         let sourceID = UUID()
-        let seeded = try CatalogDatabase.open(at: url)
+        let seeded = try DatabaseTestSupport.historicalDatabase(at: url, through: CatalogMigrationID.v012RepairStandardTagBinding)
         try seeded.pool.write { db in
-            try db.execute(sql: "PRAGMA foreign_keys = OFF")
             try db.execute(
                 sql: """
                 INSERT INTO source (
@@ -1131,51 +1116,6 @@ final class CatalogMigrationTests: XCTestCase {
                     DatabaseTestSupport.timestampMs,
                 ]
             )
-            try db.execute(sql: "DROP TABLE suggestion_score_threshold_override")
-            try db.execute(sql: "DROP TABLE suggestion_score_threshold_default")
-            try db.execute(sql: "DROP TABLE IF EXISTS tag_group")
-            try db.execute(sql: "DROP INDEX IF EXISTS tag_group_id_idx")
-            if try db.columns(in: "tag").contains(where: { $0.name == "group_id" }) {
-                try Self.stripTagGroupColumn(db)
-            }
-            try db.execute(sql: "DROP TABLE IF EXISTS asset_similarity_fingerprint")
-            try db.execute(sql: "DROP TABLE IF EXISTS recycle_entry")
-            try db.execute(sql: "DROP TABLE IF EXISTS source_mutation_authorization")
-            try Self.dropV022Tables(db)
-            try Self.dropV023Tables(db)
-            try Self.dropV032Tables(db)
-            try Self.dropV033Tables(db)
-            try Self.dropV035AndLaterTables(db)
-            try db.execute(sql: "DROP TABLE IF EXISTS asset_location")
-            try db.execute(
-                sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                arguments: [
-                    CatalogMigrationID.v013PhotosMissingAssetRepair,
-                    CatalogMigrationID.v014AddTrainingRunsAndPersonalMultiSlot,
-                    CatalogMigrationID.v015AddSuggestionScoreThresholds,
-                    CatalogMigrationID.v016AddTagGroups,
-                    CatalogMigrationID.v017PerTagPersonalSuggestionModels,
-                    CatalogMigrationID.v018AddAssetSimilarityFingerprint,
-                    CatalogMigrationID.v019AddLibrarySlimmingRecycle,
-                    CatalogMigrationID.v020HardenLibrarySlimmingRecycle,
-                    CatalogMigrationID.v021AddPhotosRecycleIdentifier,
-                    CatalogMigrationID.v022HardenLibrarySlimmingAnalysis,
-                    CatalogMigrationID.v023AddSourceSimilarityIndex,
-                    CatalogMigrationID.v024RepairSourceMutationAuthorization,
-                    CatalogMigrationID.v025RetainPurgedAssetKnowledge,
-                    CatalogMigrationID.v026AddMediaKindAndVideoMetadata,
-                    CatalogMigrationID.v027PartitionPersonalizationByMediaKind,
-                    CatalogMigrationID.v028PartitionSlimmingByMediaKind,
-                    CatalogMigrationID.v029AddOriginalAspectThumbnailCache,
-                    CatalogMigrationID.v030AddSimilarityDigestProvenance,
-                    CatalogMigrationID.v031AddAssetLocation,
-                    CatalogMigrationID.v032AddPlaceTagResolution,
-                    CatalogMigrationID.v033AddSlimmingClusterReviewQueue,
-                    CatalogMigrationID.v034BackfillSlimmingConfirmedHistory,
-                    CatalogMigrationID.v035AddAssetFavoriteState,
-                ]
-            )
-            try db.execute(sql: "PRAGMA foreign_keys = ON")
         }
         try seeded.pool.close()
 
@@ -1193,48 +1133,8 @@ final class CatalogMigrationTests: XCTestCase {
 
     func testV016SeedsSystemTagGroupsAndClassifiesExistingTags() throws {
         let url = try makeTempDatabaseURL()
-        let seeded = try CatalogDatabase.open(at: url)
+        let seeded = try DatabaseTestSupport.historicalDatabase(at: url, through: CatalogMigrationID.v015AddSuggestionScoreThresholds)
         try seeded.pool.write { db in
-            try db.execute(sql: "PRAGMA foreign_keys = OFF")
-            try db.execute(sql: "DROP TABLE IF EXISTS tag_group")
-            try db.execute(sql: "DROP INDEX IF EXISTS tag_group_id_idx")
-            if try db.columns(in: "tag").contains(where: { $0.name == "group_id" }) {
-                try Self.stripTagGroupColumn(db)
-            }
-            try db.execute(sql: "DROP TABLE IF EXISTS asset_similarity_fingerprint")
-            try db.execute(sql: "DROP TABLE IF EXISTS recycle_entry")
-            try db.execute(sql: "DROP TABLE IF EXISTS source_mutation_authorization")
-            try Self.dropV022Tables(db)
-            try Self.dropV023Tables(db)
-            try Self.dropV032Tables(db)
-            try Self.dropV033Tables(db)
-            try Self.dropV035AndLaterTables(db)
-            try db.execute(sql: "DROP TABLE IF EXISTS asset_location")
-            try db.execute(
-                sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                arguments: [
-                    CatalogMigrationID.v016AddTagGroups,
-                    CatalogMigrationID.v017PerTagPersonalSuggestionModels,
-                    CatalogMigrationID.v018AddAssetSimilarityFingerprint,
-                    CatalogMigrationID.v019AddLibrarySlimmingRecycle,
-                    CatalogMigrationID.v020HardenLibrarySlimmingRecycle,
-                    CatalogMigrationID.v021AddPhotosRecycleIdentifier,
-                    CatalogMigrationID.v022HardenLibrarySlimmingAnalysis,
-                    CatalogMigrationID.v023AddSourceSimilarityIndex,
-                    CatalogMigrationID.v024RepairSourceMutationAuthorization,
-                    CatalogMigrationID.v025RetainPurgedAssetKnowledge,
-                    CatalogMigrationID.v026AddMediaKindAndVideoMetadata,
-                    CatalogMigrationID.v027PartitionPersonalizationByMediaKind,
-                    CatalogMigrationID.v028PartitionSlimmingByMediaKind,
-                    CatalogMigrationID.v029AddOriginalAspectThumbnailCache,
-                    CatalogMigrationID.v030AddSimilarityDigestProvenance,
-                    CatalogMigrationID.v031AddAssetLocation,
-                    CatalogMigrationID.v032AddPlaceTagResolution,
-                    CatalogMigrationID.v033AddSlimmingClusterReviewQueue,
-                    CatalogMigrationID.v034BackfillSlimmingConfirmedHistory,
-                    CatalogMigrationID.v035AddAssetFavoriteState,
-                ]
-            )
             try db.execute(
                 sql: """
                 INSERT INTO tag (
@@ -1250,7 +1150,6 @@ final class CatalogMigrationTests: XCTestCase {
                     DatabaseTestSupport.timestampMs,
                 ]
             )
-            try db.execute(sql: "PRAGMA foreign_keys = ON")
         }
         try seeded.pool.close()
 
@@ -1678,285 +1577,7 @@ final class CatalogMigrationTests: XCTestCase {
         XCTAssertTrue(dump.contains("<null>"))
     }
 
-    /// Rebuild `tag` without `group_id` so v016 can re-apply cleanly in replay tests.
-    private static func stripTagGroupColumn(_ db: Database) throws {
-        try db.execute(sql: "DROP INDEX IF EXISTS tag_group_id_idx")
-        try db.execute(
-            sql: """
-            CREATE TABLE tag_without_group (
-                id TEXT NOT NULL PRIMARY KEY,
-                name TEXT NOT NULL CHECK(length(name) > 0),
-                normalized_name TEXT NOT NULL CHECK(length(normalized_name) > 0),
-                state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active', 'archived')),
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                CHECK(
-                    length(id) = 36
-                    AND id = lower(id)
-                    AND id GLOB '????????-????-????-????-????????????'
-                )
-            ) STRICT
-            """
-        )
-        try db.execute(
-            sql: """
-            INSERT INTO tag_without_group (
-                id, name, normalized_name, state, created_at_ms, updated_at_ms
-            )
-            SELECT id, name, normalized_name, state, created_at_ms, updated_at_ms
-            FROM tag
-            """
-        )
-        try db.execute(sql: "DROP TABLE tag")
-        try db.execute(sql: "ALTER TABLE tag_without_group RENAME TO tag")
-        try db.execute(
-            sql: """
-            CREATE UNIQUE INDEX tag_normalized_name_uq
-            ON tag(normalized_name COLLATE BINARY)
-            """
-        )
-    }
 
-    /// Drops the brand-new tables v022 creates so its migration can re-apply cleanly in
-    /// replay tests. Its `ALTER TABLE asset_similarity_fingerprint ADD COLUMN` statements are
-    /// handled separately: either `asset_similarity_fingerprint` is dropped and rebuilt by a
-    /// replayed v018 (no action needed), or `stripV022FingerprintColumns` must run first.
-    private static func dropV022Tables(_ db: Database) throws {
-        try db.execute(sql: "DROP TABLE IF EXISTS photos_original_cache_entry")
-        try db.execute(sql: "DROP TABLE IF EXISTS library_slimming_scan_member")
-        try db.execute(sql: "DROP TABLE IF EXISTS library_slimming_scan_result")
-    }
-
-    /// Drops the tables v023 creates so its migration can re-apply cleanly in replay tests.
-    private static func dropV023Tables(_ db: Database) throws {
-        try db.execute(sql: "DROP TABLE IF EXISTS source_similarity_bucket_member")
-        try db.execute(sql: "DROP TABLE IF EXISTS source_similarity_index")
-    }
-
-    private static func dropV032Tables(_ db: Database) throws {
-        try db.execute(sql: "DROP TABLE IF EXISTS tag_place_candidate")
-        try db.execute(sql: "DROP TABLE IF EXISTS tag_place_binding")
-        try db.execute(sql: "DROP TABLE IF EXISTS place")
-    }
-
-    private static func dropV033Tables(_ db: Database) throws {
-        try db.execute(sql: "DROP TABLE IF EXISTS library_slimming_cluster_review")
-    }
-
-    private static func dropV035AndLaterTables(_ db: Database) throws {
-        try db.execute(sql: "DROP TABLE IF EXISTS asset_photos_original_video_digest")
-        try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-                       arguments: [CatalogMigrationID.v056AddPhotosOriginalVideoDigest])
-        try db.execute(sql: "DROP TABLE IF EXISTS asset_original_content_digest")
-        try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-                       arguments: [CatalogMigrationID.v055AddOriginalContentDigest])
-        try db.execute(sql: "ALTER TABLE asset DROP COLUMN video_technical_metadata_json")
-        try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-                       arguments: [CatalogMigrationID.v054AddVideoTechnicalMetadata])
-        try db.execute(sql: "ALTER TABLE asset DROP COLUMN video_metadata_version")
-        try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-                       arguments: [CatalogMigrationID.v053AddVideoMetadataPolicy])
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_completion_receipt")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v052AddPhoneArchiveCompletionReceipt]
-        )
-        try db.execute(sql: "DROP TABLE IF EXISTS phone_tag_mac_outbound_intent")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v051AllowNewPhoneTagOutboundIntent]
-        )
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v050AllowClearedPhoneTagOutboundIntent]
-        )
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v049AddPhoneTagOutboundIntent]
-        )
-        try db.execute(sql: "DROP TRIGGER IF EXISTS asset_tag_decision_revision_insert")
-        try db.execute(sql: "DROP TRIGGER IF EXISTS asset_tag_decision_revision_update")
-        try db.execute(sql: "DROP TRIGGER IF EXISTS asset_tag_decision_revision_delete")
-        try db.execute(sql: "DROP TABLE IF EXISTS phone_tag_mac_application_event")
-        try db.execute(sql: "DROP TABLE IF EXISTS asset_tag_decision_revision")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v048AddAssetTagDecisionRevision]
-        )
-        try db.execute(sql: "DROP TABLE IF EXISTS phone_tag_alias_event")
-        try db.execute(sql: "DROP TABLE IF EXISTS phone_tag_alias")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v047AddPhoneTagAlias]
-        )
-        try db.execute(sql: "DROP TABLE IF EXISTS media_asset_binding_event")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v046AuditMediaAssetBinding]
-        )
-        try db.execute(sql: "DROP TABLE IF EXISTS media_asset_binding")
-        try db.execute(sql: "DROP TABLE IF EXISTS media_replica")
-        try db.execute(sql: "DROP TABLE IF EXISTS media_item")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v045AddMediaIdentityReplica]
-        )
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_import_validation")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v044AddPhoneArchiveValidation]
-        )
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_import_apple_album_member")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v043AddPhoneArchiveAppleAlbums]
-        )
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v042AddPhoneArchiveFactCheckpoint]
-        )
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_import_collection")
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_import_tag_decision")
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_import_resource")
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_import_item")
-        try db.execute(sql: "DROP TABLE IF EXISTS migration_import")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v041AddPhoneArchiveImport]
-        )
-        try db.execute(sql: "DROP INDEX IF EXISTS asset_current_embedded_time_idx")
-        try db.execute(sql: "DROP INDEX IF EXISTS asset_current_embedded_time_desc_idx")
-        try db.execute(sql: "DROP INDEX IF EXISTS asset_current_file_modified_time_idx")
-        try db.execute(sql: "DROP INDEX IF EXISTS asset_current_file_modified_time_desc_idx")
-        if try db.columns(in: "asset").contains(where: { $0.name == "file_modified_at_ms" }) {
-            try db.execute(sql: "ALTER TABLE asset DROP COLUMN file_modified_at_ms")
-        }
-        try db.execute(sql: "DROP TABLE IF EXISTS contextual_tag_feed_evidence")
-        try db.execute(sql: "DROP TABLE IF EXISTS contextual_tag_feed_member")
-        try db.execute(sql: "DROP TABLE IF EXISTS contextual_tag_feed")
-        try db.execute(sql: "DROP TABLE IF EXISTS source_folder")
-        try db.execute(sql: "DROP TABLE IF EXISTS training_run_sample")
-        try db.execute(sql: "DROP TABLE IF EXISTS asset_favorite_state")
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v040RetirePDFDocuments]
-        )
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v039AddFileModifiedTimeSort]
-        )
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v038AddContextualTagFeed]
-        )
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v037AddSourceFolderIndex]
-        )
-        try db.execute(
-            sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-            arguments: [CatalogMigrationID.v036AddTrainingRunSampleManifest]
-        )
-    }
-
-    /// Rebuild `asset_similarity_fingerprint` back to its pre-v022 (v018) shape so v022 can
-    /// re-apply its `ALTER TABLE ... ADD COLUMN` statements cleanly in replay tests that don't
-    /// otherwise drop/recreate this table via a replayed v018.
-    private static func stripV022FingerprintColumns(_ db: Database) throws {
-        try db.execute(sql: "DROP INDEX IF EXISTS asset_similarity_fingerprint_hash_idx")
-        try db.execute(
-            sql: """
-            CREATE TABLE asset_similarity_fingerprint_pre_v022 (
-                asset_id TEXT NOT NULL PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
-                content_revision INTEGER NOT NULL CHECK(content_revision >= 1),
-                algo_version TEXT NOT NULL CHECK(length(algo_version) > 0),
-                perceptual_hash BLOB NOT NULL CHECK(length(perceptual_hash) = 8),
-                created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
-                updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= 0),
-                CHECK(
-                    length(asset_id) = 36
-                    AND asset_id = lower(asset_id)
-                    AND asset_id GLOB '????????-????-????-????-????????????'
-                )
-            ) STRICT
-            """
-        )
-        try db.execute(
-            sql: """
-            INSERT INTO asset_similarity_fingerprint_pre_v022 (
-                asset_id, content_revision, algo_version, perceptual_hash, created_at_ms, updated_at_ms
-            )
-            SELECT asset_id, content_revision, algo_version, perceptual_hash, created_at_ms, updated_at_ms
-            FROM asset_similarity_fingerprint
-            """
-        )
-        try db.execute(sql: "DROP TABLE asset_similarity_fingerprint")
-        try db.execute(
-            sql: "ALTER TABLE asset_similarity_fingerprint_pre_v022 RENAME TO asset_similarity_fingerprint"
-        )
-        try db.execute(
-            sql: """
-            CREATE INDEX asset_similarity_fingerprint_hash_idx
-            ON asset_similarity_fingerprint (algo_version, perceptual_hash, asset_id)
-            """
-        )
-    }
-
-    /// Rebuilds the fingerprint table to its v022-v029 shape so a replay test
-    /// that rolls migrations back before v024 can later re-apply v030.
-    private static func stripV030FingerprintProvenance(_ db: Database) throws {
-        try db.execute(sql: "DROP INDEX IF EXISTS asset_similarity_fingerprint_exact_idx")
-        try db.execute(sql: "DROP INDEX IF EXISTS asset_similarity_fingerprint_hash_idx")
-        try db.execute(
-            sql: """
-            CREATE TABLE asset_similarity_fingerprint_pre_v030 (
-                asset_id TEXT NOT NULL PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
-                content_revision INTEGER NOT NULL CHECK(content_revision >= 1),
-                algo_version TEXT NOT NULL CHECK(length(algo_version) > 0),
-                perceptual_hash BLOB NOT NULL CHECK(length(perceptual_hash) = 8),
-                created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
-                updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= 0),
-                content_sha256 BLOB CHECK(content_sha256 IS NULL OR length(content_sha256) = 32),
-                verification_signature BLOB
-                    CHECK(verification_signature IS NULL OR length(verification_signature) = 768),
-                pixel_width INTEGER CHECK(pixel_width IS NULL OR pixel_width > 0),
-                pixel_height INTEGER CHECK(pixel_height IS NULL OR pixel_height > 0),
-                CHECK(
-                    length(asset_id) = 36
-                    AND asset_id = lower(asset_id)
-                    AND asset_id GLOB '????????-????-????-????-????????????'
-                )
-            ) STRICT
-            """
-        )
-        try db.execute(
-            sql: """
-            INSERT INTO asset_similarity_fingerprint_pre_v030 (
-                asset_id, content_revision, algo_version, perceptual_hash,
-                created_at_ms, updated_at_ms, content_sha256,
-                verification_signature, pixel_width, pixel_height
-            )
-            SELECT
-                asset_id, content_revision, algo_version, perceptual_hash,
-                created_at_ms, updated_at_ms, content_sha256,
-                verification_signature, pixel_width, pixel_height
-            FROM asset_similarity_fingerprint
-            """
-        )
-        try db.execute(sql: "DROP TABLE asset_similarity_fingerprint")
-        try db.execute(
-            sql: """
-            ALTER TABLE asset_similarity_fingerprint_pre_v030
-            RENAME TO asset_similarity_fingerprint
-            """
-        )
-        try db.execute(
-            sql: """
-            CREATE INDEX asset_similarity_fingerprint_hash_idx
-            ON asset_similarity_fingerprint (algo_version, perceptual_hash, asset_id)
-            """
-        )
-    }
 }
 
 private enum TestMigrationFailure: Error {

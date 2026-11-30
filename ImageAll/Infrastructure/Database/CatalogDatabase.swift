@@ -119,6 +119,7 @@ struct CatalogDatabase: Sendable {
         V062AddIndependentMigrationBackup.register(on: &migrator)
         V063ProtectMigrationLocations.register(on: &migrator)
         V064PhoneNativeLibrary.register(on: &migrator)
+        V065StrictMediaEvidenceMigration.register(on: &migrator)
         return migrator
     }
 
@@ -3659,6 +3660,83 @@ enum V063ProtectMigrationLocations {
                     purpose TEXT NOT NULL CHECK(purpose IN ('archive', 'recovery')),
                     created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0)
                 ) STRICT
+                """)
+        }
+    }
+}
+
+
+enum V065StrictMediaEvidenceMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v065StrictMediaEvidence) { db in
+            try db.execute(sql: """
+                ALTER TABLE asset_original_content_digest RENAME TO asset_original_content_digest_v064;
+                CREATE TABLE asset_original_content_digest (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_id TEXT NOT NULL REFERENCES source(id),
+                    provenance TEXT NOT NULL CHECK(provenance = 'folder-original-sha256-v1'),
+                    relative_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+                    modified_at_ns INTEGER NOT NULL,
+                    descriptor_identity TEXT NOT NULL,
+                    catalog_resource_id BLOB,
+                    sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+                    verified_at_ms INTEGER NOT NULL
+                ) STRICT;
+                INSERT INTO asset_original_content_digest SELECT * FROM asset_original_content_digest_v064;
+                DROP TABLE asset_original_content_digest_v064;
+                CREATE INDEX idx_original_content_digest_sha ON asset_original_content_digest(sha256, size_bytes);
+                ALTER TABLE asset_photos_original_video_digest RENAME TO asset_photos_original_video_digest_v064;
+                CREATE TABLE asset_photos_original_video_digest (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_id TEXT NOT NULL REFERENCES source(id),
+                    photos_local_identifier TEXT NOT NULL,
+                    provenance TEXT NOT NULL CHECK(provenance = 'photokit-video-resource-sha256-v1'),
+                    resource_identity TEXT,
+                    has_adjustments INTEGER NOT NULL DEFAULT 0 CHECK(has_adjustments IN (0, 1)),
+                    size_bytes INTEGER,
+                    sha256 BLOB,
+                    status TEXT NOT NULL CHECK(status IN ('verified', 'cloudOnly', 'unavailable', 'unsupported', 'sourceChanged')),
+                    checked_at_ms INTEGER NOT NULL,
+                    CHECK((status = 'verified' AND resource_identity IS NOT NULL AND size_bytes IS NOT NULL AND size_bytes > 0 AND sha256 IS NOT NULL AND length(sha256) = 32)
+                       OR (status != 'verified' AND sha256 IS NULL AND size_bytes IS NULL))
+                ) STRICT;
+                INSERT INTO asset_photos_original_video_digest SELECT * FROM asset_photos_original_video_digest_v064;
+                DROP TABLE asset_photos_original_video_digest_v064;
+                CREATE INDEX idx_photos_original_video_digest_sha
+                    ON asset_photos_original_video_digest(sha256, size_bytes);
+                ALTER TABLE video_analysis_frame RENAME TO video_analysis_frame_v064;
+                CREATE TABLE video_analysis_frame (
+                    asset_id TEXT NOT NULL REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    policy TEXT NOT NULL,
+                    source_identity TEXT NOT NULL,
+                    requested_ms INTEGER NOT NULL CHECK(requested_ms >= 0),
+                    actual_ms INTEGER NOT NULL CHECK(actual_ms >= 0),
+                    jpeg BLOB NOT NULL CHECK(length(jpeg) > 0 AND length(jpeg) <= 8388608),
+                    sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(asset_id, content_revision, policy, source_identity, requested_ms)
+                ) STRICT;
+                INSERT INTO video_analysis_frame SELECT * FROM video_analysis_frame_v064;
+                DROP TABLE video_analysis_frame_v064;
+                CREATE INDEX idx_video_analysis_frame_age ON video_analysis_frame(created_at_ms);
+                ALTER TABLE video_analysis_feature RENAME TO video_analysis_feature_v064;
+                CREATE TABLE video_analysis_feature (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_identity TEXT NOT NULL,
+                    representation TEXT NOT NULL,
+                    input_sha256 BLOB NOT NULL CHECK(length(input_sha256) = 32),
+                    payload BLOB NOT NULL CHECK(length(payload) > 0 AND length(payload) <= 262144),
+                    payload_sha256 BLOB NOT NULL CHECK(length(payload_sha256) = 32),
+                    created_at_ms INTEGER NOT NULL
+                ) STRICT;
+                INSERT INTO video_analysis_feature SELECT * FROM video_analysis_feature_v064;
+                DROP TABLE video_analysis_feature_v064;
+
                 """)
         }
     }

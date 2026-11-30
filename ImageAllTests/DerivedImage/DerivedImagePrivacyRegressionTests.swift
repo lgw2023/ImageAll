@@ -3,7 +3,7 @@ import XCTest
 
 final class DerivedImagePrivacyRegressionTests: XCTestCase {
     func testBuiltAppPrivacyManifestDeclaresFileTimestampAndDiskSpace() throws {
-        guard let manifestURL = Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy") else {
+        guard let manifestURL = DatabaseTestSupport.productBundle(for: Self.self)?.url(forResource: "PrivacyInfo", withExtension: "xcprivacy") else {
             XCTFail("built ImageAll.app must embed PrivacyInfo.xcprivacy in its resource bundle")
             return
         }
@@ -22,46 +22,10 @@ final class DerivedImagePrivacyRegressionTests: XCTestCase {
     }
 
     func testCatalogMigrationIDOrderingIncludesCurrentSchema() {
-        XCTAssertEqual(CatalogMigrationID.knownOrdered, [
-            CatalogMigrationID.v001CreateCatalogCore,
-            CatalogMigrationID.v002AddStage1CatalogQuerySupport,
-            CatalogMigrationID.v003AddDerivedImageCache,
-            CatalogMigrationID.v004AddPersonalization,
-            CatalogMigrationID.v005AddCatalogScaleIndexes,
-            CatalogMigrationID.v006AddAssetTextSearch,
-            CatalogMigrationID.v007AddCatalogScopeIdentity,
-            CatalogMigrationID.v008AddPersonalModelSuggestions,
-            CatalogMigrationID.v009AddStandardOntology,
-            CatalogMigrationID.v010AddStandardPredictions,
-            CatalogMigrationID.v011AddStandardPredictionProvenance,
-            CatalogMigrationID.v012RepairStandardTagBinding,
-            CatalogMigrationID.v013PhotosMissingAssetRepair,
-            CatalogMigrationID.v014AddTrainingRunsAndPersonalMultiSlot,
-            CatalogMigrationID.v015AddSuggestionScoreThresholds,
-            CatalogMigrationID.v016AddTagGroups,
-            CatalogMigrationID.v017PerTagPersonalSuggestionModels,
-            CatalogMigrationID.v018AddAssetSimilarityFingerprint,
-            CatalogMigrationID.v019AddLibrarySlimmingRecycle,
-            CatalogMigrationID.v020HardenLibrarySlimmingRecycle,
-            CatalogMigrationID.v021AddPhotosRecycleIdentifier,
-            CatalogMigrationID.v022HardenLibrarySlimmingAnalysis,
-            CatalogMigrationID.v023AddSourceSimilarityIndex,
-            CatalogMigrationID.v024RepairSourceMutationAuthorization,
-            CatalogMigrationID.v025RetainPurgedAssetKnowledge,
-            CatalogMigrationID.v026AddMediaKindAndVideoMetadata,
-            CatalogMigrationID.v027PartitionPersonalizationByMediaKind,
-            CatalogMigrationID.v028PartitionSlimmingByMediaKind,
-            CatalogMigrationID.v029AddOriginalAspectThumbnailCache,
-            CatalogMigrationID.v030AddSimilarityDigestProvenance,
-            CatalogMigrationID.v031AddAssetLocation,
-            CatalogMigrationID.v032AddPlaceTagResolution,
-            CatalogMigrationID.v033AddSlimmingClusterReviewQueue,
-            CatalogMigrationID.v034BackfillSlimmingConfirmedHistory,
-            CatalogMigrationID.v035AddAssetFavoriteState,
-            CatalogMigrationID.v036AddTrainingRunSampleManifest,
-            CatalogMigrationID.v037AddSourceFolderIndex,
-            CatalogMigrationID.v038AddContextualTagFeed,
-        ])
+        let ordered = CatalogMigrationID.knownOrdered
+        XCTAssertEqual(ordered, CatalogDatabase.makeMigrator().migrations)
+        XCTAssertEqual(ordered.map { String($0.prefix(4)) },
+                       (1...65).map { String(format: "v%03d", $0) })
     }
 
     func testSourceTreeUnchangedAfterGenerate() async throws {
