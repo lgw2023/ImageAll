@@ -58,11 +58,11 @@
   },
   "resources": {
     "artifact_bytes": 33970345,
-    "cold_load_seconds": 0.21161787502933294,
+    "cold_load_seconds": 0.32063704199390486,
     "measured": true,
-    "median_inference_ms": 2.8187294956296682,
-    "p95_inference_ms": 3.2773055892903358,
-    "peak_rss_increment_bytes": 149094400,
+    "median_inference_ms": 2.9173959919717163,
+    "p95_inference_ms": 4.5024243532679975,
+    "peak_rss_increment_bytes": 181157888,
     "sequential_failure_count": 0,
     "sequential_inference_count": 1000
   },
