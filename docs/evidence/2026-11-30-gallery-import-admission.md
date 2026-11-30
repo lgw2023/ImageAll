@@ -63,6 +63,10 @@
 
 另核对 SUN397 的 TFDS 4.0.0 发布与标签清单。397 个名称与 Places 365 类在去路径前缀、斜线和下划线规范化后有 294 个直接匹配，其余 71 类没有直接对应。该发布页未提供本产品所需的逐图授权记录。类表 SHA-256 为 5e24094d43e7ccec1cdb540f574a3a82de9f458a1bf681e3557d3c167123b594。[TFDS 资料](https://www.tensorflow.org/datasets/catalog/sun397) · [固定类表](https://api.github.com/repos/tensorflow/datasets/git/blobs/db24db0d7607ba3e59e44425bf72cfe86539cc5e)
 
+**评测图片的许可复核。** MIT 的 ADE20K 覆盖 365 种场景，其现行数据条款将原图限定为非商业研究和教育用途。公开示例 ADE_train_00016869 保留了来源库文件名，但来源字段仅记录来自 Google 搜索并标注用途限制，没有可回溯到摄影者授权的文件标识。2017 实例分割子集曾得到维护者关于 BSD 的回复，回复针对提问中列出的特定归档，不能据此覆盖完整图片集。另核对同团队公开的 sceneCategories.txt（提交 e2022296，SHA-256 为 30c817b5e8b9ddbd39221318cff4463530997529a82cce7f1f689805fb1b1a52），2,000 个验证条目的类别名在格式统一后与所需词表直接对应 281/365 类。没有下载这些图片。[现行原图与标注条款](https://ade20k.csail.mit.edu/terms/) · [示例来源字段](https://github.com/CSAILVision/ADE20K/blob/df5ee67bfe143f3e0cbd5d3929aeeb817a256cbc/dataset/ADE20K_2021_17_01/images/ADE/training/urban/street/ADE_train_00016869.json) · [归档范围讨论](https://github.com/CSAILVision/sceneparsing/issues/19) · [固定验证标签清单](https://github.com/CSAILVision/sceneparsing/blob/e20222964c58eba41d8986d45d652d93adc234a5/sceneCategories.txt)
+
+也核对了 Wikimedia 的另一条路径。Commons 的机场航站楼分类返回三个带 CC BY-SA 版本和许可链接的文件记录，Openverse 返回两个带版本许可的图片记录。WIT 的固定数据规范提供图片 URL、标题、替代文字和百科上下文，缺少 365 类场景的逐图判定。把网页主题、图片标题或检索词直接当作答案，会把选样规则当成评测真值。此路径要满足准入，仍需取得按该词表逐图标注、划分和冻结的评测集。[WIT 数据字段](https://github.com/google-research-datasets/wit/blob/68b38670d984a7ddfb9e131596d56568ac987313/DATA.md)
+
 继续沿用对 Places365 ResNet18 的产品拒绝。当前没有进入离线推理、Core ML 转换或按标签做质量、覆盖、校准、加载、体积及资源测量。没有新的 approvedSuggestedOnly 包可启用，正式审核链的生成建议、人工决定和重开验收仍待生产包；本轮直接回归验证了能力身份不符时在安装和读取前拒绝。另用合成库执行 3 项审核链回归，验证测试包的标准建议进入审核、人工接受后退出待审队列、同名个人标签和既有安装事实均保留。这组测试没有使用生产包。
 
 ## Web 工作区
