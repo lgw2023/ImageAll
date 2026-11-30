@@ -14,6 +14,7 @@
 		D10300010000000000000001 /* DevicePhotoImportSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10300020000000000000001 /* DevicePhotoImportSettingsView.swift */; };
         VC2700010000000000000002 /* LibraryVideoViewingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = VC2700020000000000000002; };
         VC2700010000000000000001 /* LibraryVideoViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = VC2700020000000000000001; };
+        F63000010000000000000001 /* LibrarySinglePhotoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F63000020000000000000001; };
 		MA1020010000000000000001 /* V041AddPhoneArchiveImportMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = MA1020020000000000000001 /* V041AddPhoneArchiveImportMigration.swift */; };
 		MA1020010000000000000002 /* VerifiedPhoneArchiveImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = MA1020020000000000000002 /* VerifiedPhoneArchiveImporter.swift */; };
 		B06200010000000000000001 /* MigrationIndependentBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = B06200020000000000000001 /* MigrationIndependentBackup.swift */; };
@@ -378,6 +379,7 @@
 		D10300020000000000000001 /* DevicePhotoImportSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePhotoImportSettingsView.swift; sourceTree = "<group>"; };
         VC2700020000000000000002 /* LibraryVideoViewingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryVideoViewingTests.swift; sourceTree = "<group>"; };
         VC2700020000000000000001 /* LibraryVideoViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryVideoViewer.swift; sourceTree = "<group>"; };
+        F63000020000000000000001 /* LibrarySinglePhotoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySinglePhotoView.swift; sourceTree = "<group>"; };
 		MA1020020000000000000001 /* V041AddPhoneArchiveImportMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V041AddPhoneArchiveImportMigration.swift; sourceTree = "<group>"; };
 		MA1020020000000000000002 /* VerifiedPhoneArchiveImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/VerifiedPhoneArchiveImporter.swift; sourceTree = "<group>"; };
 		B06200020000000000000001 /* MigrationIndependentBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/MigrationIndependentBackup.swift; sourceTree = "<group>"; };
@@ -889,6 +891,7 @@
 				AA0001010000000000000002 /* RootView.swift */,
 				JJ0001010000000000000002 /* LibraryWorkspace.swift */,
                 VC2700020000000000000001 /* LibraryVideoViewer.swift */,
+                F63000020000000000000001 /* LibrarySinglePhotoView.swift */,
 				GO0001010000000000000001 /* GalleryOverviewUI.swift */,
 				WM0001010000000000000001 /* WorldMapWorkspaceUI.swift */,
 				PP0001010000000000000001 /* LibraryGridMarqueeSelection.swift */,
@@ -1731,6 +1734,7 @@
 				AA0000010000000000000002 /* RootView.swift in Sources */,
 				JJ0000010000000000000002 /* LibraryWorkspace.swift in Sources */,
                 VC2700010000000000000001 /* LibraryVideoViewer.swift in Sources */,
+                F63000010000000000000001 /* LibrarySinglePhotoView.swift in Sources */,
 				GO0000010000000000000001 /* GalleryOverviewUI.swift in Sources */,
 				WM0000010000000000000001 /* WorldMapWorkspaceUI.swift in Sources */,
 				PP0000010000000000000001 /* LibraryGridMarqueeSelection.swift in Sources */,
