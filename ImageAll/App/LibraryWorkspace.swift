@@ -1499,10 +1499,14 @@ struct LibraryThumbnailMemoryCache {
 
 @MainActor
 final class LibraryDecodedThumbnailCache {
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache: NSCache<NSString, NSImage>
     let totalCostLimit: Int
 
-    init(physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) {
+    init(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        cache: NSCache<NSString, NSImage> = NSCache()
+    ) {
+        self.cache = cache
         let proportionalBudget = physicalMemoryBytes / 128
         totalCostLimit = proportionalBudget > UInt64(Int.max)
             ? Int.max

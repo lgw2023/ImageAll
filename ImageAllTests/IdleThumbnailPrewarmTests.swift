@@ -66,7 +66,8 @@ final class IdleThumbnailPrewarmTests: XCTestCase {
     func testDecodedThumbnailCacheReusesImageUntilPresentationRevisionChanges() {
         let assetID = UUID()
         let image = NSImage(size: NSSize(width: 64, height: 64))
-        let cache = LibraryDecodedThumbnailCache(physicalMemoryBytes: 8 * 1_024 * 1_024 * 1_024)
+        let storage = ControlledThumbnailCache()
+        let cache = LibraryDecodedThumbnailCache(physicalMemoryBytes: 8 * 1_024 * 1_024 * 1_024, cache: storage)
 
         cache.store(
             image,
@@ -100,7 +101,10 @@ final class IdleThumbnailPrewarmTests: XCTestCase {
                 originalAspectGeneration: 0
             )
         )
-        XCTAssertEqual(cache.totalCostLimit, 64 * 1_024 * 1_024)
+        XCTAssertEqual(storage.totalCostLimit, 64 * 1_024 * 1_024)
+        XCTAssertEqual(storage.lastCost, 64 * 64 * 4)
+        cache.removeAll()
+        XCTAssertNil(cache.image(assetID: assetID, cacheVersion: 3, aspectMode: .square, originalAspectGeneration: 0))
     }
 
     func testThumbnailMemoryCacheKeepsRecentlyReadEntry() {
@@ -754,4 +758,19 @@ private final class RecordingIdleEmbeddingCache: AppSelectedAssetEmbeddingCachin
             origin: .generated
         )
     }
+}
+
+// NSCache may evict immediately under pressure. Keep the entry until the test requests eviction.
+private final class ControlledThumbnailCache: NSCache<NSString, NSImage> {
+    private var images: [NSString: NSImage] = [:]
+    private(set) var lastCost: Int?
+
+    override func setObject(_ image: NSImage, forKey key: NSString, cost: Int) {
+        images[key] = image
+        lastCost = cost
+    }
+
+    override func object(forKey key: NSString) -> NSImage? { images[key] }
+
+    override func removeAllObjects() { images.removeAll() }
 }
