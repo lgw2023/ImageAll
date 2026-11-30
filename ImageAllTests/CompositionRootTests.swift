@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import XCTest
 @testable import ImageAll
@@ -161,19 +162,30 @@ final class CompositionRootTests: XCTestCase {
         }
         XCTAssertTrue(activated)
         let tempRoot = try StartupTestSupport.makeTempRoot(testCase: self)
-        let startup = CompositionRoot().makeStartupModel(
-            modelActivationCoordinator: activation,
-            dependencies: StartupTestSupport.makeDependencies(root: tempRoot)
-        )
-
-        let ready = await waitUntil(timeoutSeconds: 5) {
-            startup.workspaceModel != nil
+        let dependencies = StartupTestSupport.makeDependencies(root: tempRoot)
+        guard case let .ready(token) = CatalogBootstrapCoordinator(dependencies: dependencies).bootstrap() else {
+            return XCTFail("Synthetic catalog bootstrap failed")
         }
-
-        XCTAssertTrue(ready)
-        XCTAssertTrue(startup.workspaceModel?.supportsPersonalModelRebuild == true)
-        XCTAssertTrue(startup.workspaceModel?.supportsSelectedAssetEmbeddingCache == true)
-        try startup.closeForTesting()
+        defer { try? token.close() }
+        let runtimes = try XCTUnwrap(CompositionRoot.WorkspaceModelRuntimes(
+            runtime: token.runtime, catalogScopeID: try token.runtime.database.catalogScopeID(),
+            activation: activation, clock: dependencies.clock
+        ))
+        let workspace = LibraryWorkspaceModel(
+            service: FakeLibraryWorkspaceService(
+                connectedSource: LibrarySourceSummary(id: UUID(), displayName: "Fixture", state: .active),
+                reconciledItems: []
+            ),
+            appPersonalModelRebuilder: runtimes.appPersonalModelRebuilder,
+            selectedAssetEmbeddingCache: runtimes.selectedAssetEmbeddingCache
+        )
+        XCTAssertTrue(workspace.supportsPersonalModelRebuild)
+        XCTAssertTrue(workspace.supportsSelectedAssetEmbeddingCache)
+        let png = try XCTUnwrap(NSBitmapImageRep(cgImage: generatedImage()).representation(using: .png, properties: [:]))
+        let embedding = try await runtimes.selectedAssetEmbeddingCache.cacheSelectedAsset(
+            assetID: UUID(), contentRevision: 1, imageData: { png }
+        )
+        XCTAssertEqual(embedding.values.count, 384)
     }
 
     func testCompositionRootProducesFoundationReadyPresentation() async throws {

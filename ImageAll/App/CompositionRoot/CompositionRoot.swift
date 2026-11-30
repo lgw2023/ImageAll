@@ -65,6 +65,65 @@ struct CompositionRoot {
         )
     }
 
+    struct WorkspaceModelRuntimes {
+        let appPersonalModelRebuilder: AppPersonalModelRebuildRuntime
+        let appPersonalAdamWModelRebuilder: AppPersonalModelRebuildRuntime
+        let appPersonalSampleSuggester: AppPersonalSampleSuggestionRuntime
+        let appPersonalTagLibrarySuggester: AppPersonalTagLibrarySuggestionRuntime
+        let appPersonalAdamWTagLibrarySuggester: AppPersonalTagLibrarySuggestionRuntime
+        let selectedAssetEmbeddingCache: AppSelectedAssetEmbeddingCacheRuntime
+
+        init?(runtime: CatalogRuntime, catalogScopeID: String?,
+              activation: AppModelActivationCoordinator?, clock: any JobClock) {
+            guard let activation, let catalogScopeID, let catalogScopeUUID = UUID(uuidString: catalogScopeID) else {
+                return nil
+            }
+            appPersonalModelRebuilder = AppPersonalModelRebuildRuntime(
+                expectedCatalogScopeID: catalogScopeID,
+                activationCoordinator: activation,
+                cachesDirectory: runtime.paths.cachesDirectory,
+                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
+                family: .centroid,
+                database: runtime.database,
+                clock: clock
+            )
+            appPersonalAdamWModelRebuilder = AppPersonalModelRebuildRuntime(
+                expectedCatalogScopeID: catalogScopeID,
+                activationCoordinator: activation,
+                cachesDirectory: runtime.paths.cachesDirectory,
+                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
+                family: .adamW,
+                database: runtime.database,
+                clock: clock
+            )
+            appPersonalSampleSuggester = AppPersonalSampleSuggestionRuntime(
+                expectedCatalogScopeID: catalogScopeID,
+                activationCoordinator: activation,
+                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
+                database: runtime.database
+            )
+            appPersonalTagLibrarySuggester = AppPersonalTagLibrarySuggestionRuntime(
+                expectedCatalogScopeID: catalogScopeID,
+                activationCoordinator: activation,
+                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
+                family: .centroid,
+                database: runtime.database
+            )
+            appPersonalAdamWTagLibrarySuggester = AppPersonalTagLibrarySuggestionRuntime(
+                expectedCatalogScopeID: catalogScopeID,
+                activationCoordinator: activation,
+                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
+                family: .adamW,
+                database: runtime.database
+            )
+            selectedAssetEmbeddingCache = AppSelectedAssetEmbeddingCacheRuntime(
+                catalogScopeID: catalogScopeUUID,
+                activationCoordinator: activation,
+                cachesDirectory: runtime.paths.cachesDirectory
+            )
+        }
+    }
+
     @MainActor
     private static func makeWorkspaceModel(
         runtime: CatalogRuntime,
@@ -243,70 +302,8 @@ struct CompositionRoot {
             photoThumbnails: derivedImages
         )
         let catalogScopeID = try? runtime.database.catalogScopeID()
-        let appPersonalModelRebuilder: AppPersonalModelRebuildRuntime?
-        let appPersonalAdamWModelRebuilder: AppPersonalModelRebuildRuntime?
-        let appPersonalSampleSuggester: AppPersonalSampleSuggestionRuntime?
-        let appPersonalTagLibrarySuggester: AppPersonalTagLibrarySuggestionRuntime?
-        let appPersonalAdamWTagLibrarySuggester: AppPersonalTagLibrarySuggestionRuntime?
-        if let modelActivationCoordinator, let catalogScopeID {
-            appPersonalModelRebuilder = AppPersonalModelRebuildRuntime(
-                expectedCatalogScopeID: catalogScopeID,
-                activationCoordinator: modelActivationCoordinator,
-                cachesDirectory: runtime.paths.cachesDirectory,
-                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
-                family: .centroid,
-                database: runtime.database,
-                clock: clock
-            )
-            appPersonalAdamWModelRebuilder = AppPersonalModelRebuildRuntime(
-                expectedCatalogScopeID: catalogScopeID,
-                activationCoordinator: modelActivationCoordinator,
-                cachesDirectory: runtime.paths.cachesDirectory,
-                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
-                family: .adamW,
-                database: runtime.database,
-                clock: clock
-            )
-            appPersonalSampleSuggester = AppPersonalSampleSuggestionRuntime(
-                expectedCatalogScopeID: catalogScopeID,
-                activationCoordinator: modelActivationCoordinator,
-                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
-                database: runtime.database
-            )
-            appPersonalTagLibrarySuggester = AppPersonalTagLibrarySuggestionRuntime(
-                expectedCatalogScopeID: catalogScopeID,
-                activationCoordinator: modelActivationCoordinator,
-                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
-                family: .centroid,
-                database: runtime.database
-            )
-            appPersonalAdamWTagLibrarySuggester = AppPersonalTagLibrarySuggestionRuntime(
-                expectedCatalogScopeID: catalogScopeID,
-                activationCoordinator: modelActivationCoordinator,
-                applicationSupportDirectory: runtime.paths.applicationSupportDirectory,
-                family: .adamW,
-                database: runtime.database
-            )
-        } else {
-            appPersonalModelRebuilder = nil
-            appPersonalAdamWModelRebuilder = nil
-            appPersonalSampleSuggester = nil
-            appPersonalTagLibrarySuggester = nil
-            appPersonalAdamWTagLibrarySuggester = nil
-        }
-        let selectedAssetEmbeddingCache: AppSelectedAssetEmbeddingCacheRuntime?
-        if let modelActivationCoordinator,
-           let catalogScopeID,
-           let catalogScopeUUID = UUID(uuidString: catalogScopeID)
-        {
-            selectedAssetEmbeddingCache = AppSelectedAssetEmbeddingCacheRuntime(
-                catalogScopeID: catalogScopeUUID,
-                activationCoordinator: modelActivationCoordinator,
-                cachesDirectory: runtime.paths.cachesDirectory
-            )
-        } else {
-            selectedAssetEmbeddingCache = nil
-        }
+        let modelRuntimes = WorkspaceModelRuntimes(runtime: runtime, catalogScopeID: catalogScopeID,
+                                                   activation: modelActivationCoordinator, clock: clock)
         let localModelSuggestions: LocalModelSuggestionRuntime?
         localModelSuggestions = makeLocalModelSuggestionRuntime()
         let standardModelSuggestions = Bundle.main.url(forResource: "TinyCLIPScenes", withExtension: nil).map {
@@ -348,16 +345,16 @@ struct CompositionRoot {
             )
         }
         var appSuggestersByBundleID: [String: any AppPersonalTagLibrarySuggesting] = [:]
-        if let appPersonalTagLibrarySuggester {
+        if let appPersonalTagLibrarySuggester = modelRuntimes?.appPersonalTagLibrarySuggester {
             appSuggestersByBundleID[PersonalSuggestionMethod.linearHeadBundleID] =
                 appPersonalTagLibrarySuggester
         }
-        if let appPersonalAdamWTagLibrarySuggester {
+        if let appPersonalAdamWTagLibrarySuggester = modelRuntimes?.appPersonalAdamWTagLibrarySuggester {
             appSuggestersByBundleID[PersonalSuggestionMethod.adamWHeadBundleID] =
                 appPersonalAdamWTagLibrarySuggester
         }
         let personalLibrarySuggestionsEnabled = localModelSuggestions != nil
-            || (!appSuggestersByBundleID.isEmpty && selectedAssetEmbeddingCache != nil)
+            || (!appSuggestersByBundleID.isEmpty && modelRuntimes?.selectedAssetEmbeddingCache != nil)
         if personalLibrarySuggestionsEnabled, let catalogScopeID {
             jobHandlers.append(
                 PersonalLibrarySuggestionsHandler(
@@ -369,7 +366,7 @@ struct CompositionRoot {
                         catalogScopeID: catalogScopeID,
                         clock: clock,
                         appSuggestersByBundleID: appSuggestersByBundleID,
-                        embeddingCache: selectedAssetEmbeddingCache
+                        embeddingCache: modelRuntimes?.selectedAssetEmbeddingCache
                     )
                 )
             )
@@ -430,12 +427,12 @@ struct CompositionRoot {
         let trainingCommands = RemoteTrainingCommandService(
             catalog: service,
             review: personalizationReview,
-            centroidRebuilder: appPersonalModelRebuilder,
-            adamWRebuilder: appPersonalAdamWModelRebuilder,
-            embeddingCache: selectedAssetEmbeddingCache,
-            sampleSuggester: appPersonalSampleSuggester,
-            centroidTagSuggester: appPersonalTagLibrarySuggester,
-            adamWTagSuggester: appPersonalAdamWTagLibrarySuggester,
+            centroidRebuilder: modelRuntimes?.appPersonalModelRebuilder,
+            adamWRebuilder: modelRuntimes?.appPersonalAdamWModelRebuilder,
+            embeddingCache: modelRuntimes?.selectedAssetEmbeddingCache,
+            sampleSuggester: modelRuntimes?.appPersonalSampleSuggester,
+            centroidTagSuggester: modelRuntimes?.appPersonalTagLibrarySuggester,
+            adamWTagSuggester: modelRuntimes?.appPersonalAdamWTagLibrarySuggester,
             localModelSuggestions: localModelSuggestions,
             standardModelSuggestions: standardModelSuggestions,
             tagSuggestionMinimumScore: { tagID, method in
@@ -545,13 +542,13 @@ struct CompositionRoot {
             librarySlimmingThresholds: slimmingThresholdStore,
             localModelSuggestions: localModelSuggestions,
             standardModelSuggestions: standardModelSuggestions,
-            appPersonalModelRebuilder: appPersonalModelRebuilder,
-            appPersonalAdamWModelRebuilder: appPersonalAdamWModelRebuilder,
-            selectedAssetEmbeddingCache: selectedAssetEmbeddingCache,
+            appPersonalModelRebuilder: modelRuntimes?.appPersonalModelRebuilder,
+            appPersonalAdamWModelRebuilder: modelRuntimes?.appPersonalAdamWModelRebuilder,
+            selectedAssetEmbeddingCache: modelRuntimes?.selectedAssetEmbeddingCache,
             idleFeaturePrintCache: featurePrintService,
-            appPersonalSampleSuggester: appPersonalSampleSuggester,
-            appPersonalTagLibrarySuggester: appPersonalTagLibrarySuggester,
-            appPersonalAdamWTagLibrarySuggester: appPersonalAdamWTagLibrarySuggester,
+            appPersonalSampleSuggester: modelRuntimes?.appPersonalSampleSuggester,
+            appPersonalTagLibrarySuggester: modelRuntimes?.appPersonalTagLibrarySuggester,
+            appPersonalAdamWTagLibrarySuggester: modelRuntimes?.appPersonalAdamWTagLibrarySuggester,
             suggestionThresholds: suggestionThresholds,
             assetAbsolutePathResolver: LibraryAssetAbsolutePathResolver(
                 database: runtime.database,
