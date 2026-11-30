@@ -1,0 +1,17 @@
+{
+  "concepts": [
+    {
+      "auto_assign_at": null,
+      "calibration_evidence_id": "9f347e31a2937725c8e6f15914f4ece2ff7ea863f1b8ec643224a3078a7d79e7",
+      "concept_id": "scene.outdoor",
+      "suggest_at": 0.01888488419353962
+    },
+    {
+      "auto_assign_at": null,
+      "calibration_evidence_id": "9f347e31a2937725c8e6f15914f4ece2ff7ea863f1b8ec643224a3078a7d79e7",
+      "concept_id": "scene.water",
+      "suggest_at": 0.02750536985695362
+    }
+  ],
+  "policy_revision": "commons-cal-v1"
+}

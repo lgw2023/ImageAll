@@ -33,6 +33,37 @@ enum TagPresetCatalog {
 }
 
 enum StandardOntologyCatalog {
+    static let tinyCLIPScenes = StandardOntologyPackageInput(
+        standardPackID: "imageall-tinyclip-scenes",
+        standardPackRevision: "commons-v1",
+        ontologyID: "imageall-standard-scenes",
+        ontologyRevision: "ontology-v1",
+        localeRevision: "zh-Hans-v1",
+        manifestSHA256: "cb22649f01ae8477a1e6e0ddf9dce1898f21181d45328058661385aab9a35290",
+        provider: "tinyclip-yfcc15m-scene",
+        modelID: "wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M",
+        modelRevision: "a2a8c6eaa2549ad66eb7c31b85022bf58273a26c",
+        preprocessingRevision: "tinyclip-clip-rgb224-v1",
+        mappingRevision: "scene-map-v1",
+        policyRevision: "commons-cal-v1",
+        weightsSHA256: "4f202239d7720560c6eb4d7fadd042a553593df8c2180933c9e546623898227b",
+        concepts: bundledSceneFixture.concepts,
+        edges: bundledSceneFixture.edges
+    )
+
+    static func approvedPackage(
+        for capability: StandardModelSuggestionCapability
+    ) throws -> StandardOntologyPackageInput {
+        let package = capability.target.standardPackID == tinyCLIPScenes.standardPackID
+            ? tinyCLIPScenes : bundledSceneFixture
+        guard capability == package.capability
+        else {
+            throw LocalModelSuggestionClientError.identityMismatch
+        }
+        return package
+    }
+
+
     static let bundledSceneFixture = StandardOntologyPackageInput(
         standardPackID: "imageall-public-fixture",
         standardPackRevision: "pack-v1",
@@ -80,6 +111,15 @@ struct StandardOntologyEdgeInput: Sendable, Equatable {
 }
 
 struct StandardOntologyPackageInput: Sendable, Equatable {
+    var capability: StandardModelSuggestionCapability {
+        StandardModelSuggestionCapability(
+            target: .init(standardPackID: standardPackID, standardPackRevision: standardPackRevision),
+            manifestSHA256: manifestSHA256, ontologyID: ontologyID, ontologyRevision: ontologyRevision,
+            provider: provider, modelID: modelID, modelRevision: modelRevision, preprocessingRevision: preprocessingRevision,
+            mappingRevision: mappingRevision, policyRevision: policyRevision, weightsSHA256: weightsSHA256
+        )
+    }
+
     let standardPackID: String
     let standardPackRevision: String
     let ontologyID: String

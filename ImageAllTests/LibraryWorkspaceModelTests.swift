@@ -10,6 +10,99 @@ import XCTest
 
 @MainActor
 final class LibraryWorkspaceModelTests: XCTestCase {
+    func testLicensedSceneReviewInIndependentProcessWhenRequested() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["IMAGEALL_SCENE_REVIEW_EVIDENCE"],
+              env["IMAGEALL_DEVELOPMENT_ROOT"] == path else { throw XCTSkip("Opt-in public scene review") }
+        let root = URL(fileURLWithPath: path)
+        let reopen = env["IMAGEALL_SCENE_REVIEW_REOPEN"] == "1"
+        let sourceFile = root.appendingPathComponent("source-id")
+        let sourceID = reopen ? try XCTUnwrap(UUID(uuidString: String(contentsOf: sourceFile, encoding: .utf8))) : nil
+        let fixture = try SourceImportUIFixture(root: root, reopening: sourceID)
+        if !reopen {
+            try fixture.sourceID.uuidString.write(to: sourceFile, atomically: true, encoding: .utf8)
+            let input = root.appendingPathComponent("public-beach.jpg")
+            XCTAssertEqual(try AppCoreMLEmbeddingService.sha256(of: input),
+                           "d684c45edadb52b56f8d238ba1ddcdc90def85831035a9267c560c2c6e1cf797")
+            try FileManager.default.copyItem(at: input, to: fixture.target.appendingPathComponent("public-beach.jpg"))
+            try fixture.enqueue()
+            try fixture.scan()
+        }
+        let rows = try fixture.page().items
+        let asset = try XCTUnwrap(rows.first { $0.fileName == "public-beach.jpg" })
+        let packageURL = Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/TinyCLIPScenes")
+        let client = AppSceneSuggestionClient(directory: packageURL)
+        let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "公开场景审核", state: .active)
+        let service = FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: rows,
+            initialItems: rows, startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.sourceImportFixture = fixture
+        service.mapFixtureDatabase = fixture.database
+        let tags = GRDBTagCatalogRepository(database: fixture.database)
+        service.sceneReviewTags = tags
+        let review = PersonalizationReviewService(database: fixture.database, queue: fixture.queue,
+            executionCoordinator: fixture.coordinator, tags: tags, clock: FixedJobClock(nowMs: 1_830_000_000_000))
+        let model = LibraryWorkspaceModel(service: service, review: review,
+            standardModelSuggestions: .init(client: client, catalogScopeID: try fixture.database.catalogScopeID()),
+            idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        await model.selectAsset(asset.assetID)
+        func waitUntil(_ condition: () throws -> Bool) async throws {
+            let limit = Date().addingTimeInterval(120)
+            while try !condition() {
+                guard Date() < limit else { throw CocoaError(.userCancelled) }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        if reopen {
+            let availability = try await client.standardCapability()
+            XCTAssertEqual(availability, .available(StandardOntologyCatalog.tinyCLIPScenes.capability))
+            await model.requestLocalModelSuggestions()
+            let detail = try service.fetchInspectorDetail(assetID: asset.assetID)
+            XCTAssertEqual(detail.tags.first { $0.displayName == "水域" }?.decision, .accepted)
+            XCTAssertFalse(try review.pendingSuggestionsForAsset(assetID: asset.assetID).contains { $0.displayName == "水域" })
+            return
+        }
+        let before = try await client.standardCapability()
+        XCTAssertEqual(before, .unavailable)
+        let window = NSWindow(contentRect: NSRect(x: 130, y: 130, width: 760, height: 400),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll Licensed Scene Review"
+        window.contentView = NSHostingView(rootView: VStack(alignment: .leading, spacing: 20) {
+            StandardSceneSettingsSection()
+            InspectorLocalModelSuggestionSection(model: model)
+        }.padding().frame(width: 720, height: 360))
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.center()
+        window.collectionBehavior = [.moveToActiveSpace]
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        try await waitUntil { AppSceneSuggestionClient.preferences.bool(forKey: AppSceneSuggestionClient.preferenceKey) }
+        let capability = try await client.standardCapability()
+        XCTAssertEqual(capability, .available(StandardOntologyCatalog.tinyCLIPScenes.capability))
+        try await waitUntil {
+            if case let .results(_, suggestions) = model.localModelSuggestionState {
+                return suggestions.contains { $0.conceptID == "scene.water" && $0.recommendedState == .suggested }
+            }
+            return false
+        }
+        let pending = try review.pendingSuggestionsForAsset(assetID: asset.assetID)
+        let water = try XCTUnwrap(pending.first { $0.displayName == "水域" && $0.suggestionOrigin == .standardModel })
+        await model.enterReviewQueue(tagID: water.tagID, displayName: water.displayName)
+        try await waitUntil { !model.reviewQueueItems.isEmpty }
+        let row = try XCTUnwrap(model.reviewQueueItems.first { $0.assetID == asset.assetID })
+        await model.selectReviewItem(row.id)
+        window.contentView = NSHostingView(rootView: ReviewDecisionBar(model: model, displayName: water.displayName)
+            .padding().frame(width: 720, height: 360))
+        try await waitUntil {
+            try service.fetchInspectorDetail(assetID: asset.assetID).tags.first { $0.tagID == water.tagID }?.decision == .accepted
+        }
+        XCTAssertFalse(try review.pendingSuggestionsForAsset(assetID: asset.assetID).contains { $0.tagID == water.tagID })
+    }
+
     func testSourceImportRejectsDisabledAndManagedSources() async throws {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ImageAll-Import-Gates-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -18113,6 +18206,7 @@ private final class RecordingContextualTagFeedPort: ContextualTagFeedPort, @unch
 }
 
 final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendable {
+    var sceneReviewTags: GRDBTagCatalogRepository?
     var sourceImportFixture: SourceImportUIFixture?
     func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
         try sourceImportFixture?.importer.interruptedImports(sourceID: sourceID) ?? []
@@ -19319,7 +19413,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func listTags() throws -> [TagListItem] {
-        lock.withLock { storedTags }
+        if let sceneReviewTags { return try sceneReviewTags.listTags(includeArchived: false) }
+        return lock.withLock { storedTags }
     }
 
     func listTagGroups() throws -> [TagGroupListItem] {
@@ -19346,7 +19441,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     func installStandardOntologyPackage(
         _ package: StandardOntologyPackageInput
     ) throws -> StandardOntologyInstallResult {
-        lock.withLock {
+        if let sceneReviewTags { return try sceneReviewTags.installStandardOntologyPackage(package, timestampMs: 1_830_000_000_000) }
+        return lock.withLock {
             storedStandardOntologyInstallCallCount += 1
             let existingNames = Set(storedTags.map(\.displayName))
             let installed = package.concepts.map { concept in
@@ -19472,6 +19568,16 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         assetIDs: [UUID],
         action: LibraryTagDecisionAction
     ) throws -> TagMutationPriorStateSnapshot {
+        if let sceneReviewTags {
+            let timestamp: Int64 = 1_830_000_000_001
+            let result: TagMutationResult
+            switch action {
+            case .accept: result = try sceneReviewTags.batchAccept(tagID: tagID, assetIDs: assetIDs, timestampMs: timestamp)
+            case .reject: result = try sceneReviewTags.batchReject(tagID: tagID, assetIDs: assetIDs, timestampMs: timestamp)
+            case .clear: result = try sceneReviewTags.batchClear(tagID: tagID, assetIDs: assetIDs, timestampMs: timestamp)
+            }
+            return TagMutationPriorStateSnapshot(tagID: tagID, priorStates: result.priorStates)
+        }
         if tagMutationFails {
             throw FakeWorkspaceError.tagMutationFailed
         }

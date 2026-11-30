@@ -1791,6 +1791,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     private let librarySlimmingThresholds: (any NearDuplicateSceneThresholdWriting)?
     private let librarySlimmingMutationAuthorization: (any FolderMutationAuthorizationPort)?
     private let photosLibraryMutation: (any PhotosLibraryMutationPort)?
+    private let standardModelSuggestions: LocalModelSuggestionRuntime?
     private let localModelSuggestions: LocalModelSuggestionRuntime?
     private let appPersonalModelRebuilder: (any AppPersonalModelRebuilding)?
     private let appPersonalAdamWModelRebuilder: (any AppPersonalModelRebuilding)?
@@ -1925,6 +1926,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         photosLibraryMutation: (any PhotosLibraryMutationPort)? = nil,
         librarySlimmingThresholds: (any NearDuplicateSceneThresholdWriting)? = nil,
         localModelSuggestions: LocalModelSuggestionRuntime? = nil,
+        standardModelSuggestions: LocalModelSuggestionRuntime? = nil,
         appPersonalModelRebuilder: (any AppPersonalModelRebuilding)? = nil,
         appPersonalAdamWModelRebuilder: (any AppPersonalModelRebuilding)? = nil,
         selectedAssetEmbeddingCache: (any AppSelectedAssetEmbeddingCaching)? = nil,
@@ -1979,6 +1981,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         self.librarySlimmingThresholds = librarySlimmingThresholds
         librarySlimmingSceneThresholds = librarySlimmingThresholds?.thresholds() ?? .factory
         self.localModelSuggestions = localModelSuggestions
+        self.standardModelSuggestions = standardModelSuggestions ?? localModelSuggestions
         self.appPersonalModelRebuilder = appPersonalModelRebuilder
         self.appPersonalAdamWModelRebuilder = appPersonalAdamWModelRebuilder
         self.idleThumbnailPrewarmPreferenceStore = idleThumbnailPrewarmPreferenceStore
@@ -5330,8 +5333,11 @@ final class LibraryWorkspaceModel: ObservableObject {
         return "这个标签当前不支持使用此模型生成建议。"
     }
 
+    var usesBundledStandardScenePackage: Bool { standardModelSuggestions?.client is AppSceneSuggestionClient }
+    var supportsLegacyPersonalPreview: Bool { localModelSuggestions != nil }
+
     var supportsStandardLibrarySuggestions: Bool {
-        localModelSuggestions != nil
+        standardModelSuggestions != nil
     }
 
     var isGeneratingPersonalLibrarySuggestions: Bool {
@@ -7975,7 +7981,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func requestLocalModelSuggestions() async {
-        guard let runtime = localModelSuggestions,
+        guard let runtime = standardModelSuggestions,
               let assetID = primarySelectedAssetID
         else {
             return
@@ -7995,7 +8001,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             guard case let .available(capability) = availability else {
                 throw LocalModelSuggestionClientError.serviceUnavailable
             }
-            let package = try Self.approvedStandardPackage(for: capability)
+            let package = try StandardOntologyCatalog.approvedPackage(for: capability)
             let expectedTarget = capability.target
             let service = service
             _ = try await Self.offMain {
@@ -8177,7 +8183,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func generateStandardLibrarySuggestions() async {
         guard !isGeneratingStandardLibrarySuggestions else { return }
-        guard let runtime = localModelSuggestions else {
+        guard let runtime = standardModelSuggestions else {
             standardLibrarySuggestionState = .serviceUnavailable
             return
         }
@@ -8188,7 +8194,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             guard case let .available(capability) = availability else {
                 throw LocalModelSuggestionClientError.serviceUnavailable
             }
-            let package = try Self.approvedStandardPackage(for: capability)
+            let package = try StandardOntologyCatalog.approvedPackage(for: capability)
             let service = service
             _ = try await Self.offMain {
                 try service.installStandardOntologyPackage(package)
@@ -8590,27 +8596,6 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    private static func approvedStandardPackage(
-        for capability: StandardModelSuggestionCapability
-    ) throws -> StandardOntologyPackageInput {
-        let package = StandardOntologyCatalog.bundledSceneFixture
-        guard capability.target.standardPackID == package.standardPackID,
-              capability.target.standardPackRevision == package.standardPackRevision,
-              capability.manifestSHA256 == package.manifestSHA256,
-              capability.ontologyID == package.ontologyID,
-              capability.ontologyRevision == package.ontologyRevision,
-              capability.provider == package.provider,
-              capability.modelID == package.modelID,
-              capability.modelRevision == package.modelRevision,
-              capability.preprocessingRevision == package.preprocessingRevision,
-              capability.mappingRevision == package.mappingRevision,
-              capability.policyRevision == package.policyRevision,
-              capability.weightsSHA256 == package.weightsSHA256
-        else {
-            throw LocalModelSuggestionClientError.identityMismatch
-        }
-        return package
-    }
 
     private static func personalPredictions(
         _ suggestions: [LocalModelSuggestion],
@@ -11037,7 +11022,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     private func resetLocalModelSuggestionsForSelection() {
         localModelSuggestionRequestID = nil
         localModelSuggestionTrack = .standard
-        guard localModelSuggestions != nil,
+        guard standardModelSuggestions != nil,
               let assetID = primarySelectedAssetID
         else {
             localModelSuggestionState = .hidden

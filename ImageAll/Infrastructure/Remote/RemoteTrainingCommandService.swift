@@ -150,6 +150,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
     private let sampleSuggester: (any AppPersonalSampleSuggesting)?
     private let centroidTagSuggester: (any AppPersonalTagLibrarySuggesting)?
     private let adamWTagSuggester: (any AppPersonalTagLibrarySuggesting)?
+    private let standardModelSuggestions: LocalModelSuggestionRuntime?
     private let localModelSuggestions: LocalModelSuggestionRuntime?
     private let sampleSuggestionLimit: @Sendable () -> Int
     private let tagSuggestionMinimumScore:
@@ -197,6 +198,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
         centroidTagSuggester: (any AppPersonalTagLibrarySuggesting)? = nil,
         adamWTagSuggester: (any AppPersonalTagLibrarySuggesting)? = nil,
         localModelSuggestions: LocalModelSuggestionRuntime? = nil,
+        standardModelSuggestions: LocalModelSuggestionRuntime? = nil,
         sampleSuggestionLimit: @escaping @Sendable () -> Int = {
             AppPersonalSampleSuggestionLimits.defaultSampleCount
         },
@@ -214,6 +216,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
         self.centroidTagSuggester = centroidTagSuggester
         self.adamWTagSuggester = adamWTagSuggester
         self.localModelSuggestions = localModelSuggestions
+        self.standardModelSuggestions = standardModelSuggestions ?? localModelSuggestions
         self.sampleSuggestionLimit = sampleSuggestionLimit
         self.tagSuggestionMinimumScore = tagSuggestionMinimumScore
         self.trainingActivityStore = trainingActivityStore
@@ -283,7 +286,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
     private func generateAssetLocalSuggestions(
         _ command: AssetLocalSuggestionCommand
     ) async throws -> AssetLocalSuggestionSnapshot {
-        guard let runtime = localModelSuggestions else {
+        guard let runtime = command.track == .standard ? standardModelSuggestions : localModelSuggestions else {
             return assetLocalSuggestionSnapshot(command, state: .serviceUnavailable)
         }
 
@@ -304,7 +307,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
                 guard case let .available(capability) = availability else {
                     return assetLocalSuggestionSnapshot(command, state: .serviceUnavailable)
                 }
-                let package = try Self.approvedStandardPackage(for: capability)
+                let package = try StandardOntologyCatalog.approvedPackage(for: capability)
                 try catalog.installStandardOntologyPackage(package)
                 imageData = try await catalog.loadPreview(assetID: command.assetID)
                 suggestions = try await runtime.client.suggestions(
@@ -436,7 +439,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
         return LibrarySuggestionWorkspaceSnapshot(
             mediaKind: mediaKind,
             service: librarySuggestionService,
-            standardAvailable: localModelSuggestions != nil,
+            standardAvailable: standardModelSuggestions != nil,
             personalMode: {
                 if mediaKind == .image, localModelSuggestions != nil { return .fullLibrary }
                 if sampleSuggester != nil, embeddingCache != nil { return .sample }
@@ -467,7 +470,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
                 replayed: true
             )
         }
-        guard (command.mediaKind == .image || command.track == .standard), let runtime = localModelSuggestions else {
+        guard (command.mediaKind == .image || command.track == .standard), let runtime = command.track == .standard ? standardModelSuggestions : localModelSuggestions else {
             throw TrainingCommandError.unavailable
         }
         let sourceIDs = try validatedLibrarySuggestionSourceIDs(command.sourceIDs)
@@ -490,7 +493,7 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
                 guard case let .available(capability) = availability else {
                     throw TrainingCommandError.unavailable
                 }
-                let package = try Self.approvedStandardPackage(for: capability)
+                let package = try StandardOntologyCatalog.approvedPackage(for: capability)
                 try catalog.installStandardOntologyPackage(package)
                 jobID = try review.enqueueStandardLibrarySuggestions(
                     mediaKind: command.mediaKind,
@@ -691,27 +694,6 @@ actor RemoteTrainingCommandService: RemoteTrainingCommandPort {
         }
     }
 
-    private static func approvedStandardPackage(
-        for capability: StandardModelSuggestionCapability
-    ) throws -> StandardOntologyPackageInput {
-        let package = StandardOntologyCatalog.bundledSceneFixture
-        guard capability.target.standardPackID == package.standardPackID,
-              capability.target.standardPackRevision == package.standardPackRevision,
-              capability.manifestSHA256 == package.manifestSHA256,
-              capability.ontologyID == package.ontologyID,
-              capability.ontologyRevision == package.ontologyRevision,
-              capability.provider == package.provider,
-              capability.modelID == package.modelID,
-              capability.modelRevision == package.modelRevision,
-              capability.preprocessingRevision == package.preprocessingRevision,
-              capability.mappingRevision == package.mappingRevision,
-              capability.policyRevision == package.policyRevision,
-              capability.weightsSHA256 == package.weightsSHA256
-        else {
-            throw LocalModelSuggestionClientError.identityMismatch
-        }
-        return package
-    }
 
     private static func isLowercaseSHA256(_ value: String) -> Bool {
         value.count == 64 && value.allSatisfy {

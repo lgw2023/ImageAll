@@ -53,6 +53,28 @@ final class CompositionRootTests: XCTestCase {
         ])
     }
 
+    func testBundledSceneCapabilityRequiresOptInAndAnIntactApprovedManifest() async throws {
+        let contents = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        let url = contents.appendingPathComponent("Resources/TinyCLIPScenes")
+        let disabled = AppSceneSuggestionClient(directory: url, isEnabled: { false })
+        let unavailable = try await disabled.standardCapability()
+        XCTAssertEqual(unavailable, .unavailable)
+        let client = AppSceneSuggestionClient(directory: url, isEnabled: { true })
+        let capability = try await client.standardCapability()
+        XCTAssertEqual(capability, .available(StandardOntologyCatalog.tinyCLIPScenes.capability))
+
+        let altered = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: altered, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: altered) }
+        try Data("{}".utf8).write(to: altered.appendingPathComponent("manifest.json"))
+        do {
+            _ = try await AppSceneSuggestionClient(directory: altered, isEnabled: { true }).standardCapability()
+            XCTFail("An altered manifest must fail capability discovery")
+        } catch let error as LocalModelSuggestionClientError {
+            XCTAssertEqual(error, .identityMismatch)
+        }
+    }
+
     func testProductionCompositionRootDoesNotCreateLoopbackRuntime() {
         XCTAssertNil(
             CompositionRoot.makeLocalModelSuggestionRuntime()

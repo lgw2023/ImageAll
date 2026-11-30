@@ -309,6 +309,9 @@ struct CompositionRoot {
         }
         let localModelSuggestions: LocalModelSuggestionRuntime?
         localModelSuggestions = makeLocalModelSuggestionRuntime()
+        let standardModelSuggestions = Bundle.main.url(forResource: "TinyCLIPScenes", withExtension: nil).map {
+            LocalModelSuggestionRuntime(client: AppSceneSuggestionClient(directory: $0), catalogScopeID: catalogScopeID ?? "")
+        }
         var jobHandlers: [any JobHandler] = [
             handler,
             photosHandler,
@@ -329,14 +332,17 @@ struct CompositionRoot {
                     )
                 )
             )
+        }
+        if let standardModelSuggestions {
             jobHandlers.append(
                 StandardLibrarySuggestionsHandler(
                     dependencies: StandardLibrarySuggestionsHandlerDependencies(
                         database: runtime.database,
                         queue: runtime.jobQueue,
                         images: assetImages,
-                        client: localModelSuggestions.client,
-                        clock: clock
+                        client: standardModelSuggestions.client,
+                        clock: clock,
+                        requiredCapability: StandardOntologyCatalog.tinyCLIPScenes.capability
                     )
                 )
             )
@@ -380,7 +386,7 @@ struct CompositionRoot {
             tags: GRDBTagCatalogRepository(database: runtime.database),
             clock: clock,
             personalLibrarySuggestionsEnabled: personalLibrarySuggestionsEnabled,
-            standardLibrarySuggestionsEnabled: localModelSuggestions != nil,
+            standardLibrarySuggestionsEnabled: standardModelSuggestions != nil,
             personalModelRebuildEnabled: localModelSuggestions != nil
         )
         let service = ProductionLibraryWorkspaceService(
@@ -431,6 +437,7 @@ struct CompositionRoot {
             centroidTagSuggester: appPersonalTagLibrarySuggester,
             adamWTagSuggester: appPersonalAdamWTagLibrarySuggester,
             localModelSuggestions: localModelSuggestions,
+            standardModelSuggestions: standardModelSuggestions,
             tagSuggestionMinimumScore: { tagID, method in
                 let thresholdMethod: SuggestionScoreThresholdMethod = switch method {
                 case .personalCentroid: .personalCentroid
@@ -537,6 +544,7 @@ struct CompositionRoot {
             photosLibraryMutation: photosMutation,
             librarySlimmingThresholds: slimmingThresholdStore,
             localModelSuggestions: localModelSuggestions,
+            standardModelSuggestions: standardModelSuggestions,
             appPersonalModelRebuilder: appPersonalModelRebuilder,
             appPersonalAdamWModelRebuilder: appPersonalAdamWModelRebuilder,
             selectedAssetEmbeddingCache: selectedAssetEmbeddingCache,

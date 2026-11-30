@@ -1,0 +1,825 @@
+{
+  "entries": [
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/airfield"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/alley"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/amphitheater"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/amusement_park"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/apartment_building/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/aqueduct"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/arch"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/army_base"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/a/athletic_field/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/badlands"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/balcony/exterior"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/balcony/interior"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/bamboo_forest"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/barn"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/barndoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/baseball_field"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/bazaar/outdoor"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/b/beach"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/beach_house"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/beer_garden"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/boardwalk"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/boat_deck"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/boathouse"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/botanical_garden"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/bridge"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/building_facade"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/bullring"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/b/butte"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/cabin/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/campsite"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/campus"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/c/canal/natural"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/c/canal/urban"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/canyon"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/carrousel"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/castle"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/cemetery"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/chalet"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/church/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/cliff"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/c/coast"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/construction_site"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/corn_field"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/corral"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/cottage"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/courthouse"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/courtyard"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/c/creek"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/crevasse"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/c/crosswalk"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/d/dam"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/d/desert/sand"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/d/desert/vegetation"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/d/desert_road"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/d/diner/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/d/doorway/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/d/downtown"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/d/driveway"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/e/embassy"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/e/excavation"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/farm"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/field/cultivated"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/field/wild"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/field_road"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/fire_escape"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/fire_station"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/f/fishpond"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/football_field"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/forest/broadleaf"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/forest_path"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/forest_road"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/formal_garden"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/f/fountain"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/garage/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/gas_station"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/gazebo/exterior"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/general_store/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/glacier"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/golf_course"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/greenhouse/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/g/grotto"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/hangar/outdoor"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/h/harbor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/hayfield"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/heliport"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/highway"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/hospital"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/h/hot_spring"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/hotel/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/house"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/h/hunting_lodge/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/ice_floe"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/ice_shelf"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/ice_skating_rink/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/iceberg"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/igloo"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/industrial_area"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/inn/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/i/islet"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/j/japanese_garden"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/j/junkyard"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/k/kasbah"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/k/kennel/outdoor"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/l/lagoon"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/l/lake/natural"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/l/landfill"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/l/landing_deck"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/l/lawn"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/l/library/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/l/lighthouse"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/l/loading_dock"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/l/lock_chamber"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/mansion"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/manufactured_home"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/market/outdoor"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/m/marsh"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/mausoleum"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/medina"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/m/moat/water"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/mosque/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/motel"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/mountain"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/mountain_path"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/mountain_snowy"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/m/museum/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/o/oast_house"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/o/ocean"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/o/office_building"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/o/oilrig"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/o/orchard"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/pagoda"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/palace"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/park"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/parking_garage/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/parking_lot"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/pasture"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/patio"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/pavilion"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/phone_booth"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/picnic_area"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/p/pier"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/playground"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/plaza"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/p/pond"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/porch"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/p/promenade"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/racecourse"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/raceway"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/raft"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/railroad_track"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/rainforest"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/residential_neighborhood"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/restaurant_patio"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/rice_paddy"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/r/river"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/rock_arch"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/roof_garden"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/rope_bridge"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/ruin"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/r/runway"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/sandbox"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/schoolhouse"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/shed"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/shopfront"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/ski_resort"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/ski_slope"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/sky"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/skyscraper"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/slum"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/snowfield"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/soccer_field"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/stadium/baseball"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/stadium/football"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/stadium/soccer"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/stage/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/street"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/s/swamp"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/s/swimming_hole"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/s/swimming_pool/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/s/synagogue/outdoor"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/t/temple/asia"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/t/topiary_garden"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/t/tower"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/t/tree_farm"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/t/tree_house"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/t/trench"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/t/tundra"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/u/underwater/ocean_deep"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/v/valley"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/v/vegetable_garden"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/v/viaduct"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/v/village"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/v/vineyard"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/v/volcano"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/v/volleyball_court/outdoor"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/w/water_park"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/w/water_tower"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/w/waterfall"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/w/watering_hole"
+    },
+    {
+      "concept_id": "scene.water",
+      "provider_label": "/w/wave"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/w/wheat_field"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/w/wind_farm"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/w/windmill"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/y/yard"
+    },
+    {
+      "concept_id": "scene.outdoor",
+      "provider_label": "/z/zen_garden"
+    }
+  ],
+  "mapping_revision": "scene-map-v1"
+}

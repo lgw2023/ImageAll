@@ -367,6 +367,20 @@ final class OpenMontageSettingsModel: ObservableObject {
     }
 }
 
+struct StandardSceneSettingsSection: View {
+    @AppStorage(AppSceneSuggestionClient.preferenceKey, store: AppSceneSuggestionClient.preferences) private var sceneSuggestionsEnabled = false
+
+    var body: some View {
+        Section("标准场景标签") {
+            Toggle("启用户外和水域建议", isOn: $sceneSuggestionsEnabled)
+                .accessibilityIdentifier("standardScenePackageToggle")
+            Text("在照片检查器中生成建议，再到审核队列确认或拒绝。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct AppModelSettingsView: View {
     @ObservedObject var model: AppModelSettingsModel
     @ObservedObject var idlePrewarmSettings: IdleThumbnailPrewarmSettingsModel
@@ -416,6 +430,7 @@ struct AppModelSettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                StandardSceneSettingsSection()
                 Section("性能") {
                     Toggle(
                         "空闲时后台预热缓存",

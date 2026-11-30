@@ -2906,6 +2906,7 @@ struct InspectorSuggestionSection: View {
 }
 
 struct InspectorLocalModelSuggestionSection: View {
+    @AppStorage(AppSceneSuggestionClient.preferenceKey, store: AppSceneSuggestionClient.preferences) private var scenesEnabled = false
     @ObservedObject var model: LibraryWorkspaceModel
 
     var body: some View {
@@ -2915,8 +2916,12 @@ struct InspectorLocalModelSuggestionSection: View {
         case .ready:
             container {
                 HStack {
-                    standardRequestButton("标准场景")
-                    personalRequestButton("个人标签")
+                    if model.usesBundledStandardScenePackage && !scenesEnabled {
+                        Text("在设置中启用户外和水域建议。").foregroundStyle(.secondary)
+                    } else {
+                        standardRequestButton("标准场景")
+                    }
+                    if model.supportsLegacyPersonalPreview { personalRequestButton("个人标签") }
                 }
             }
         case .loading:

@@ -951,6 +951,7 @@ struct StandardLibrarySuggestionsHandlerDependencies: Sendable {
     let images: any StandardLibrarySuggestionImageLoading
     let client: any LocalModelSuggestionClient
     let clock: any JobClock
+    var requiredCapability: StandardModelSuggestionCapability?
     var publishFailureInjector: (@Sendable () throws -> Void)?
 }
 
@@ -1198,6 +1199,7 @@ private extension StandardLibrarySuggestionsHandler {
             return .skipped
         }
 
+        try await confirmProductionCapability(for: payload.target)
         let imageData: Data
         do {
             imageData = try await dependencies.images.loadStandardSuggestionPreview(assetID: assetID)
@@ -1213,12 +1215,25 @@ private extension StandardLibrarySuggestionsHandler {
                 requestID: UUID().uuidString.lowercased(),
                 target: .standard(payload.target)
             )
+            try await confirmProductionCapability(for: payload.target)
             return .predictions(
                 contentRevision: context.contentRevision,
                 suggestions: suggestions
             )
+        } catch let error as ModelFailure {
+            throw error
         } catch {
             throw classify(error)
+        }
+    }
+
+    private func confirmProductionCapability(for target: StandardModelSuggestionTarget) async throws {
+        guard let required = dependencies.requiredCapability else { return }
+        guard target == required.target else { throw ModelFailure.mismatch }
+        switch try await dependencies.client.standardCapability() {
+        case .unavailable: throw ModelFailure.serviceUnavailable
+        case let .available(current):
+            guard current == required else { throw ModelFailure.mismatch }
         }
     }
 
