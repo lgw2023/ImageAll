@@ -6982,6 +6982,16 @@ final class LibraryWorkspaceModel: ObservableObject {
         idleThumbnailPrewarmController?.noteUserInteraction()
     }
 
+    func interruptedImports(sourceID: UUID) async throws -> [InterruptedFolderImport] {
+        let service = service
+        return try await Self.offMain { try service.interruptedImports(sourceID: sourceID) }
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) async throws {
+        let service = service
+        try await Self.offMain { try service.cleanInterruptedImport(sourceID: sourceID, batchID: batchID) }
+    }
+
     func importMedia(sourceID: UUID, inputs: [URL]) async throws -> String {
         guard !isBusy else { throw FolderMediaImportError.changed }
         isImportingMedia = true

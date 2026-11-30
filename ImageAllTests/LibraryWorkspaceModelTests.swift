@@ -32,7 +32,21 @@ final class LibraryWorkspaceModelTests: XCTestCase {
     func testInteractiveSourceImportWhenRequested() async throws {
         guard let path = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_SOURCE_IMPORT"] else { throw XCTSkip("Opt-in synthetic source import") }
         let evidence = URL(fileURLWithPath: path)
-        let fixture = try SourceImportUIFixture(root: evidence)
+        let mode = ProcessInfo.processInfo.environment["IMAGEALL_IMPORT_RECOVERY_PHASE"]
+        let sourceRecord = evidence.appendingPathComponent("synthetic-source-id")
+        let restoredID = mode == "reopen" ? try XCTUnwrap(UUID(uuidString: String(contentsOf: sourceRecord, encoding: .utf8))) : nil
+        let fixture = try SourceImportUIFixture(root: evidence, reopening: restoredID)
+        if mode == "copy" {
+            try fixture.sourceID.uuidString.write(to: sourceRecord, atomically: true, encoding: .utf8)
+            let file = evidence.appendingPathComponent("interrupt.mov")
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+            let input = try FileHandle(forWritingTo: file)
+            try input.truncate(atOffset: 512 * 1024 * 1024)
+            try input.close()
+            _ = try fixture.importer.importMedia(sourceID: fixture.sourceID, inputs: [file])
+            XCTFail("Driver must interrupt the synthetic copy")
+            return
+        }
         let initial = try fixture.page().items
         XCTAssertEqual(initial.count, 1)
         let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "可丢弃导入验收", state: .active)
@@ -62,6 +76,13 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(200))
         }
         let items = try fixture.page().items
+        if mode == "reopen" {
+            XCTAssertEqual(items.map(\.assetID), initial.map(\.assetID))
+            XCTAssertEqual(try Data(contentsOf: fixture.target.appendingPathComponent("existing.png")), fixture.existingBytes)
+            XCTAssertTrue(try fixture.importer.interruptedImports(sourceID: fixture.sourceID).isEmpty)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: evidence.appendingPathComponent("interrupt.mov").path))
+            return
+        }
         XCTAssertEqual(items.count, 3)
         XCTAssertEqual(model.items.count, 3)
         XCTAssertEqual(Set(items.map(\.sourceID)), [fixture.sourceID])
@@ -18093,6 +18114,15 @@ private final class RecordingContextualTagFeedPort: ContextualTagFeedPort, @unch
 
 final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendable {
     var sourceImportFixture: SourceImportUIFixture?
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
+        try sourceImportFixture?.importer.interruptedImports(sourceID: sourceID) ?? []
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws {
+        guard let fixture = sourceImportFixture else { throw FolderMediaImportError.invalidInput }
+        try fixture.importer.cleanInterruptedImport(sourceID: sourceID, batchID: batchID)
+    }
+
     func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
         guard let fixture = sourceImportFixture else { throw FolderMediaImportError.invalidInput }
         return try fixture.importer.importMedia(sourceID: sourceID, inputs: inputs)
@@ -20642,7 +20672,7 @@ private struct GallerySyntheticVideoProvider: LibraryVideoPlaybackProviding {
 
 
 final class SourceImportUIFixture: @unchecked Sendable {
-    let sourceID = UUID()
+    let sourceID: UUID
     let database: CatalogDatabase
     let queue: GRDBJobQueue
     let coordinator: JobExecutionCoordinator
@@ -20651,11 +20681,14 @@ final class SourceImportUIFixture: @unchecked Sendable {
     let target: URL
     let existingBytes: Data
 
-    init(root: URL) throws {
+    init(root: URL, reopening id: UUID? = nil) throws {
+        sourceID = id ?? UUID()
         target = root.appendingPathComponent("Target")
         let input = root.appendingPathComponent("Input")
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
-        try FileManager.default.createDirectory(at: input.appendingPathComponent("Nested"), withIntermediateDirectories: true)
+        if id == nil {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            try FileManager.default.createDirectory(at: input.appendingPathComponent("Nested"), withIntermediateDirectories: true)
+        }
         func png(_ red: UInt8, _ green: UInt8, _ blue: UInt8) -> Data {
             let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 320, pixelsHigh: 240,
                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -20666,15 +20699,19 @@ final class SourceImportUIFixture: @unchecked Sendable {
             return rep.representation(using: .png, properties: [:])!
         }
         existingBytes = png(50, 100, 220)
-        try existingBytes.write(to: target.appendingPathComponent("existing.png"))
-        try png(220, 80, 50).write(to: input.appendingPathComponent("red.png"))
-        try png(50, 180, 90).write(to: input.appendingPathComponent("Nested/green.png"))
+        if id == nil {
+            try existingBytes.write(to: target.appendingPathComponent("existing.png"))
+            try png(220, 80, 50).write(to: input.appendingPathComponent("red.png"))
+            try png(50, 180, 90).write(to: input.appendingPathComponent("Nested/green.png"))
+        }
         database = try CatalogDatabase.open(at: root.appendingPathComponent("catalog.sqlite"))
         let bookmark = Data("synthetic-source-only".utf8)
         let bookmarks = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: target])
         let repository = GRDBFolderSourceAuthorizationRepository(database: database)
-        try repository.connectFolder(sourceID: sourceID, displayName: "可丢弃导入验收", bookmark: bookmark,
-            mutationBookmark: bookmark, jobID: UUID(), nowMs: FolderReconcileTestSupport.baseTimeMs)
+        if id == nil {
+            try repository.connectFolder(sourceID: sourceID, displayName: "可丢弃导入验收", bookmark: bookmark,
+                mutationBookmark: bookmark, jobID: UUID(), nowMs: FolderReconcileTestSupport.baseTimeMs)
+        }
         queue = FolderReconcileTestSupport.makeQueue(database: database)
         let access = FolderReconcileTestSupport.makeSourceAccess(database: database, bookmarkPort: bookmarks)
         coordinator = FolderReconcileTestSupport.makeCoordinator(queue: queue, handler: FolderReconcileHandler(rootAccess: access))

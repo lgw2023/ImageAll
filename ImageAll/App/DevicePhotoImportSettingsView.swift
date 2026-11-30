@@ -268,6 +268,66 @@ struct SourceMediaImportSheet: View {
     @State private var message: String?
     @State private var completed = false
 
+    @State private var interrupted: [InterruptedFolderImport] = []
+    @State private var cleaning = false
+    @State private var pendingCleanup: InterruptedFolderImport?
+    @State private var recoveryError: String?
+
+    private func refreshInterrupted() async {
+        do {
+            let batches = try await model.interruptedImports(sourceID: source.id)
+            try Task.checkCancellation()
+            interrupted = batches
+            recoveryError = nil
+        } catch is CancellationError {
+        } catch {
+            interrupted = []
+            recoveryError = "无法检查中断导入，请确认来源已连接并有写入授权。"
+        }
+    }
+
+    private var recoverySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let recoveryError { Text(recoveryError) }
+            if !interrupted.isEmpty {
+                Text("上次导入中断").font(.headline)
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        ForEach(interrupted) { batch in
+                            HStack {
+                                Text("未发布批次 " + batch.id.uuidString.prefix(8))
+                                Text(ByteCountFormatter.string(fromByteCount: batch.allocatedBytes, countStyle: .file))
+                                Spacer()
+                                Button("清理暂存…") { pendingCleanup = batch }
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 100)
+            }
+            if recoveryError != nil || !interrupted.isEmpty {
+                Button("重新检查") { Task { await refreshInterrupted() } }
+            }
+        }
+        .disabled(running)
+        .task(id: source.id) { await refreshInterrupted() }
+        .alert(item: $pendingCleanup) { batch in
+            Alert(title: Text("清理此未发布批次？"),
+                  message: Text("将移除该批次的暂存副本，保留原输入和已导入的媒体。"),
+                  primaryButton: .destructive(Text("确认清理")) {
+                      cleaning = true
+                      running = true
+                      Task {
+                          defer { running = false; cleaning = false }
+                          do {
+                              try await model.cleanInterruptedImport(sourceID: source.id, batchID: batch.id)
+                              message = "已清理中断的导入批次。"
+                          } catch { message = "清理未完成，请重新检查来源与批次状态。" }
+                          await refreshInterrupted()
+                      }
+                  }, secondaryButton: .cancel(Text("取消")))
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(source.isPhoneImport ? "从此 iPhone 继续导入" : "添加媒体到“\(source.displayName)”")
@@ -277,6 +337,7 @@ struct SourceMediaImportSheet: View {
                 SourcePhoneImportStatusView(sourceID: source.id)
             } else {
                 Text("选择照片、视频或文件夹。复制到此来源的新批次子文件夹，保留目录层级，原文件与既有文件不变。")
+                recoverySection
                 Button("选择文件或文件夹…") {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = true; panel.canChooseDirectories = true
@@ -289,7 +350,7 @@ struct SourceMediaImportSheet: View {
                     Text("已选择 \(inputs.count) 项")
                     ScrollView { VStack(alignment: .leading) { ForEach(inputs, id: \.self) { Text($0.path).font(.caption).textSelection(.enabled) } } }.frame(maxHeight: 130)
                 }
-                if running { ProgressView("正在复制并核验；完成后自动更新来源…") }
+                if running { ProgressView(cleaning ? "正在清理中断的暂存…" : "正在复制并核验；完成后自动更新来源…") }
                 if let message { Text(message).textSelection(.enabled) }
                 Button("复制并加入此来源") {
                     running = true; message = nil

@@ -3496,17 +3496,48 @@ private extension Array {
 
 
 extension ProductionLibraryWorkspaceService {
-    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
-        try FolderSourceMediaImportService(sourceRepository: sourceRepository,
-            bookmarkPort: FoundationSecurityScopedBookmarkAdapter()).importMedia(sourceID: sourceID, inputs: inputs)
+    private var folderImport: FolderSourceMediaImportService {
+        .init(sourceRepository: sourceRepository, bookmarkPort: FoundationSecurityScopedBookmarkAdapter())
     }
+
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        try folderImport.importMedia(sourceID: sourceID, inputs: inputs)
+    }
+
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
+        try folderImport.interruptedImports(sourceID: sourceID)
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws {
+        try folderImport.cleanInterruptedImport(sourceID: sourceID, batchID: batchID)
+    }
+
 }
 
 struct FolderSourceMediaImportService {
     let sourceRepository: GRDBFolderSourceAuthorizationRepository
     let bookmarkPort: any SecurityScopedBookmarkPort
 
+    private var journalDirectory: URL {
+        URL(fileURLWithPath: sourceRepository.database.pool.path).deletingLastPathComponent()
+            .appendingPathComponent("FolderImportReceipts", isDirectory: true)
+    }
+
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
+        try withRoot(sourceID: sourceID) { root, journal in try journal.interrupted(root: root) }
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws {
+        try withRoot(sourceID: sourceID) { root, journal in try journal.clean(root: root, id: batchID) }
+    }
+
     func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        try withRoot(sourceID: sourceID) { root, journal in
+            try FolderMediaImporter.run(inputs: inputs, root: root, journal: journal)
+        }
+    }
+
+    private func withRoot<T>(sourceID: UUID, perform: (URL, FolderImportJournal) throws -> T) throws -> T {
         guard case let .folder(source) = try sourceRepository.lookupSource(id: sourceID),
               source.state == .active, !(try sourceRepository.isManagedPhoneSource(sourceID)) else {
             throw FolderMediaImportError.invalidInput
@@ -3515,7 +3546,7 @@ struct FolderSourceMediaImportService {
         return try access.withReadableSourceRoot(sourceID: sourceID) { readable in
             try access.withWritableSourceRoot(sourceID: sourceID) { writable in
                 guard readable.standardizedFileURL.resolvingSymlinksInPath() == writable.standardizedFileURL.resolvingSymlinksInPath() else { throw FolderMediaImportError.changed }
-                return try FolderMediaImporter.run(inputs: inputs, root: writable)
+                return try perform(writable, FolderImportJournal(directory: journalDirectory, sourceID: sourceID))
             }
         }
     }

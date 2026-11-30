@@ -21,7 +21,7 @@ enum FolderMediaImportError: LocalizedError {
 
 /// Copies into a hidden, uniquely owned batch; only a verified complete batch is published.
 struct FolderMediaImporter {
-    static func run(inputs: [URL], root: URL) throws -> FolderMediaImportResult {
+    static func run(inputs: [URL], root: URL, journal: FolderImportJournal) throws -> FolderMediaImportResult {
         let fm = FileManager.default
         try validate(root)
         let root = try canonical(root)
@@ -32,41 +32,35 @@ struct FolderMediaImporter {
             guard !contains(root, input), !contains(input, root) else { throw FolderMediaImportError.overlap }
             if !selected.contains(where: { contains($0, input) }) { selected.append(input) }
         }
-        let token = UUID().uuidString
-        let staging = root.appendingPathComponent(".imageall-import-" + token)
-        let destination = root.appendingPathComponent("导入-" + token)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
-        var published = false
-        defer { if !published { try? fm.removeItem(at: staging) } }
-        var count = 0
-        for (index, input) in selected.enumerated() {
-            let values = try input.resourceValues(forKeys: [.isDirectoryKey])
-            let prefix = "\(index + 1)-" + input.lastPathComponent
-            if values.isDirectory == true {
-                var enumerationError: Error?
-                guard let enumerator = fm.enumerator(at: input, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey], options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, error in enumerationError = error; return false }) else { throw FolderMediaImportError.invalidInput }
-                for case let file as URL in enumerator {
-                    let info = try file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isAliasFileKey])
-                    if info.isSymbolicLink == true || info.isAliasFile == true || info.isPackage == true || file.pathExtension.lowercased() == "photoslibrary" {
-                        if info.isDirectory == true { enumerator.skipDescendants() }
-                        continue
+        return try journal.publish(root: root) { staging in
+            var count = 0
+            for (index, input) in selected.enumerated() {
+                let values = try input.resourceValues(forKeys: [.isDirectoryKey])
+                let prefix = "\(index + 1)-" + input.lastPathComponent
+                if values.isDirectory == true {
+                    var enumerationError: Error?
+                    guard let enumerator = fm.enumerator(at: input, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey], options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, error in enumerationError = error; return false }) else { throw FolderMediaImportError.invalidInput }
+                    for case let file as URL in enumerator {
+                        let info = try file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isAliasFileKey])
+                        if info.isSymbolicLink == true || info.isAliasFile == true || info.isPackage == true || file.pathExtension.lowercased() == "photoslibrary" {
+                            if info.isDirectory == true { enumerator.skipDescendants() }
+                            continue
+                        }
+                        if info.isDirectory == true { continue }
+                        if ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(file.lastPathComponent) { continue }
+                        let relative = file.pathComponents.dropFirst(input.pathComponents.count).joined(separator: "/")
+                        try copy(file, to: staging.appendingPathComponent(prefix).appendingPathComponent(relative))
+                        count += 1
                     }
-                    if info.isDirectory == true { continue }
-                    if ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(file.lastPathComponent) { continue }
-                    let relative = file.pathComponents.dropFirst(input.pathComponents.count).joined(separator: "/")
-                    try copy(file, to: staging.appendingPathComponent(prefix).appendingPathComponent(relative))
-                    count += 1
+                    if let enumerationError { throw enumerationError }
+                } else if !ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(input.lastPathComponent) {
+                    try copy(input, to: staging.appendingPathComponent(prefix)); count += 1
                 }
-                if let enumerationError { throw enumerationError }
-            } else if !ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(input.lastPathComponent) {
-                try copy(input, to: staging.appendingPathComponent(prefix)); count += 1
             }
+            guard count > 0 else { throw FolderMediaImportError.empty }
+            try validate(root)
+            return count
         }
-        guard count > 0 else { throw FolderMediaImportError.empty }
-        try validate(root)
-        try fm.moveItem(at: staging, to: destination)
-        published = true
-        return .init(count: count, directory: destination)
     }
 
     private static func canonical(_ url: URL) throws -> URL {

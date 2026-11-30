@@ -21,7 +21,7 @@ iPhone 入口打开来源内的连接与任务界面，按 install/epoch 过滤�
 复现合成检查（仓库根目录执行）：
 
 ```sh
-swiftc ImageAll/Infrastructure/Media/ApprovedSourceMediaTypes.swift ImageAll/Infrastructure/Import/FolderMediaImport.swift scripts/source-import/FolderMediaImportChecks.swift -o /tmp/imageall-import-checks
+swiftc ImageAll/Infrastructure/Media/ApprovedSourceMediaTypes.swift ImageAll/Infrastructure/Import/FolderMediaImport.swift ImageAll/Infrastructure/Import/FolderImportJournal.swift scripts/source-import/FolderMediaImportChecks.swift -o /tmp/imageall-import-checks
 /tmp/imageall-import-checks
 ```
 
@@ -44,3 +44,15 @@ swiftc ImageAll/Infrastructure/Media/ApprovedSourceMediaTypes.swift ImageAll/Inf
 上一节“可丢弃来源网格可见”门禁已关闭。下一步建议在自然新增手机批次中验收来源内 iPhone 面板：保存位置一致、仅显示该来源的任务、完成后新增项仍在原来源；真实外盘授权/断卷另行验收，不为界面验证重复导入已有媒体。
 
 收尾：当前日常 Xcode Debug 产物已重新构建并通过严格签名验证；未启动生产 App。对应 `daily-build.log` 保存在本轮证据目录。
+
+## 2026-11-30 普通来源中断恢复
+
+普通来源的「添加媒体」弹窗在打开时检查本地目录库旁的回执。复制前创建独占锁定的回执，写入版本、sourceID、随机批次、卷 UUID，以及来源根目录、暂存外层与媒体子目录的文件号和创建时间，再同步回执。只有媒体子目录通过同卷排他 rename 发布。进程退出释放文件锁，发布前后的目录身份和位置可独立核对。旧前缀目录没有本地回执，保持原样。
+
+重新打开时仍通过原来源读写书签及 active/非手机来源校验。锁定中的批次跳过，清理重新取得非阻塞独占锁并核对身份。界面按批次列出实际分配字节，用户确认后通过目录描述符处理该批媒体；目录遍历不跟随链接、不跨卷。已发布状态只允许回收空的已知暂存外层与本地回执。卷 UUID 或目录身份无法匹配时保留现场；磁盘离线时可重新连接再检查。空间为文件系统报告的分配量，APFS 快照可能延迟全卷可用空间变化。
+
+普通失败延续原有回滚，清理失败保留回执供重试。外层与回执初始化过程中被强退，可能留下不具备完整身份的空目录；写入任何媒体前必须先同步完整回执。
+
+在不提供持久文件号的卷上（已实测 exFAT），额外绑定卷内来源相对路径与目录创建时间，并将本地随机凭据写入暂存媒体目录。清理前逐字节复核凭据，清理时最后移除。正常发布会移除该小文件，若在 rename 和移除凭据之间强退，已发布目录仍受保护。文件系统可能联动删除 AppleDouble 条目，遍历允许本轮删除后条目已经消失。
+
+排他 rename 不可用的 exFAT 卷先用 mkdir 独占预留空的最终目录，再用普通 rename 原子替换自己的空预留目录。若恰在两者之间退出，仍可确认清理尚在隐藏目录中的媒体。恢复只操作已证实的隐藏目录，最终位置的空目录可能保留；其中的文件或目录不会被递归清理。
