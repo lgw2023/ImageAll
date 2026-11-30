@@ -12990,7 +12990,121 @@ private struct LibrarySourceFolderSearchControls: View {
     }
 }
 
-/// Keep the palette shortcut attached to its window even when the toolbar overflows.
+/// Toggling the transient window does not invalidate the gallery behind it.
+@MainActor
+private final class LibraryCommandPresenter: NSObject, NSPopoverDelegate {
+    private let popover = NSPopover()
+    final class Anchor: NSView {
+        var makeContent: (() -> NSViewController)?
+    }
+    weak var anchor: Anchor?
+    var isPresented: Bool { popover.isShown }
+
+    override init() {
+        super.init()
+        popover.animates = false
+        popover.behavior = .transient
+        popover.delegate = self
+    }
+
+    func toggle() {
+        if isPresented { close(); return }
+        guard let anchor, anchor.window != nil, let host = anchor.makeContent?() else { return }
+        popover.contentViewController = host
+        popover.contentSize = NSSize(width: 460, height: 500)
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    }
+
+    func close() { popover.close() }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
+    }
+}
+
+private struct LibraryCommandAnchor<Content: View>: NSViewRepresentable {
+    let presenter: LibraryCommandPresenter
+    @ViewBuilder let content: () -> Content
+
+    func makeNSView(context: Context) -> LibraryCommandPresenter.Anchor { .init() }
+    func updateNSView(_ anchor: LibraryCommandPresenter.Anchor, context: Context) {
+        presenter.anchor = anchor
+        anchor.makeContent = { [content] in
+            let host = NSHostingController(rootView: content())
+            host.sizingOptions = []
+            return host
+        }
+    }
+
+    func makeCoordinator() -> LibraryCommandPresenter { presenter }
+
+    static func dismantleNSView(_ anchor: LibraryCommandPresenter.Anchor, coordinator: LibraryCommandPresenter) {
+        anchor.makeContent = nil
+        if coordinator.anchor === anchor {
+            coordinator.close()
+            coordinator.anchor = nil
+        }
+    }
+}
+
+private struct LibraryCommandList: View {
+    @ObservedObject var model: LibraryWorkspaceModel
+    let layoutState: LibraryWorkspaceLayoutState
+    let execute: (LibraryWorkspaceCommand) -> Void
+    let dismiss: () -> Void
+    @State private var commandSearchText = ""
+    @FocusState private var commandSearchFieldFocused: Bool
+
+    var body: some View {
+        let commands = model.workspaceCommands(matching: commandSearchText, layout: layoutState)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("命令")
+                .font(.headline)
+            TextField("搜索命令", text: $commandSearchText)
+                .textFieldStyle(.roundedBorder)
+                .focused($commandSearchFieldFocused)
+                .onSubmit {
+                    if let command = commands.first(where: \.isEnabled) {
+                        execute(command.command)
+                    }
+                }
+
+            if commands.isEmpty {
+                ContentUnavailableView.search(text: commandSearchText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(commands) { item in
+                    Button {
+                        execute(item.command)
+                    } label: {
+                        Label(item.title, systemImage: item.systemImage)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!item.isEnabled)
+                    .help(item.title)
+                }
+                .listStyle(.inset)
+            }
+        }
+        .padding()
+        .frame(width: 460, height: 500)
+        .accessibilityIdentifier("libraryCommandPalette")
+        .background {
+            LibraryCommandShortcut { dismiss() }
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
+        .onAppear {
+            commandSearchFieldFocused = true
+        }
+        .onExitCommand {
+            dismiss()
+        }
+    }
+}
+
 private struct LibraryCommandShortcut: NSViewRepresentable {
     let toggle: () -> Void
 
@@ -13650,9 +13764,8 @@ struct LibraryWorkspaceView: View {
     @State private var showJobActivityPanel = false
     @State private var showSelectedAssetDeleteConfirmation = false
     @State private var mediaImportSource: LibrarySourceSummary?
-    @State private var showsCommandPalette = false
+    @State private var commandPresenter = LibraryCommandPresenter()
     @State private var showsKeyboardShortcuts = false
-    @State private var commandSearchText = ""
     @State private var gridColumnCount = 1
     @State private var gridPageItemCount = 1
     @State private var gridCellFrames = LibraryGridCellFrameStore()
@@ -13682,7 +13795,6 @@ struct LibraryWorkspaceView: View {
     }()
     @FocusState private var newTagFieldFocused: Bool
     @FocusState private var contentFocused: Bool
-    @FocusState private var commandSearchFieldFocused: Bool
 
     private var workspaceWithSourceControls: some View {
         VStack(spacing: 0) {
@@ -13703,11 +13815,14 @@ struct LibraryWorkspaceView: View {
         .frame(minWidth: 640, minHeight: 560)
         .background(alignment: .top) {
             if showsBrowseToolbar {
-                LibraryCommandShortcut { showsCommandPalette.toggle() }
+                LibraryCommandShortcut { commandPresenter.toggle() }
                     .frame(width: 1, height: 1)
                     .accessibilityHidden(true)
-                    .popover(isPresented: $showsCommandPalette, arrowEdge: .top) {
-                        commandPalette
+                    .background {
+                        LibraryCommandAnchor(presenter: commandPresenter) {
+                            LibraryCommandList(model: model, layoutState: layoutState,
+                                               execute: execute, dismiss: { commandPresenter.close() })
+                        }
                     }
             }
         }
@@ -14545,56 +14660,6 @@ struct LibraryWorkspaceView: View {
         )
     }
 
-    private var commandPalette: some View {
-        let commands = model.workspaceCommands(matching: commandSearchText, layout: layoutState)
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("命令")
-                .font(.headline)
-            TextField("搜索命令", text: $commandSearchText)
-                .textFieldStyle(.roundedBorder)
-                .focused($commandSearchFieldFocused)
-                .onSubmit {
-                    if let command = commands.first(where: \.isEnabled) {
-                        execute(command.command)
-                    }
-                }
-
-            if commands.isEmpty {
-                ContentUnavailableView.search(text: commandSearchText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(commands) { item in
-                    Button {
-                        execute(item.command)
-                    } label: {
-                        Label(item.title, systemImage: item.systemImage)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!item.isEnabled)
-                    .persistentHelp("执行“\(item.title)”命令。")
-                }
-                .listStyle(.inset)
-            }
-        }
-        .padding()
-        .frame(width: 460, height: 500)
-        .accessibilityIdentifier("libraryCommandPalette")
-        .background {
-            LibraryCommandShortcut { showsCommandPalette = false }
-                .frame(width: 0, height: 0)
-                .accessibilityHidden(true)
-        }
-        .onAppear {
-            commandSearchText = ""
-            commandSearchFieldFocused = true
-        }
-        .onExitCommand {
-            showsCommandPalette = false
-        }
-    }
-
     private var keyboardShortcuts: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -14634,7 +14699,7 @@ struct LibraryWorkspaceView: View {
     }
 
     private func execute(_ command: LibraryWorkspaceCommand) {
-        showsCommandPalette = false
+        commandPresenter.close()
         if command == .showKeyboardShortcuts {
             showsKeyboardShortcuts = true
             return
@@ -14730,7 +14795,7 @@ struct LibraryWorkspaceView: View {
         let responder = NSApp.keyWindow?.firstResponder
         guard !(responder is NSTextView),
               !(responder is NSTextField),
-              !showsCommandPalette,
+              !commandPresenter.isPresented,
               !showsKeyboardShortcuts,
               !showSelectedAssetDeleteConfirmation,
               model.canDeleteSelectedAssetsImmediately
@@ -17188,7 +17253,7 @@ struct LibraryWorkspaceView: View {
         )
 
         Button {
-            showsCommandPalette.toggle()
+            commandPresenter.toggle()
         } label: {
             LibraryToolbarLabel(
                 title: "命令",

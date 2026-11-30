@@ -364,9 +364,10 @@ struct LibraryVideoViewer: View {
         VStack(spacing: 8) {
             ZStack {
                 Color.black
+                LibraryVideoPlayerSurface(player: session.identity == identity ? session.player : nil)
                 switch session.state {
                 case .ready where session.identity == identity:
-                    LibraryVideoPlayerSurface(player: session.player)
+                    EmptyView()
                 case let .failed(message):
                     ContentUnavailableView {
                         Label("暂时无法播放视频", systemImage: "video.slash")
@@ -500,13 +501,15 @@ struct LibraryVideoViewer: View {
 }
 
 private struct LibraryVideoPlayerSurface: NSViewRepresentable {
-    let player: AVPlayer
+    let player: AVPlayer?
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
-        view.controlsStyle = .floating
-        view.showsFullScreenToggleButton = true
+        view.controlsStyle = .none
         view.videoGravity = .resizeAspect
+        context.coordinator.observeFirstFrame(in: view)
         view.player = player
         return view
     }
@@ -515,8 +518,25 @@ private struct LibraryVideoPlayerSurface: NSViewRepresentable {
         if view.player !== player { view.player = player }
     }
 
-    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) {
+        coordinator.observation = nil
         view.player = nil
+    }
+
+    @MainActor final class Coordinator {
+        var observation: NSKeyValueObservation?
+
+        func observeFirstFrame(in view: AVPlayerView) {
+            observation = view.observe(\.isReadyForDisplay, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, observation != nil, let view,
+                          view.isReadyForDisplay, view.player?.currentItem != nil else { return }
+                    view.controlsStyle = .floating
+                    view.showsFullScreenToggleButton = true
+                    observation = nil
+                }
+            }
+        }
     }
 }
 
