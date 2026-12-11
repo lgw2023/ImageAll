@@ -1009,6 +1009,7 @@ final class TimeStoryFeatureTests: XCTestCase {
         project.music?.volume = 0.25
         let audible = root.appendingPathComponent("original-and-music.mp4")
         try await renderer.render(project: project, destinationURL: audible) { _ in }
+        try await Self.assertPlayableVideo(audible, expectsAudio: true, expectedDuration: 0.6)
         let audibleRMS = try await Self.storyAudioRMS(audible)
         XCTAssertGreaterThan(abs(audibleRMS - mixedRMS), fullRMS * 0.05)
         if let directory = ProcessInfo.processInfo.environment["IMAGEALL_VIDEO_EVIDENCE_DIR"] {

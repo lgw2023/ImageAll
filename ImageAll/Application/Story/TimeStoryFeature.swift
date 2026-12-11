@@ -1433,7 +1433,7 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
 
         var images: [UUID: CGImage] = [:]
         var videos: [UUID: StoryVideoFrames] = [:]
-        var videoSources: [UUID: URL] = [:]
+        var videoSources: [UUID: AVURLAsset] = [:]
         let uniqueAssetIDs = project.shots.reduce(into: [UUID]()) { result, shot in
             if !result.contains(shot.assetID) { result.append(shot.assetID) }
         }
@@ -1448,7 +1448,6 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
                 let frozen = try await media.freezeStoryVideo(assetID: assetID, expectedRevision: revision,
                     destination: workingDirectory.appendingPathComponent("source-\(assetID.uuidString).mov"))
                 guard frozen.contentRevision == revision else { throw TimeStoryError.renderingFailed("视频版本已变化") }
-                videoSources[assetID] = frozen.url
                 let asset = AVURLAsset(url: frozen.url)
                 let duration = try await asset.load(.duration)
                 guard duration.isNumeric, duration.seconds.isFinite, duration.seconds > 0,
@@ -1456,6 +1455,7 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
                       !(try await asset.loadTracks(withMediaType: .video)).isEmpty else {
                     throw TimeStoryError.renderingFailed("视频无法解码或没有视频轨")
                 }
+                videoSources[assetID] = asset
                 let actualMs = Int64((duration.seconds * 1000).rounded(.down))
                 for shot in shots {
                     guard let clip = shot.videoClip else { continue }
@@ -1482,28 +1482,16 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
             outputURL: silentURL,
             onProgress: onProgress
         )
-        let originalAudioURL = try await addOriginalAudio(videoURL: silentURL,
-            outputURL: workingDirectory.appendingPathComponent("original-audio.mp4"),
-            project: project, timeline: timeline, sources: videoSources)
-        let finalWorkingURL: URL
-        if let music = project.music {
-            onProgress(TimeStoryRenderProgress(phase: .addingMusic, fraction: 0))
-            let resolvedMusicURL = try Self.resolveMusicURL(music)
-            let didAccessMusic = resolvedMusicURL.startAccessingSecurityScopedResource()
-            defer {
-                if didAccessMusic { resolvedMusicURL.stopAccessingSecurityScopedResource() }
-            }
-            try await addMusic(
-                videoURL: originalAudioURL,
-                musicURL: resolvedMusicURL,
-                outputURL: composedURL,
-                volume: music.volume ?? 1
-            )
-            finalWorkingURL = composedURL
-            onProgress(TimeStoryRenderProgress(phase: .addingMusic, fraction: 1))
-        } else {
-            finalWorkingURL = originalAudioURL
-        }
+        images.removeAll()
+        videos.removeAll()
+        let finalWorkingURL = try await addAudio(
+            videoURL: silentURL,
+            outputURL: composedURL,
+            project: project,
+            timeline: timeline,
+            sources: videoSources,
+            onProgress: onProgress
+        )
         try Task.checkCancellation()
         onProgress(TimeStoryRenderProgress(phase: .publishing, fraction: 0))
         try publish(finalWorkingURL, to: destinationURL)
@@ -1548,6 +1536,7 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
             throw TimeStoryError.renderingFailed(writer.error?.localizedDescription ?? "编码器无法启动")
         }
         writer.startSession(atSourceTime: .zero)
+        let pixelBufferPool = adaptor.pixelBufferPool
         let frameCount = timeline.totalFrames
         do {
             for frame in 0 ..< frameCount {
@@ -1563,8 +1552,10 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
                         videoImages[shotID] = try video.image(localFrame: max(0, frame - segment.startFrame))
                     }
                 }
-                guard let buffer = Self.makePixelBuffer(state: state, images: images, typography: typography, videoImages: videoImages)
-                else {
+                guard let buffer = Self.makePixelBuffer(
+                    state: state, images: images, typography: typography,
+                    videoImages: videoImages, pool: pixelBufferPool
+                ) else {
                     throw TimeStoryError.renderingFailed("无法绘制第 \(frame + 1) 帧")
                 }
                 let time = CMTime(value: CMTimeValue(frame), timescale: TimeStoryConstants.framesPerSecond)
@@ -1628,21 +1619,29 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
         state: TimeStoryTimelineState,
         images: [UUID: CGImage],
         typography: StoryTypography,
-        videoImages: [UUID: CGImage] = [:]
+        videoImages: [UUID: CGImage],
+        pool: CVPixelBufferPool?
     ) -> CVPixelBuffer? {
-        var buffer: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            TimeStoryConstants.outputWidth,
-            TimeStoryConstants.outputHeight,
-            kCVPixelFormatType_32BGRA,
-            [
-                kCVPixelBufferCGImageCompatibilityKey: true,
-                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            ] as CFDictionary,
-            &buffer
-        )
-        guard status == kCVReturnSuccess, let buffer else { return nil }
+        var pixelBuffer: CVPixelBuffer?
+        if let pool {
+            let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+            if status != kCVReturnSuccess { pixelBuffer = nil }
+        }
+        if pixelBuffer == nil {
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                TimeStoryConstants.outputWidth,
+                TimeStoryConstants.outputHeight,
+                kCVPixelFormatType_32BGRA,
+                [
+                    kCVPixelBufferCGImageCompatibilityKey: true,
+                    kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                ] as CFDictionary,
+                &pixelBuffer
+            )
+            guard status == kCVReturnSuccess else { return nil }
+        }
+        guard let buffer = pixelBuffer else { return nil }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddress(buffer),
@@ -1775,28 +1774,35 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
         CTLineDraw(line, context)
     }
 
-    private func addOriginalAudio(videoURL: URL, outputURL: URL, project: TimeStoryProject,
-                                  timeline: TimeStoryFrameTimeline, sources: [UUID: URL]) async throws -> URL {
-        guard project.shots.contains(where: { ($0.videoClip?.originalAudioGain ?? 0) > 0 }) else { return videoURL }
+    private func addAudio(
+        videoURL: URL,
+        outputURL: URL,
+        project: TimeStoryProject,
+        timeline: TimeStoryFrameTimeline,
+        sources: [UUID: AVURLAsset],
+        onProgress: @escaping @Sendable (TimeStoryRenderProgress) -> Void
+    ) async throws -> URL {
+        let wantsOriginalAudio = project.shots.contains { ($0.videoClip?.originalAudioGain ?? 0) > 0 }
+        guard wantsOriginalAudio || project.music != nil else { return videoURL }
         let silent = AVURLAsset(url: videoURL)
         let composition = AVMutableComposition()
         guard let video = try await silent.loadTracks(withMediaType: .video).first,
               let outputVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
             throw TimeStoryError.renderingFailed("成片视频轨不可用")
         }
-        let fullRange = CMTimeRange(start: .zero, duration: CMTime(value: Int64(timeline.totalFrames), timescale: 30))
+        let duration = CMTime(value: Int64(timeline.totalFrames), timescale: TimeStoryConstants.framesPerSecond)
+        let fullRange = CMTimeRange(start: .zero, duration: duration)
         try outputVideo.insertTimeRange(fullRange, of: video, at: .zero)
         var parameters: [AVAudioMixInputParameters] = []
-        var retainedAssets: [AVAsset] = []
+        var retainedAssets: [AVAsset] = [silent]
         for shot in project.shots {
             guard let clip = shot.videoClip, clip.originalAudioGain > 0,
-                  let url = sources[shot.assetID], let segment = timeline.segments.first(where: { $0.shotID == shot.id }) else { continue }
+                  let sourceAsset = sources[shot.assetID],
+                  let segment = timeline.segments.first(where: { $0.shotID == shot.id }) else { continue }
             try Task.checkCancellation()
             let frames = try clip.validatedFrameRange(actualDurationMs: clip.sourceDurationMs)
             let selected = CMTimeRange(start: CMTime(value: frames.startFrame, timescale: 30),
                                        duration: CMTime(value: frames.frameCount, timescale: 30))
-            let sourceAsset = AVURLAsset(url: url)
-            retainedAssets.append(sourceAsset)
             for track in try await sourceAsset.loadTracks(withMediaType: .audio) {
                 let intersection = CMTimeRangeGetIntersection(try await track.load(.timeRange), otherRange: selected)
                 guard intersection.isValid, intersection.duration > .zero else { continue }
@@ -1810,53 +1816,53 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
                 parameters.append(gain)
             }
         }
+        var scopedMusicURL: URL?
+        defer {
+            scopedMusicURL?.stopAccessingSecurityScopedResource()
+        }
+        if let music = project.music {
+            onProgress(TimeStoryRenderProgress(phase: .addingMusic, fraction: 0))
+            let url = try Self.resolveMusicURL(music)
+            if url.startAccessingSecurityScopedResource() { scopedMusicURL = url }
+            let musicAsset = AVURLAsset(url: url)
+            retainedAssets.append(musicAsset)
+            parameters.append(try await addMusic(
+                musicAsset, volume: music.volume ?? 1, videoDuration: duration, to: composition
+            ))
+        }
         guard !parameters.isEmpty else { return videoURL }
         guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            throw TimeStoryError.renderingFailed("无法创建原声导出器")
+            throw TimeStoryError.renderingFailed("无法创建音频导出器")
         }
-        let mix = AVMutableAudioMix(); mix.inputParameters = parameters
-        exporter.audioMix = mix; exporter.timeRange = fullRange
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = parameters
+        exporter.audioMix = mix
+        exporter.timeRange = fullRange
         try await exporter.export(to: outputURL, as: .mp4)
-        withExtendedLifetime(retainedAssets) {}
+        withExtendedLifetime((retainedAssets, sources)) {}
         try Task.checkCancellation()
+        if project.music != nil {
+            onProgress(TimeStoryRenderProgress(phase: .addingMusic, fraction: 1))
+        }
         return outputURL
     }
 
-    private func addMusic(videoURL: URL, musicURL: URL, outputURL: URL, volume: Double) async throws {
+    private func addMusic(
+        _ musicAsset: AVURLAsset, volume: Double, videoDuration: CMTime, to composition: AVMutableComposition
+    ) async throws -> AVAudioMixInputParameters {
         guard volume.isFinite, (0...1).contains(volume) else { throw TimeStoryError.renderingFailed("配乐音量无效") }
-        let videoAsset = AVURLAsset(url: videoURL)
-        let musicAsset = AVURLAsset(url: musicURL)
-        guard let videoTrack = try await videoAsset.loadTracks(withMediaType: .video).first,
-              let audioTrack = try await musicAsset.loadTracks(withMediaType: .audio).first
-        else {
-            throw TimeStoryError.renderingFailed("配乐或视频轨不可用")
+        guard let audioTrack = try await musicAsset.loadTracks(withMediaType: .audio).first else {
+            throw TimeStoryError.renderingFailed("配乐音轨不可用")
         }
-        let videoDuration = try await videoAsset.load(.duration)
         let audioDuration = try await musicAsset.load(.duration)
         guard audioDuration.isNumeric, audioDuration.seconds > 0 else {
             throw TimeStoryError.renderingFailed("配乐时长无效")
         }
-        let composition = AVMutableComposition()
-        guard let compositionVideo = composition.addMutableTrack(
-            withMediaType: .video,
-            preferredTrackID: kCMPersistentTrackID_Invalid
-        ), let compositionAudio = composition.addMutableTrack(
+        guard let compositionAudio = composition.addMutableTrack(
             withMediaType: .audio,
             preferredTrackID: kCMPersistentTrackID_Invalid
         ) else {
             throw TimeStoryError.renderingFailed("无法创建配乐合成")
-        }
-        try compositionVideo.insertTimeRange(
-            CMTimeRange(start: .zero, duration: videoDuration),
-            of: videoTrack,
-            at: .zero
-        )
-        for track in try await videoAsset.loadTracks(withMediaType: .audio) {
-            guard let retained = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
-                throw TimeStoryError.renderingFailed("无法保留视频原声")
-            }
-            let range = CMTimeRangeGetIntersection(try await track.load(.timeRange), otherRange: CMTimeRange(start: .zero, duration: videoDuration))
-            if range.duration > .zero { try retained.insertTimeRange(range, of: track, at: range.start) }
         }
         var cursor = CMTime.zero
         while cursor < videoDuration {
@@ -1870,14 +1876,9 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
             )
             cursor = cursor + segment
         }
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            throw TimeStoryError.renderingFailed("无法创建配乐导出器")
-        }
         let musicParameters = AVMutableAudioMixInputParameters(track: compositionAudio)
         musicParameters.setVolume(Float(volume), at: .zero)
-        let mix = AVMutableAudioMix(); mix.inputParameters = [musicParameters]
-        exporter.audioMix = mix
-        try await exporter.export(to: outputURL, as: .mp4)
+        return musicParameters
     }
 
     private func publish(_ source: URL, to destination: URL) throws {
