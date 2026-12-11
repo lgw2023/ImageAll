@@ -13130,6 +13130,40 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         } catch { XCTAssertEqual(error as? LibraryOriginalAssetOpenError, .unavailable) }
     }
 
+    func testOpeningSelectedVideoPublishesOnlyChangedInspectorDetails() async {
+        let sourceID = UUID()
+        let video = Self.makeAsset(sourceID: sourceID, fileName: "watch.mov",
+                                   mediaType: "com.apple.quicktime-movie", mediaKind: .video, durationMs: 2_000)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: .init(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [video], startsConnected: true
+        )
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        await waitForCatalogScanToFinish(model)
+        await model.setMediaKind(.video)
+        await waitForItems([video.assetID], model: model)
+        await model.selectAsset(video.assetID)
+        XCTAssertEqual(model.inspectorDetail?.contentRevision, 1)
+
+        var publishedRevisions: [Int?] = []
+        let subscription = model.$inspectorDetail.dropFirst().sink { publishedRevisions.append($0?.contentRevision) }
+        defer { subscription.cancel() }
+        let priorReads = service.inspectorDetailFetchCallCount
+        await model.openSinglePhotoView(assetID: video.assetID)
+        XCTAssertTrue(model.isSinglePhotoPresented)
+        XCTAssertEqual(service.inspectorDetailFetchCallCount, priorReads + 1)
+        XCTAssertTrue(publishedRevisions.isEmpty)
+
+        let updated = Self.makeAsset(sourceID: sourceID, assetID: video.assetID, fileName: "watch.mov",
+                                     mediaType: "com.apple.quicktime-movie", mediaKind: .video, durationMs: 2_000,
+                                     contentRevision: 2)
+        service.replaceItems([updated])
+        await model.selectAsset(video.assetID)
+        XCTAssertEqual(publishedRevisions, [2])
+        XCTAssertEqual(model.inspectorDetail?.contentRevision, 2)
+    }
+
     func testVideoViewingKeepsTagActionsAndStopsOnSourceNavigation() async throws {
         let sourceID = UUID()
         let video = Self.makeAsset(sourceID: sourceID, fileName: "watch.mov",

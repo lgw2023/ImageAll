@@ -45,7 +45,7 @@ final class LibraryVideoViewingSession: ObservableObject {
         self.identity = identity
         state = .loading
         cloudRequestID = cloudDownloadRequestID
-        cloudDownloadProgress = cloudDownloadRequestID == nil ? nil : 0
+        if cloudDownloadRequestID != nil { cloudDownloadProgress = 0 }
         do {
             let task = Task { @MainActor in try await prepare() }
             preparationTask = task
@@ -73,7 +73,7 @@ final class LibraryVideoViewingSession: ObservableObject {
                     self?.fail(request: request, message: "此视频无法解码，请使用系统播放器检查文件。")
                 }
             }
-            cloudDownloadProgress = nil
+            if cloudDownloadProgress != nil { cloudDownloadProgress = nil }
             cloudRequestID = nil
             state = .ready
             // Playback is usable immediately; optional metadata failure must not fail the player.
@@ -134,17 +134,17 @@ final class LibraryVideoViewingSession: ObservableObject {
         preparationTask?.cancel()
         preparationTask = nil
         cloudRequestID = nil
-        cloudDownloadProgress = nil
-        canRequestCloudDownload = false
+        if cloudDownloadProgress != nil { cloudDownloadProgress = nil }
+        if canRequestCloudDownload { canRequestCloudDownload = false }
         identity = nil
-        technicalMetadata = nil
-        technicalMetadataLoadFinished = false
+        if technicalMetadata != nil { technicalMetadata = nil }
+        if technicalMetadataLoadFinished { technicalMetadataLoadFinished = false }
         itemObservation = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         resource?.release()
         resource = nil
-        state = .idle
+        if state != .idle { state = .idle }
     }
 
     private func fail(request: UUID, message: String) {
@@ -194,6 +194,36 @@ struct LibraryVideoViewer: View {
     let assetID: UUID
     let contentRevision: Int
     @ObservedObject var model: LibraryWorkspaceModel
+
+    var body: some View {
+        LibraryVideoViewerContent(
+            assetID: assetID,
+            contentRevision: contentRevision,
+            model: model,
+            canAnalyze: model.videoAnalysisService != nil
+                && model.inspectorDetail?.assetID == assetID
+                && (model.inspectorDetail?.durationMs ?? 0) > 0,
+            reviewTagID: model.videoEvidenceTagID(for: assetID)
+        ).equatable()
+    }
+}
+
+private extension LibraryWorkspaceModel {
+    func videoEvidenceTagID(for assetID: UUID) -> UUID? {
+        guard case .tagQueue(let tagID, _) = reviewMode,
+              selectedReviewItemID?.assetID == assetID,
+              selectedReviewItemID?.suggestionOrigin == .featurePrint else { return nil }
+        return tagID
+    }
+}
+
+@MainActor
+private struct LibraryVideoViewerContent: View, @MainActor Equatable {
+    let assetID: UUID
+    let contentRevision: Int
+    private let model: LibraryWorkspaceModel
+    private let canAnalyze: Bool
+    private let reviewTagID: UUID?
     @ObservedObject private var session: LibraryVideoViewingSession
     @State private var analysisTask: Task<Void, Never>?
     @State private var analysisRequest: UUID?
@@ -207,22 +237,22 @@ struct LibraryVideoViewer: View {
     @State private var cloudConfirmationIdentity: LibraryVideoViewingSession.Identity?
     @State private var pendingCloudDownload: (identity: LibraryVideoViewingSession.Identity, request: UUID, grant: PhotosCloudDownloadGrant)?
 
-    init(assetID: UUID, contentRevision: Int, model: LibraryWorkspaceModel) {
+    init(assetID: UUID, contentRevision: Int, model: LibraryWorkspaceModel, canAnalyze: Bool, reviewTagID: UUID?) {
         self.assetID = assetID
         self.contentRevision = contentRevision
         self.model = model
+        self.canAnalyze = canAnalyze
+        self.reviewTagID = reviewTagID
         session = model.videoViewingSession
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.assetID == rhs.assetID && lhs.contentRevision == rhs.contentRevision
+            && lhs.model === rhs.model && lhs.canAnalyze == rhs.canAnalyze && lhs.reviewTagID == rhs.reviewTagID
     }
 
     private var identity: LibraryVideoViewingSession.Identity {
         .init(assetID: assetID, revision: contentRevision)
-    }
-
-    private var reviewTagID: UUID? {
-        guard case .tagQueue(let tagID, _) = model.reviewMode,
-              model.selectedReviewItemID?.assetID == assetID,
-              model.selectedReviewItemID?.suggestionOrigin == .featurePrint else { return nil }
-        return tagID
     }
 
     private func recordTechnicalMetadata(_ metadata: VideoTechnicalMetadata) async {
@@ -303,9 +333,7 @@ struct LibraryVideoViewer: View {
                     Divider()
                     Button("比较已分析视频的内容候选") { findContentCandidates() }
                 } label: { Label("多帧分析", systemImage: "film.stack") }
-                    .disabled(model.videoAnalysisService == nil || analysisTask != nil || session.state != .ready
-                        || model.inspectorDetail?.assetID != assetID
-                        || (model.inspectorDetail?.durationMs ?? 0) <= 0)
+                    .disabled(!canAnalyze || analysisTask != nil || session.state != .ready)
                     .help("仅处理当前视频。强制重建会重新解码，旧封面和精确去重证据保持不变。")
                 if analysisTask != nil {
                     ProgressView().controlSize(.small)
@@ -455,7 +483,7 @@ struct LibraryVideoViewer: View {
                 try VideoPredictionEvidenceReader(database: service.database).read(
                     assetID: selected.assetID, revision: selected.revision, tagID: tagID)
             }.value
-            guard !Task.isCancelled, identity == selected, reviewTagID == tagID else { return }
+            guard !Task.isCancelled, identity == selected, model.videoEvidenceTagID(for: assetID) == tagID else { return }
             predictionEvidence = snapshot
         }
         .task(id: "\(assetID):\(contentRevision):\(reloadGeneration)") {

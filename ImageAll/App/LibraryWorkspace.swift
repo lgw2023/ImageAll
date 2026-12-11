@@ -7817,7 +7817,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             selectionAnchorID = assetID
         } else {
-            selectedAssetIDs = [assetID]
+            if selectedAssetIDs != [assetID] { selectedAssetIDs = [assetID] }
             selectionAnchorID = assetID
         }
         if reviewMode != nil {
@@ -7829,11 +7829,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 selectedReviewItemID = nil
             }
         }
-        if openViewer {
-            isSinglePhotoPresented = true
-        } else if selectedAssetIDs.count != 1 {
-            isSinglePhotoPresented = false
-        }
+        let presentsViewer = openViewer || (isSinglePhotoPresented && selectedAssetIDs.count == 1)
+        if isSinglePhotoPresented != presentsViewer { isSinglePhotoPresented = presentsViewer }
         resetCloudPreviewIfSelectionChanged()
         resetLocalModelSuggestionsForSelection()
         let selectionRefreshed = await refreshInspector()
@@ -9394,8 +9391,10 @@ final class LibraryWorkspaceModel: ObservableObject {
         pendingVideoHoverAssetID = nil
         videoHoverTask?.cancel()
         videoHoverTask = nil
-        videoHoverPlayback?.stop()
-        videoHoverPlayback = nil
+        if let playback = videoHoverPlayback {
+            playback.stop()
+            videoHoverPlayback = nil
+        }
     }
 
     func moveSinglePhotoSelection(by offset: Int) async {
@@ -10926,8 +10925,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     try reviewPort.pendingSuggestionsForAsset(assetID: assetID)
                 }
                 guard inspectorRequestID == requestID, selectedAssetIDs == selectionSnapshot else { return .superseded }
-                inspectorDetail = detail
-                inspectorTags = detail.tags
+                let tagPresentation = detail.tags
                     .filter { $0.tagState == .active }
                     .map {
                         LibraryInspectorTagPresentation(
@@ -10936,7 +10934,9 @@ final class LibraryWorkspaceModel: ObservableObject {
                             decision: LibraryInspectorTagDecisionState($0.decision)
                         )
                     }
-                assetPendingSuggestions = pending
+                if inspectorDetail != detail { inspectorDetail = detail }
+                if inspectorTags != tagPresentation { inspectorTags = tagPresentation }
+                if assetPendingSuggestions != pending { assetPendingSuggestions = pending }
             } else {
                 let aggregates = try await Self.offMain {
                     try service.selectionAggregate(tagIDs: availableTags.map(\.id), assetIDs: assetIDs)
@@ -11030,14 +11030,14 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     private func resetLocalModelSuggestionsForSelection() {
         localModelSuggestionRequestID = nil
-        localModelSuggestionTrack = .standard
-        guard standardModelSuggestions != nil,
-              let assetID = primarySelectedAssetID
-        else {
-            localModelSuggestionState = .hidden
-            return
+        if localModelSuggestionTrack != .standard { localModelSuggestionTrack = .standard }
+        let newState: LocalModelSuggestionPresentationState
+        if standardModelSuggestions != nil, let assetID = primarySelectedAssetID {
+            newState = .ready(assetID: assetID)
+        } else {
+            newState = .hidden
         }
-        localModelSuggestionState = .ready(assetID: assetID)
+        if localModelSuggestionState != newState { localModelSuggestionState = newState }
     }
 
     private func cancelCloudPreviewTask(resetToAvailable: Bool) {
