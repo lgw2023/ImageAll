@@ -1421,6 +1421,10 @@ final class AssetCatalogQueryTests: XCTestCase {
     }
 
     func testTenThousandAndMillionSyntheticAssetsKeepQueryEnvelopeStable() throws {
+        if let directory = ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_CATALOG_NUMERIC_PAGES"] {
+            try measureShortAndNumericPages(in: URL(fileURLWithPath: directory, isDirectory: true))
+            return
+        }
         if let fixtureDirectory = ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_CATALOG_SEEKS"] {
             try measureIndexedPages(in: URL(fileURLWithPath: fixtureDirectory, isDirectory: true))
             return
@@ -1569,6 +1573,70 @@ final class AssetCatalogQueryTests: XCTestCase {
             add(attachment)
             XCTAssertLessThan(elapsed, threshold)
             try CatalogDatabase.closePool(fixture.database.pool)
+        }
+    }
+
+    private func measureShortAndNumericPages(in directory: URL) throws {
+        let path = directory.appendingPathComponent("synthetic-numeric-catalog.sqlite")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
+        let database = try CatalogDatabase.open(at: path)
+        defer { try? CatalogDatabase.closePool(database.pool) }
+        let query = GRDBAssetCatalogQueryRepository(database: database)
+        try database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM asset"), 1_000_000)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM file_fingerprint"), 500_000)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM asset WHERE duration_ms IS NOT NULL"), 10_000)
+        }
+        let assetID = CatalogQueryTestSupport.scaleAssetID
+        let shortFilter = AssetPageFilter(searchText: "as")
+        let deepTimeID = 100_000
+        let timeCursor = AssetPageCursor(sort: .newest, payload: .timeSort(
+            timeEmptyMarker: 0, coalescedTimeMs: 1_700_000_100_000, assetID: assetID(deepTimeID)
+        ))
+        func numericCursor(_ sort: AssetPageSort, _ value: Int64?, _ index: Int) -> AssetPageCursor {
+            AssetPageCursor(sort: sort, payload: .numericSort(
+                emptyMarker: value == nil ? 1 : 0, value: value, assetID: assetID(index)
+            ))
+        }
+        func descendingSizes(startingAt residue: Int) -> [Int] {
+            stride(from: residue, through: residue - 10, by: -2).flatMap {
+                groups in stride(from: 19, through: 0, by: -1).map { $0 * 50_000 + groups }
+            }
+        }
+        let cases: [(String, AssetPageRequest, [Int])] = [
+            ("short_first_common", .init(filter: shortFilter, sort: .newest, cursor: nil, limit: 100),
+             Array(stride(from: 999_998, through: 999_800, by: -2))),
+            ("short_deep_common", .init(filter: shortFilter, sort: .newest, cursor: timeCursor, limit: 100),
+             Array(stride(from: deepTimeID - 2, through: deepTimeID - 200, by: -2))),
+            ("short_first_miss", .init(filter: .init(searchText: "qz"), sort: .newest, cursor: nil, limit: 100), []),
+            ("size_known_first", .init(filter: .init(), sort: .fileSizeLargest, cursor: nil, limit: 100),
+             Array(descendingSizes(startingAt: 49_998).prefix(100))),
+            ("size_known_deep", .init(filter: .init(), sort: .fileSizeLargest,
+                                     cursor: numericCursor(.fileSizeLargest, 4_096 + 40_000 * 512, 940_000), limit: 100),
+             Array(descendingSizes(startingAt: 40_000).dropFirst(2).prefix(100))),
+            ("size_missing_deep", .init(filter: .init(), sort: .fileSizeLargest,
+                                       cursor: numericCursor(.fileSizeLargest, nil, 100_001), limit: 100),
+             Array(stride(from: 99_999, through: 99_801, by: -2))),
+            ("duration_known_first", .init(filter: .init(), sort: .durationShortest, cursor: nil, limit: 100),
+             Array(stride(from: 0, through: 49_500, by: 500))),
+            ("duration_missing_deep", .init(filter: .init(), sort: .durationShortest,
+                                           cursor: numericCursor(.durationShortest, nil, 900_001), limit: 100),
+             Array((900_002...900_103).filter { !$0.isMultiple(of: 100) }.prefix(100))),
+        ]
+        for (name, request, indexes) in cases {
+            let expected = try query.fetchAssetPage(request)
+            XCTAssertEqual(expected.items.map(\.assetID), indexes.map(assetID), name)
+            let hash = SHA256.hash(data: Data(String(reflecting: expected).utf8))
+            let digest = hash.map { String(format: "%02x", $0) }.joined()
+            for sample in 1...10 {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = try query.fetchAssetPage(request)
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(result, expected, name)
+                try FileHandle.standardOutput.write(contentsOf: Data(
+                    "CATALOG_NUMERIC name=\(name) round=\(sample) ns=\(elapsed) sha256=\(digest)\n".utf8
+                ))
+            }
         }
     }
 
