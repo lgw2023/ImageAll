@@ -25,24 +25,41 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         modifiedAtNs: Int64,
         resourceID: Data?
     ) throws -> FolderReconcileAssetObservation? {
-        try queue.database.pool.read { db in
-            guard let row = try Row.fetchOne(
+        try lookupReusableObservations(sourceID: sourceID, probes: [FolderReusableObservationProbe(
+            relativePath: relativePath, fileName: fileName, sizeBytes: sizeBytes,
+            modifiedAtNs: modifiedAtNs, resourceID: resourceID
+        )])[0]
+    }
+
+    func lookupReusableObservations(
+        sourceID: UUID, probes: [FolderReusableObservationProbe]
+    ) throws -> [Int: FolderReconcileAssetObservation] {
+        guard !probes.isEmpty else { return [:] }
+        let tuples = probes.indices.map { "(\($0), ?, ?, ?)" }.joined(separator: ", ")
+        var arguments: StatementArguments = []
+        for item in probes {
+            arguments += [item.relativePath, item.sizeBytes, item.modifiedAtNs]
+        }
+        arguments += [sourceID.uuidString.lowercased()]
+
+        return try queue.database.pool.read { db in
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
-                SELECT a.media_kind, a.media_type, a.duration_ms, a.width, a.height,
+                WITH probe(ordinal, path, bytes, modified_at) AS (VALUES \(tuples))
+                SELECT p.ordinal, a.media_kind, a.media_type, a.duration_ms, a.width, a.height,
                        a.media_created_at_ms, a.availability, a.video_metadata_version, a.video_technical_metadata_json,
                        location.asset_id AS location_observation_asset_id,
                        location.latitude, location.longitude
-                FROM asset a
+                FROM probe p
+                JOIN asset a ON a.source_id = ? AND a.relative_path = p.path
                 JOIN file_fingerprint f ON f.asset_id = a.id
                 LEFT JOIN asset_location AS location ON location.asset_id = a.id
-                WHERE a.source_id = ?
-                    AND a.locator_kind = 'file'
+                WHERE a.locator_kind = 'file'
                     AND a.locator_state = 'current'
-                    AND a.relative_path = ?
                     AND a.availability IN ('available', 'unsupported', 'unreadable')
-                    AND f.size_bytes = ?
-                    AND f.modified_at_ns = ?
+                    AND f.size_bytes = p.bytes
+                    AND f.modified_at_ns = p.modified_at
                     AND NOT EXISTS (
                         SELECT 1
                         FROM recycle_entry r
@@ -50,68 +67,67 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                           AND r.state IN ('pending', 'recycled', 'restoring', 'purging')
                     )
                 """,
-                arguments: [
-                    sourceID.uuidString.lowercased(),
-                    relativePath,
-                    sizeBytes,
-                    modifiedAtNs,
-                ]
-            ),
-            let mediaKind = MediaKind(rawValue: row["media_kind"]),
-            let availability = AssetAvailability(rawValue: row["availability"])
-            else {
-                return nil
-            }
-            let videoMetadataVersion: Int = row["video_metadata_version"]
-            if mediaKind == .video, videoMetadataVersion < AVFoundationFolderVideoMetadataReader.policyVersion {
-                return nil
-            }
-            let mediaType: String = row["media_type"]
-            if availability != .available,
-               ApprovedSourceMediaTypes.isVectorDocumentMediaType(mediaType) {
-                // A newly supported vector decoder must get a chance to
-                // replace legacy unsupported/unreadable catalog rows even
-                // when the source file fingerprint has not changed.
-                return nil
-            }
-            let locationObservationAssetID: String? = row["location_observation_asset_id"]
-            if mediaKind == .image, locationObservationAssetID == nil {
-                // v031 intentionally leaves existing assets without a row so
-                // the first later reconcile re-reads metadata exactly once.
-                return nil
-            }
-            let latitude: Double? = row["latitude"]
-            let longitude: Double? = row["longitude"]
-            let location: AssetLocationCoordinate?
-            if let latitude, let longitude {
-                let candidate = AssetLocationCoordinate(
-                    latitude: latitude,
-                    longitude: longitude
-                )
-                location = candidate.isValid ? candidate : nil
-            } else {
-                location = nil
-            }
-
-            return FolderReconcileAssetObservation(
-                relativePath: relativePath,
-                fileName: fileName,
-                mediaKind: mediaKind,
-                mediaType: mediaType,
-                durationMs: row["duration_ms"],
-                width: row["width"],
-                height: row["height"],
-                mediaCreatedAtMs: row["media_created_at_ms"],
-                location: location,
-                videoMetadataVersion: videoMetadataVersion,
-                videoTechnicalMetadata: VideoTechnicalMetadata.decode(row["video_technical_metadata_json"]),
-                availability: availability,
-                sizeBytes: sizeBytes,
-                modifiedAtNs: modifiedAtNs,
-                resourceID: resourceID,
-                movePathProbe: nil
+                arguments: arguments
             )
+            var observations: [Int: FolderReconcileAssetObservation] = [:]
+            while let row = try rows.next() {
+                let index: Int = row["ordinal"]
+                observations[index] = reusableObservation(from: row, probe: probes[index])
+            }
+            return observations
         }
+    }
+
+    private func reusableObservation(from row: Row, probe: FolderReusableObservationProbe) -> FolderReconcileAssetObservation? {
+        guard let mediaKind = MediaKind(rawValue: row["media_kind"]),
+              let availability = AssetAvailability(rawValue: row["availability"])
+        else { return nil }
+        let videoMetadataVersion: Int = row["video_metadata_version"]
+        if mediaKind == .video, videoMetadataVersion < AVFoundationFolderVideoMetadataReader.policyVersion {
+            return nil
+        }
+        let mediaType: String = row["media_type"]
+        if availability != .available,
+           ApprovedSourceMediaTypes.isVectorDocumentMediaType(mediaType) {
+            // A newly supported vector decoder must get a chance to
+            // replace legacy unsupported/unreadable catalog rows even
+            // when the source file fingerprint has not changed.
+            return nil
+        }
+        let locationObservationAssetID: String? = row["location_observation_asset_id"]
+        if mediaKind == .image, locationObservationAssetID == nil {
+            // v031 intentionally leaves existing assets without a row so
+            // the first later reconcile re-reads metadata exactly once.
+            return nil
+        }
+        let latitude: Double? = row["latitude"]
+        let longitude: Double? = row["longitude"]
+        let location: AssetLocationCoordinate?
+        if let latitude, let longitude {
+            let candidate = AssetLocationCoordinate(latitude: latitude, longitude: longitude)
+            location = candidate.isValid ? candidate : nil
+        } else {
+            location = nil
+        }
+
+        return FolderReconcileAssetObservation(
+            relativePath: probe.relativePath,
+            fileName: probe.fileName,
+            mediaKind: mediaKind,
+            mediaType: mediaType,
+            durationMs: row["duration_ms"],
+            width: row["width"],
+            height: row["height"],
+            mediaCreatedAtMs: row["media_created_at_ms"],
+            location: location,
+            videoMetadataVersion: videoMetadataVersion,
+            videoTechnicalMetadata: VideoTechnicalMetadata.decode(row["video_technical_metadata_json"]),
+            availability: availability,
+            sizeBytes: probe.sizeBytes,
+            modifiedAtNs: probe.modifiedAtNs,
+            resourceID: probe.resourceID,
+            movePathProbe: nil
+        )
     }
 
     func lookupMoveCandidates(
@@ -242,7 +258,9 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
             guard input.observations.count <= FolderEnumerationConfig.productionDefault.assetBatchLimit else {
                 throw FolderReconcileRepositoryError.batchLimitExceeded
             }
+            let unchangedPaths = try markUnchangedObservationsSeen(db: db, input: input)
             for observation in input.observations {
+                guard !unchangedPaths.contains(Data(observation.relativePath.utf8)) else { continue }
                 let added = try upsertAssetObservation(
                     db: db,
                     sourceID: input.sourceID,
@@ -258,6 +276,63 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
             checkpoint: input.checkpoint,
             identityConflictsAdded: identityConflictsAdded
         )
+    }
+
+    private func markUnchangedObservationsSeen(
+        db: Database, input: FolderAssetBatchInput
+    ) throws -> Set<Data> {
+        let observations = input.observations
+        guard !observations.isEmpty,
+              observations.allSatisfy({ $0.movePathProbe == nil }),
+              Set(observations.map { Data($0.relativePath.utf8) }).count == observations.count
+        else { return [] }
+
+        // Keep move probes in their original order. The rows below can only
+        // retain a same-path identity, with all other catalog facts untouched.
+        let tuples = Array(repeating: "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", count: observations.count)
+        var arguments: StatementArguments = []
+        for observation in observations {
+            arguments += [
+                observation.relativePath, observation.fileName, observation.mediaKind.rawValue,
+                observation.mediaType, observation.mediaKind == .video ? observation.videoMetadataVersion : 0,
+                observation.mediaKind == .video ? observation.videoTechnicalMetadata?.encodedJSON : nil,
+                observation.durationMs, observation.width, observation.height, observation.mediaCreatedAtMs,
+                observation.availability.rawValue, observation.sizeBytes, observation.modifiedAtNs,
+                observation.resourceID,
+            ]
+        }
+        arguments += [input.generation, queue.clock.nowMs, input.sourceID.uuidString.lowercased()]
+        let paths = try String.fetchAll(
+            db,
+            sql: """
+            WITH observed(
+                path, name, kind, type, video_version, video_json, duration, width, height, media_created_at,
+                availability, bytes, modified_at, resource
+            ) AS (VALUES \(tuples.joined(separator: ", ")))
+            UPDATE asset SET last_seen_generation = ?, record_updated_at_ms = ?
+            WHERE rowid IN (
+                SELECT a.rowid FROM observed o
+                JOIN asset a ON a.source_id = ? AND a.relative_path = o.path
+                JOIN file_fingerprint f ON f.asset_id = a.id
+                WHERE a.locator_kind = 'file' AND a.locator_state = 'current'
+                  AND a.availability IN ('available', 'unsupported', 'unreadable')
+                  AND a.availability = o.availability
+                  AND a.file_name = o.name AND a.media_kind = o.kind AND a.media_type = o.type
+                  AND a.video_metadata_version = o.video_version AND a.video_technical_metadata_json IS o.video_json
+                  AND a.duration_ms IS o.duration AND a.width IS o.width AND a.height IS o.height
+                  AND a.media_created_at_ms IS o.media_created_at
+                  AND a.file_modified_at_ms IS (o.modified_at / 1000000)
+                  AND f.size_bytes = o.bytes AND f.modified_at_ns = o.modified_at AND f.resource_id IS o.resource
+                  AND NOT EXISTS (
+                      SELECT 1 FROM recycle_entry r WHERE r.asset_id = a.id
+                        AND r.state IN ('pending', 'recycled', 'restoring', 'purging')
+                  )
+            )
+            RETURNING relative_path
+            """,
+            arguments: arguments
+        )
+        return Set(paths.map { Data($0.utf8) })
     }
 
     func completeGeneration(_ input: FolderCompleteGenerationInput) throws -> FolderCompleteGenerationResult {

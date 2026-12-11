@@ -290,8 +290,20 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                     resourceReader: enumerationResourceReader
                 ).makeSession()
 
-                func processNextEntry() throws -> Bool {
-                    guard let entry = try session.nextEntry() else { return false }
+                func nextEntryWithProbe() throws -> (FolderEnumerationEntryKind, FolderReusableObservationProbe?)? {
+                    try autoreleasepool {
+                        guard let entry = try session.nextEntry() else { return nil }
+                        guard case let .candidateFile(relativePath, fileName) = entry else { return (entry, nil) }
+                        let live = fileResourceReader.snapshot(for: rootURL.appendingPathComponent(relativePath))
+                        guard let sizeBytes = live.sizeBytes, let modifiedAtNs = live.modifiedAtNs else { return (entry, nil) }
+                        return (entry, FolderReusableObservationProbe(
+                            relativePath: relativePath, fileName: fileName, sizeBytes: sizeBytes,
+                            modifiedAtNs: modifiedAtNs, resourceID: live.resourceID
+                        ))
+                    }
+                }
+
+                func processEntry(_ entry: FolderEnumerationEntryKind, reusableObservation: FolderReconcileAssetObservation?) throws {
                     currentCheckpoint = incrementEnumerated(currentCheckpoint)
 
                     switch entry {
@@ -301,22 +313,6 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                         throw FolderReconcileTraversalFailure.unsafeRelativePath
                     case let .candidateFile(relativePath, fileName):
                         currentCheckpoint = incrementCandidate(currentCheckpoint)
-                        let fileURL = rootURL.appendingPathComponent(relativePath)
-                        let live = fileResourceReader.snapshot(for: fileURL)
-                        let reusableObservation: FolderReconcileAssetObservation?
-                        if let sizeBytes = live.sizeBytes, let modifiedAtNs = live.modifiedAtNs {
-                            reusableObservation = try context.reconcileBatch.lookupReusableObservation(
-                                sourceID: sourceID,
-                                relativePath: relativePath,
-                                fileName: fileName,
-                                sizeBytes: sizeBytes,
-                                modifiedAtNs: modifiedAtNs,
-                                resourceID: live.resourceID
-                            )
-                        } else {
-                            reusableObservation = nil
-                        }
-
                         if let reusableObservation {
                             pendingObservations.append(reusableObservation)
                             switch reusableObservation.availability {
@@ -328,6 +324,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                                 currentCheckpoint = incrementCommitted(currentCheckpoint)
                             }
                         } else {
+                            let fileURL = rootURL.appendingPathComponent(relativePath)
                             switch classifier.classify(fileURL: fileURL, fileName: fileName) {
                             case .ignored:
                                 currentCheckpoint = incrementIgnored(currentCheckpoint)
@@ -379,26 +376,47 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                             }
                         }
                     }
-                    return true
                 }
 
-                while true {
-                    // One guarded item includes directory lookup, metadata,
-                    // decode, and source hashing. A recycle request prevents
-                    // the next item from starting and waits until this one has
-                    // released its HDD read lease.
-                    let processed: Bool
-                    if let interactiveIOGate {
-                        processed = try interactiveIOGate.withBackgroundWork {
-                            try processNextEntry()
+                while !session.isFinished {
+                    var entries: [(kind: FolderEnumerationEntryKind, probeIndex: Int?)] = []
+                    var probes: [FolderReusableObservationProbe] = []
+                    var candidateCount = 0
+                    var reachedWorkBoundary = false
+                    let candidateLimit = max(1, min(
+                        FolderEnumerationConfig.productionDefault.assetBatchLimit,
+                        enumerationConfig.assetBatchLimit - pendingObservations.count
+                    ))
+                    repeat {
+                        // Recycle can take over between individual source reads.
+                        let next: (FolderEnumerationEntryKind, FolderReusableObservationProbe?)?
+                        if let interactiveIOGate {
+                            next = try interactiveIOGate.withBackgroundWork(nextEntryWithProbe)
+                        } else {
+                            next = try nextEntryWithProbe()
                         }
-                    } else {
-                        processed = try processNextEntry()
+                        guard let (entry, probe) = next else { break }
+                        entries.append((entry, probe == nil ? nil : probes.count))
+                        if let probe { probes.append(probe) }
+                        if case .candidateFile = entry { candidateCount += 1 }
+                        reachedWorkBoundary = session.needsBoundaryFlush
+                    } while !session.isFinished && !reachedWorkBoundary && candidateCount < candidateLimit
+                    guard !entries.isEmpty else { break }
+
+                    let reusable = try context.reconcileBatch.lookupReusableObservations(sourceID: sourceID, probes: probes)
+                    for entry in entries {
+                        let observation = entry.probeIndex.flatMap { reusable[$0] }
+                        if let interactiveIOGate, observation == nil, case .candidateFile = entry.kind {
+                            try interactiveIOGate.withBackgroundWork {
+                                try autoreleasepool { try processEntry(entry.kind, reusableObservation: observation) }
+                            }
+                        } else {
+                            try autoreleasepool { try processEntry(entry.kind, reusableObservation: observation) }
+                        }
                     }
-                    guard processed else { break }
 
                     if pendingObservations.count >= enumerationConfig.assetBatchLimit
-                        || session.needsBoundaryFlush
+                        || reachedWorkBoundary
                     {
                         let flushed = try flushBatch(
                             lease: lease,

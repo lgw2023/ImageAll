@@ -44,6 +44,69 @@ final class FolderReconcileIdentityMatrixTests: XCTestCase {
         XCTAssertEqual(second[0].contentRevision, 1)
         XCTAssertEqual(second[0].sizeBytes, first[0].sizeBytes)
         XCTAssertEqual(second[0].resourceID, first[0].resourceID)
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_FOLDER_RESCAN"] == "1" {
+            try measureRepeatedScans(fixture: fixture)
+            return
+        }
+        XCTAssertEqual(second[0].lastSeenGeneration, 2)
+
+        // The file arrived unchanged, but its indexed catalog name needs repair.
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET file_name = 'outdated.png' WHERE id = ?", arguments: [first[0].id])
+        }
+        _ = try FolderReconcileTestSupport.enqueueReconcileJob(queue: queue, sourceID: sourceID)
+        XCTAssertEqual(try runOnce(coordinator: coordinator)?.snapshot.state, .completed)
+        try database.pool.write { db in
+            let matches = try String.fetchAll(db, sql: """
+                SELECT asset.id FROM asset_search JOIN asset ON asset.rowid = asset_search.rowid
+                WHERE asset_search MATCH '"a.png"'
+                """)
+            XCTAssertEqual(matches, [first[0].id])
+            try db.execute(sql: "INSERT INTO asset_search(asset_search, rank) VALUES ('integrity-check', 1)")
+        }
+
+    }
+
+    private func measureRepeatedScans(fixture: FolderReconcileTestSupport.TempFixtureRoot) throws {
+        let root = try fixture.makeRoot(label: "rescan-scale")
+        let mediaCount = 8_192
+        let data = FolderReconcileTestSupport.minimalPNGData()
+        let paths = (0..<mediaCount).map { "folder-\($0 / 128)/file-\($0).png" }
+        for path in paths {
+            try fixture.writeFile(root: root, relativePath: path, contents: data)
+        }
+
+        let (database, sourceID, coordinator, queue) = try makeScanHarness(fixture: fixture, label: "rescan-scale", root: root)
+        XCTAssertEqual(try runOnce(coordinator: coordinator)?.snapshot.state, .completed)
+        let initial = try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
+        let originalIDs = Set(initial.map(\.id))
+        XCTAssertEqual(originalIDs.count, mediaCount)
+        let changedPaths = Array(paths.prefix(4))
+
+        for round in 1...5 {
+            for workload in ["unchanged", "four_edits"] {
+                if workload == "four_edits" {
+                    for path in changedPaths {
+                        try (data + Data(repeating: 0xA5, count: round)).write(to: root.appendingPathComponent(path))
+                    }
+                }
+                _ = try FolderReconcileTestSupport.enqueueReconcileJob(queue: queue, sourceID: sourceID, jobID: UUID())
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = try XCTUnwrap(runOnce(coordinator: coordinator))
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                XCTAssertEqual(result.snapshot.state, .completed)
+                XCTAssertEqual(result.snapshot.progress.completed, mediaCount)
+
+                let rows = try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
+                XCTAssertEqual(Set(rows.map(\.id)), originalIDs)
+                XCTAssertTrue(rows.allSatisfy { $0.locatorState == "current" && $0.availability == "available" })
+                let expectedEditedRevision = workload == "four_edits" ? round + 1 : round
+                XCTAssertTrue(rows.allSatisfy { row in
+                    row.contentRevision == (changedPaths.contains(row.relativePath) ? expectedEditedRevision : 1)
+                })
+                print("FOLDER_RESCAN media=\(mediaCount) round=\(round) workload=\(workload) ms=\(elapsed)")
+            }
+        }
     }
 
     func testIdempotentRescanPreservesCompletedSHA256() throws {

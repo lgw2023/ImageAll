@@ -35,6 +35,15 @@ final class FolderReconcileEnumerationMatrixTests: XCTestCase {
             if case let .candidateFile(path, _) = entry { paths.append(path) }
         }
         XCTAssertEqual(paths, ["visible.png"])
+
+        let releasedAfterInterruption = try autoreleasepool {
+            var interrupted: FolderDirectoryEnumerationSession? = FolderDirectoryEnumerator(rootURL: root).makeSession()
+            let wasReleased = { [weak interrupted] in interrupted == nil }
+            XCTAssertNotNil(try interrupted?.nextEntry())
+            interrupted = nil
+            return wasReleased()
+        }
+        XCTAssertTrue(releasedAfterInterruption)
     }
 
     func testCombiningMarkPathPreservedWithoutNormalization() throws {
