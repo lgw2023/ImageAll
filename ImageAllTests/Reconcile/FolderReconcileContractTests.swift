@@ -482,12 +482,10 @@ final class FolderReconcileContractTests: XCTestCase {
                         leaseDurationMs: FolderReconcileTestSupport.leaseDurationMs,
                         allowedKinds: [FolderReconcileJobFactory.kind]
                     )
-                    var lastJob: JobRecordSnapshot?
                     while let result = try execution.claimAndExecuteOnce(claim) {
                         guard result.snapshot.state == .completed else {
                             throw ProductionLibraryWorkspaceError.reconcileFailed
                         }
-                        lastJob = result.snapshot
                     }
                     let rows = try database.pool.read { db in
                         try Row.fetchAll(
@@ -504,9 +502,10 @@ final class FolderReconcileContractTests: XCTestCase {
                     if names == ["first.png"] { initial.fulfill() }
                     if names == ["first.png", "second.png"] {
                         changed.fulfill()
+                        let firstRevision: Int = rows[0]["content_revision"]
+                        XCTAssertEqual(firstRevision, 1)
                         let secondRevision: Int = rows[1]["content_revision"]
-                        if secondRevision == 2, let lastJob {
-                            if FolderIncrementalRoot(root) != nil { XCTAssertEqual(lastJob.progress.completed, 1) }
+                        if secondRevision == 2 {
                             edited.fulfill()
                         }
                     }
