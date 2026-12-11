@@ -288,7 +288,7 @@ struct FolderMediaClassifier: Sendable {
         if !isCameraRaw {
             if count != 1 || cascade.isAnimatedStaticDisallowed(source: source, type: actualType) {
                 return .unsupported(
-                    metadataOrFallback(
+                    imageMetadata(
                         fileURL: fileURL,
                         mediaType: actualType,
                         source: source,
@@ -301,7 +301,7 @@ struct FolderMediaClassifier: Sendable {
 
         guard ApprovedSourceMediaTypes.contains(actualType) || isCameraRaw else {
             return .unsupported(
-                metadataOrFallback(
+                imageMetadata(
                     fileURL: fileURL,
                     mediaType: actualType,
                     source: source,
@@ -312,15 +312,9 @@ struct FolderMediaClassifier: Sendable {
         }
 
         let frameIndex = cascade.primaryFrameIndex(source: source, isCameraRaw: isCameraRaw)
-        guard let metadata = makeMetadata(
-            fileURL: fileURL,
-            mediaType: actualType,
-            source: source,
-            index: frameIndex,
-            allowNilDimensions: false,
-            relativePath: rel
-        ), metadata.width != nil, metadata.height != nil
-        else {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, frameIndex, nil) as? [CFString: Any]
+        let dimensions = logicalDimensions(properties)
+        guard dimensions.width != nil, dimensions.height != nil else {
             if isCameraRaw {
                 return classifyWithCascadeFallback(
                     fileURL: fileURL,
@@ -334,8 +328,8 @@ struct FolderMediaClassifier: Sendable {
                     mediaType: actualType,
                     width: nil,
                     height: nil,
-                    mediaCreatedAtMs: mediaCreatedAtMs(source: source, index: frameIndex),
-                    location: location(source: source, index: frameIndex),
+                    mediaCreatedAtMs: mediaCreatedAtMs(properties),
+                    location: location(properties),
                     sizeBytes: fingerprint.sizeBytes,
                     modifiedAtNs: fingerprint.modifiedAtNs,
                     resourceID: fingerprint.resourceID,
@@ -344,7 +338,9 @@ struct FolderMediaClassifier: Sendable {
             )
         }
 
-        return .available(metadata)
+        return .available(
+            makeMetadata(fileURL: fileURL, mediaType: actualType, properties: properties, dimensions: dimensions, relativePath: rel)
+        )
     }
 
     private func classifyWithCascadeFallback(
@@ -384,74 +380,58 @@ struct FolderMediaClassifier: Sendable {
         )
     }
 
-    private func metadataOrFallback(
+    private func imageMetadata(
         fileURL: URL,
         mediaType: String,
         source: CGImageSource,
         index: Int,
         relativePath: String
     ) -> FolderMediaMetadata {
-        makeMetadata(
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+        return makeMetadata(
             fileURL: fileURL,
             mediaType: mediaType,
-            source: source,
-            index: index,
-            allowNilDimensions: true,
+            properties: properties,
+            dimensions: logicalDimensions(properties),
             relativePath: relativePath
-        ) ?? FolderMediaMetadata(
-            mediaType: mediaType,
-            width: nil,
-            height: nil,
-            mediaCreatedAtMs: mediaCreatedAtMs(source: source, index: index),
-            location: location(source: source, index: index),
-            sizeBytes: fileSizeBytes(fileURL, relativePath: relativePath),
-            modifiedAtNs: modifiedAtNs(fileURL, relativePath: relativePath),
-            resourceID: resourceIdentifier(fileURL)
         )
     }
 
     private func makeMetadata(
         fileURL: URL,
         mediaType: String,
-        source: CGImageSource,
-        index: Int,
-        allowNilDimensions: Bool,
+        properties: [CFString: Any]?,
+        dimensions: (width: Int?, height: Int?),
         relativePath: String
-    ) -> FolderMediaMetadata? {
-        let dimensions = logicalDimensions(source: source, index: index)
-        if !allowNilDimensions, dimensions.width == nil || dimensions.height == nil {
-            return nil
-        }
-        return FolderMediaMetadata(
+    ) -> FolderMediaMetadata {
+        FolderMediaMetadata(
             mediaType: mediaType,
             width: dimensions.width,
             height: dimensions.height,
-            mediaCreatedAtMs: mediaCreatedAtMs(source: source, index: index),
-            location: location(source: source, index: index),
+            mediaCreatedAtMs: mediaCreatedAtMs(properties),
+            location: location(properties),
             sizeBytes: fileSizeBytes(fileURL, relativePath: relativePath),
             modifiedAtNs: modifiedAtNs(fileURL, relativePath: relativePath),
             resourceID: resourceIdentifier(fileURL)
         )
     }
 
-    private func logicalDimensions(source: CGImageSource, index: Int) -> (width: Int?, height: Int?) {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int
+    private func logicalDimensions(_ properties: [CFString: Any]?) -> (width: Int?, height: Int?) {
+        guard let width = properties?[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties?[kCGImagePropertyPixelHeight] as? Int
         else {
             return (nil, nil)
         }
 
-        let orientationValue = (properties[kCGImagePropertyOrientation] as? Int) ?? 1
+        let orientationValue = (properties?[kCGImagePropertyOrientation] as? Int) ?? 1
         if (5 ... 8).contains(orientationValue) {
             return (height, width)
         }
         return (width, height)
     }
 
-    private func mediaCreatedAtMs(source: CGImageSource, index: Int) -> Int64? {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
-              let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+    private func mediaCreatedAtMs(_ properties: [CFString: Any]?) -> Int64? {
+        guard let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any],
               let dateString = exif[kCGImagePropertyExifDateTimeOriginal] as? String
         else {
             return nil
@@ -470,12 +450,10 @@ struct FolderMediaClassifier: Sendable {
         return nil
     }
 
-    private func location(source: CGImageSource, index: Int) -> AssetLocationCoordinate? {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil)
-            as? [CFString: Any],
-            let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any],
-            let rawLatitude = numericValue(gps[kCGImagePropertyGPSLatitude]),
-            let rawLongitude = numericValue(gps[kCGImagePropertyGPSLongitude])
+    private func location(_ properties: [CFString: Any]?) -> AssetLocationCoordinate? {
+        guard let gps = properties?[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+              let rawLatitude = numericValue(gps[kCGImagePropertyGPSLatitude]),
+              let rawLongitude = numericValue(gps[kCGImagePropertyGPSLongitude])
         else {
             return nil
         }
