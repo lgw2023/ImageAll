@@ -36,6 +36,110 @@ final class DerivedImageCacheHitAndConcurrencyTests: XCTestCase {
         XCTAssertEqual(counter.value, 1)
     }
 
+    func testCancelledBrowserThumbnailLeavesTheDerivedDecodeQueue() async throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "cancel-queued-derived")
+        defer { env.cleanup() }
+        try env.seedAvailableAsset()
+        let cache = env.makeService(volumeReader: DerivedImageTestSupport.generousVolume).0
+        let loader = DerivedImageTestSupport.makeLibraryAssetImageLoader(
+            database: env.database, fileImages: cache, maximumConcurrentLoads: 8
+        )
+        let budget = DerivedImageGenerationBudget.shared
+        let occupied = expectation(description: "decode budget occupied")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let holder = Task.detached {
+            try await budget.run(estimatedBytes: Int64.max) {
+                occupied.fulfill()
+                _ = release.wait(timeout: .now() + 12)
+            }
+        }
+        await fulfillment(of: [occupied], timeout: 3)
+
+        let request = Task { try await loader.load(assetID: env.assetID, variant: .grid) }
+        for _ in 0..<1_000 {
+            if await budget.waitingRequestCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let queued = await budget.waitingRequestCount
+        XCTAssertEqual(queued, 1)
+        request.cancel()
+        do {
+            _ = try await request.value
+            XCTFail("The browser thumbnail was cancelled")
+        } catch is CancellationError {}
+        for _ in 0..<1_000 {
+            if await budget.waitingRequestCount == 0 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let remaining = await budget.waitingRequestCount
+        XCTAssertEqual(remaining, 0)
+
+        release.signal()
+        try await holder.value
+        _ = try await cache.performMaintenance()
+        XCTAssertEqual(try cache.cacheUsage().entryCount, 0)
+        let requestedAgain = try await cache.loadOrGenerate(.init(assetID: env.assetID, variant: .gridRegular))
+        XCTAssertEqual(requestedAgain.origin, .generated)
+    }
+
+    func testCancellingOneDerivedWaiterKeepsTheSharedGeneration() async throws {
+        let coordinator = DerivedImageInFlightCoordinator()
+        let assetID = UUID()
+        let version = DerivedImageRepresentationVersion.production
+        let key = DerivedImageInFlightCoordinator.DerivedImageCacheKey(
+            assetID: assetID, contentRevision: 1, representationVersion: version,
+            variant: .preview, persistence: .required
+        )
+        let payload = DerivedImagePayload(entryID: UUID(), assetID: assetID, contentRevision: 1,
+            representationVersion: version, variant: .preview, storageFormat: .jpeg,
+            pixelWidth: 1, pixelHeight: 1, encodedBytes: Data([1]), origin: .generated)
+        let started = expectation(description: "first derived operation started")
+        let budget = DerivedImageGenerationBudget(capacity: 1)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let first = Task {
+            try await coordinator.run(key: key) {
+                started.fulfill()
+                let generated = try await budget.run(estimatedBytes: 1) {
+                    guard release.wait(timeout: .now() + 8) == .success else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    return payload
+                }
+                try Task.checkCancellation()
+                return generated
+            }
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let second = Task {
+            try await coordinator.run(key: key) {
+                XCTFail("Duplicate requests should share the first operation")
+                return payload
+            }
+        }
+        for _ in 0..<1_000 {
+            if await coordinator.waiterCount(for: key) == 2 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let joined = await coordinator.waiterCount(for: key)
+        XCTAssertEqual(joined, 2)
+        first.cancel()
+        for _ in 0..<1_000 {
+            if await coordinator.waiterCount(for: key) == 1 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let active = await coordinator.waiterCount(for: key)
+        XCTAssertEqual(active, 1)
+        release.signal()
+        do {
+            _ = try await first.value
+            XCTFail("Cancelled waiter must throw")
+        } catch is CancellationError {}
+        let shared = try await second.value
+        XCTAssertEqual(shared, payload)
+    }
+
     func testLoadSnapshotMatchesLegacyReadsAndImprovesFiveRunWarmMedian() async throws {
         let env = try DerivedImageTestSupport.TempEnvironment(label: "load-snapshot-benchmark")
         defer { env.cleanup() }

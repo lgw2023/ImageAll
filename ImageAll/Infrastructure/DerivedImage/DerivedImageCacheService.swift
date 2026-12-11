@@ -283,8 +283,6 @@ actor DerivedImageGenerationBudget {
 }
 
 actor DerivedImageInFlightCoordinator {
-    private var tasks: [DerivedImageCacheKey: Task<DerivedImagePayload, Error>] = [:]
-
     struct DerivedImageCacheKey: Hashable, Sendable {
         let assetID: UUID
         let contentRevision: Int
@@ -293,19 +291,70 @@ actor DerivedImageInFlightCoordinator {
         let persistence: DerivedImagePersistence
     }
 
+    private struct Flight: Sendable {
+        let id: UUID
+        let task: Task<DerivedImagePayload, Error>
+        var waiters: Set<UUID>
+    }
+
+    private var flights: [DerivedImageCacheKey: Flight] = [:]
+
+    func waiterCount(for key: DerivedImageCacheKey) -> Int {
+        flights[key]?.waiters.count ?? 0
+    }
+
     func run(
         key: DerivedImageCacheKey,
         operation: @Sendable @escaping () async throws -> DerivedImagePayload
     ) async throws -> DerivedImagePayload {
-        if let existing = tasks[key] {
-            return try await existing.value
+        let waiterID = UUID()
+        while true {
+            try Task.checkCancellation()
+            if let retiring = flights[key], retiring.waiters.isEmpty {
+                // A decoder or file publication may still be finishing. A new
+                // request takes over this key after the old work has settled.
+                _ = await retiring.task.result
+                continue
+            }
+
+            let flight = register(waiterID, for: key, operation: operation)
+            return try await withTaskCancellationHandler {
+                // Keep the caller's cache access active until the worker exits,
+                // including synchronous work that cannot stop mid-operation.
+                let result = await flight.task.result
+                try Task.checkCancellation()
+                return try result.get()
+            } onCancel: {
+                Task { await self.cancel(waiterID, for: key, flightID: flight.id) }
+            }
         }
-        let task = Task {
-            try await operation()
+    }
+
+    private func register(
+        _ waiterID: UUID,
+        for key: DerivedImageCacheKey,
+        operation: @Sendable @escaping () async throws -> DerivedImagePayload
+    ) -> Flight {
+        if var flight = flights[key] {
+            flight.waiters.insert(waiterID)
+            flights[key] = flight
+            return flight
         }
-        tasks[key] = task
-        defer { tasks[key] = nil }
-        return try await task.value
+        let task = Task<DerivedImagePayload, Error> {
+            defer { flights[key] = nil }
+            try Task.checkCancellation()
+            return try await operation()
+        }
+        let flight = Flight(id: UUID(), task: task, waiters: [waiterID])
+        flights[key] = flight
+        return flight
+    }
+
+    private func cancel(_ waiterID: UUID, for key: DerivedImageCacheKey, flightID: UUID) {
+        guard var flight = flights[key], flight.id == flightID,
+              flight.waiters.remove(waiterID) != nil else { return }
+        flights[key] = flight
+        if flight.waiters.isEmpty { flight.task.cancel() }
     }
 }
 
@@ -504,9 +553,11 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
     }
 
     func loadOrGenerate(_ request: DerivedImageRequest) async throws -> DerivedImagePayload {
+        try Task.checkCancellation()
         await operationGate.beginAccess()
         defer { operationGate.endAccess() }
         do {
+            try Task.checkCancellation()
             guard let snapshot = try await catalogBlocking({
                 try self.repository.fetchLoadSnapshot(
                     assetID: request.assetID,
@@ -528,6 +579,8 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             return try await inFlight.run(key: key) { [self] in
                 try await self.loadOrGenerateInternal(request: request, snapshot: snapshot)
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as DerivedImageError {
             throw error
         } catch DerivedImageSecureIOError.unsafePath {
@@ -544,9 +597,11 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         assetID: UUID,
         quarantineRootURL: URL
     ) async throws -> Data {
+        try Task.checkCancellation()
         await operationGate.beginAccess()
         defer { operationGate.endAccess() }
         do {
+            try Task.checkCancellation()
             guard let context = try await catalogBlocking({
                 try self.repository.fetchRecycledFileThumbnailGenerationContext(
                     assetID: assetID
@@ -574,6 +629,8 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
                 )
             }
             return payload.encodedBytes
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as DerivedImageError {
             throw error
         } catch DerivedImageSecureIOError.unsafePath {
@@ -765,6 +822,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         request: DerivedImageRequest,
         snapshot: DerivedImageCacheLoadSnapshot
     ) async throws -> DerivedImagePayload {
+        try Task.checkCancellation()
         let session = try store.ensureLayout()
         defer { session.closeHandles() }
 
@@ -778,6 +836,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             }
         }
 
+        try Task.checkCancellation()
         guard let generation = try await catalogBlocking({
             try self.repository.fetchGenerationSnapshot(
                 assetID: request.assetID,
@@ -832,6 +891,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         context: RecycledFileThumbnailGenerationContext,
         quarantineRootURL: URL
     ) async throws -> DerivedImagePayload {
+        try Task.checkCancellation()
         let session = try store.ensureLayout()
         defer { session.closeHandles() }
 
@@ -915,11 +975,13 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         session: DerivedImageAnchoredCacheSession,
         replacementCandidate: DerivedImageCacheEntryRow?
     ) async throws -> DerivedImagePayload {
+        try Task.checkCancellation()
         let stagingName = DerivedImageCachePathLayout.stagingFileName()
         operationGate.beginGeneration(stagingName: stagingName)
         defer { operationGate.endGeneration(stagingName: stagingName) }
 
         let artifact = try renderer.render(sourceBytes: sourceBytes, variant: request.variant)
+        try Task.checkCancellation()
         guard artifact.byteSize > 0 else {
             throw DerivedImageError.derivedEncodeFailed
         }
@@ -959,6 +1021,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             )
         }
 
+        try Task.checkCancellation()
         if faultInjector.shouldFault(at: .dbPublish) {
             throw DerivedImageError.derivedCachePersistenceFailed
         }
@@ -1255,13 +1318,15 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
 
         let artifact: DerivedImageEncodedArtifact
         do {
-            let generateFromQuarantine = {
+            let generateFromQuarantine = { () throws -> DerivedImageEncodedArtifact in
+                try Task.checkCancellation()
                 switch context.mediaKind {
                 case .image:
                     let initial = try self.sourceReader.readSourceBytes(
                         rootURL: quarantineRootURL,
                         relativePath: context.quarantineRelativePath
                     )
+                    try Task.checkCancellation()
                     guard context.matchesHandleFacts(initial.initialFingerprint),
                           initial.preHandleFstat.sizeBytes == initial.postHandleFstat.sizeBytes,
                           initial.preHandleFstat.modifiedAtNs
@@ -1311,6 +1376,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
                                 for: request.variant
                             )
                         )
+                        try Task.checkCancellation()
                         return try self.renderer.render(
                             sourceBytes: posterBytes,
                             variant: request.variant,
@@ -1324,6 +1390,8 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             } else {
                 artifact = try generateFromQuarantine()
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch DerivedImageSecureIOError.ioFailure {
             throw DerivedImageError.derivedSourceUnavailable
         } catch DerivedImageSecureIOError.unsafePath {
@@ -1334,6 +1402,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             throw DerivedImageError.derivedCachePersistenceFailed
         }
 
+        try Task.checkCancellation()
         guard artifact.byteSize > 0 else {
             throw DerivedImageError.derivedEncodeFailed
         }
@@ -1342,6 +1411,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         }
         try await evictIfNeeded(incomingBytes: incomingBytes, session: session)
 
+        try Task.checkCancellation()
         if faultInjector.shouldFault(at: .dbPublish) {
             throw DerivedImageError.derivedCachePersistenceFailed
         }
@@ -1443,13 +1513,15 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         let artifact: DerivedImageEncodedArtifact
         do {
             let generateFromSource: @Sendable () throws -> DerivedImageEncodedArtifact = {
-                try self.sourceAccess.withActiveSourceRootURL(sourceID: context.sourceID) { rootURL in
+                try Task.checkCancellation()
+                return try self.sourceAccess.withActiveSourceRootURL(sourceID: context.sourceID) { rootURL in
                     switch context.mediaKind {
                     case .image:
                         let initial = try self.sourceReader.readSourceBytes(
                             rootURL: rootURL,
                             relativePath: context.relativePath
                         )
+                        try Task.checkCancellation()
                         guard context.matchesHandleFacts(initial.initialFingerprint) else {
                             throw DerivedImageError.derivedSourceChanged
                         }
@@ -1501,6 +1573,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
                                     for: request.variant
                                 )
                             )
+                            try Task.checkCancellation()
                             return try self.renderer.render(
                                 sourceBytes: posterBytes,
                                 variant: request.variant,
@@ -1539,6 +1612,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             throw DerivedImageError.derivedCachePersistenceFailed
         }
 
+        try Task.checkCancellation()
         guard artifact.byteSize > 0 else {
             throw DerivedImageError.derivedEncodeFailed
         }
@@ -1578,6 +1652,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             )
         }
 
+        try Task.checkCancellation()
         if faultInjector.shouldFault(at: .dbPublish) {
             throw DerivedImageError.derivedCachePersistenceFailed
         }

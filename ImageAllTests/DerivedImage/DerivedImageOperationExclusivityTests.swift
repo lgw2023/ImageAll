@@ -2,7 +2,7 @@ import XCTest
 @testable import ImageAll
 
 final class DerivedImageOperationExclusivityTests: XCTestCase {
-    func testMaintenanceWaitsWhileGenerationHoldsProtectedStaging() async throws {
+    func testMaintenanceWaitsForCancelledGenerationToFinishPublishing() async throws {
         let env = try DerivedImageTestSupport.TempEnvironment(label: "excl-gen-maint")
         defer { env.cleanup() }
         _ = try env.seedAvailableAsset()
@@ -12,13 +12,16 @@ final class DerivedImageOperationExclusivityTests: XCTestCase {
             volumeReader: DerivedImageTestSupport.generousVolume
         )
 
+        let request = DerivedImageRequest(assetID: env.assetID, variant: .gridSmall)
         let generationTask = Task {
-            try await service.loadOrGenerate(DerivedImageRequest(assetID: env.assetID, variant: .gridSmall))
+            try await service.loadOrGenerate(request)
         }
         let stagingName = try checkpoint.waitUntilStagingReached(timeout: 5)
         let stagingFile = DerivedImageCachePathLayout.stagingDirectory(under: env.cacheVersionRoot())
             .appendingPathComponent(stagingName)
         XCTAssertTrue(FileManager.default.fileExists(atPath: stagingFile.path))
+        generationTask.cancel()
+        let replacementTask = Task { try await service.loadOrGenerate(request) }
 
         let maintenanceFinishedEarly = expectation(description: "maintenance must not finish while generation holds gate")
         maintenanceFinishedEarly.isInverted = true
@@ -32,8 +35,15 @@ final class DerivedImageOperationExclusivityTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: stagingFile.path))
 
         checkpoint.releaseGeneration()
-        _ = try await generationTask.value
+        do {
+            _ = try await generationTask.value
+            XCTFail("The cancelled caller should not receive the published image")
+        } catch is CancellationError {}
         _ = try await maintenanceTask.value
+        let reused = try await replacementTask.value
+        let cached = try await service.loadCached(request)
+        XCTAssertEqual(cached?.entryID, reused.entryID)
+        XCTAssertEqual(cached?.encodedBytes, reused.encodedBytes)
 
         let counts = try await env.cacheArtifactCounts()
         XCTAssertEqual(counts.entries, 1)
