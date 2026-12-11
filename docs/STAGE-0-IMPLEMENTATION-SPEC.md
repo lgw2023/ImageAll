@@ -380,7 +380,7 @@ MVP 只允许一个任务调度进程。启动时必须先取得应用容器内�
 快照流程：
 
 1. 使用 SQLite online backup API 从一致性读视图写入 `Backups/<id>.tmp/` 中的数据库文件；
-2. 对目标库执行 `PRAGMA quick_check`；
+2. 将目标库收敛为单文件 DELETE journal 模式，在目标连接执行 `PRAGMA quick_check` 并读取真实 migration 历史；
 3. 生成包含 schema version、创建时间、数据库校验和的 manifest；
 4. 数据库与 manifest 都验证成功后，把整个临时目录原子重命名为 `Backups/<id>/`；
 5. 失败时删除临时产物，不影响当前主库。
@@ -393,7 +393,7 @@ manifest 是 UTF-8 JSON，`format_version = 1`，至少包含 snapshot ID、创�
 
 1. 停止调度并关闭所有数据库连接；
 2. 验证候选快照、manifest、schema version 和校验和；
-3. 从候选快照建立恢复工作副本；旧 schema 只在该工作副本迁移，随后执行 quick check；
+3. 从候选快照建立恢复工作副本并核对 migration 历史。旧 schema 先做 quick check，再在该工作副本迁移。工作副本收敛为单文件后做 quick check，确认当前完整 schema 和外键设置；
 4. 把当前故障库保留为带时间戳的副本；
 5. 以带 backup item 的原子操作把已验证工作副本替换为正式库，再重新打开并执行 quick check，不在正式路径执行 migration；
 6. 替换或重新打开后的验证失败时，把失败候选移入 quarantine，并用 backup item 或已验证的操作前快照恢复原活动库；

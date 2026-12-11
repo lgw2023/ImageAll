@@ -80,6 +80,9 @@ final class CatalogSnapshotReplacementTests: XCTestCase {
             snapshotID: UUID(),
             sourceDatabase: database
         )
+        try database.pool.write { db in
+            try db.execute(sql: "DELETE FROM job")
+        }
         try database.checkpointAndCloseForReplacement()
 
         let operationID = UUID()
@@ -92,7 +95,7 @@ final class CatalogSnapshotReplacementTests: XCTestCase {
                 liveDatabaseURL: liveURL,
                 operationID: operationID,
                 dependencies: .init(
-                    postReplaceValidator: FaultInjectingCatalogPostReplaceValidator(shouldFail: true)
+                    fileReplacer: CorruptingPublishedCatalogFileReplacer()
                 )
             )
         ) { error in
@@ -105,6 +108,7 @@ final class CatalogSnapshotReplacementTests: XCTestCase {
         let quarantineURL = liveURL.deletingLastPathComponent()
             .appendingPathComponent("ImageAll.sqlite.quarantine-\(operationIDString)")
         XCTAssertTrue(FileManager.default.fileExists(atPath: quarantineURL.path))
+        XCTAssertEqual(try CatalogSnapshotHashing.fileSize(of: quarantineURL), 1_024)
         XCTAssertFalse(CatalogDatabaseSidecarHelpers.hasSidecars(at: quarantineURL))
     }
 
@@ -280,5 +284,27 @@ final class CatalogSnapshotReplacementTests: XCTestCase {
         let quarantineURL = liveURL.deletingLastPathComponent()
             .appendingPathComponent("ImageAll.sqlite.quarantine-\(operationIDString)")
         XCTAssertFalse(FileManager.default.fileExists(atPath: quarantineURL.path))
+    }
+}
+
+private struct CorruptingPublishedCatalogFileReplacer: CatalogDatabaseFileReplacing {
+    func replaceItem(
+        at originalItemURL: URL,
+        withItemAt newItemURL: URL,
+        backupItemName: String,
+        options: FileManager.ItemReplacementOptions
+    ) throws -> URL {
+        let result = try FoundationCatalogDatabaseFileReplacer().replaceItem(
+            at: originalItemURL,
+            withItemAt: newItemURL,
+            backupItemName: backupItemName,
+            options: options
+        )
+        if backupItemName.hasPrefix("ImageAll.sqlite.pre-restore-") {
+            let file = try FileHandle(forWritingTo: result)
+            defer { try? file.close() }
+            try file.truncate(atOffset: 1_024)
+        }
+        return result
     }
 }

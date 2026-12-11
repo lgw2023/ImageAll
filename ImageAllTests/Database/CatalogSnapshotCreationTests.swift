@@ -1,4 +1,5 @@
 import GRDB
+import os
 import XCTest
 @testable import ImageAll
 
@@ -12,12 +13,26 @@ final class CatalogSnapshotCreationTests: XCTestCase {
         let snapshotID = UUID()
         let backups = SnapshotTestSupport.backupsDirectoryURL(in: root)
         let creator = CatalogSnapshotCreator(sourceDatabase: database)
+        let validationSQL = OSAllocatedUnfairLock(initialState: [String]())
         let descriptor = try creator.createManualSnapshot(
             snapshotID: snapshotID,
             createdAtMs: SnapshotTestSupport.createdAtMs,
             appVersion: SnapshotTestSupport.appVersion,
-            backupsDirectoryURL: backups
+            backupsDirectoryURL: backups,
+            dependencies: .init(destinationPreCloseHook: { queue, _ in
+                try queue.read { db in
+                    db.trace { event in
+                        guard case let .statement(statement) = event else { return }
+                        let sql = statement.sql.lowercased()
+                        if sql == "pragma journal_mode = delete" || sql == "pragma quick_check" {
+                            validationSQL.withLock { $0.append(sql) }
+                        }
+                    }
+                }
+            })
         )
+
+        XCTAssertEqual(validationSQL.withLock { $0 }, ["pragma journal_mode = delete", "pragma quick_check"])
 
         let tempURL = backups.appendingPathComponent("\(snapshotID.uuidString.lowercased()).tmp")
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.path))

@@ -159,6 +159,7 @@ extension CatalogDatabase {
         let migrator = makeMigrator()
         try migrator.migrate(queue)
 
+        try convergeToDeleteJournalOnQueue(queue)
         try queue.read { db in
             try performQuickCheck(on: db)
             try validateAppliedMigrations(db)
@@ -171,7 +172,6 @@ extension CatalogDatabase {
             }
         }
 
-        try convergeToDeleteJournalOnQueue(queue, recheckQuickCheck: true)
         try CatalogDatabaseSidecarHelpers.removeSidecarsIfPresent(at: candidateURL)
         try CatalogDatabaseSidecarHelpers.requireNoSidecars(at: candidateURL)
     }

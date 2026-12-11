@@ -333,15 +333,11 @@ struct CatalogDatabase: Sendable {
         }
     }
 
-    static func convergeToDeleteJournalOnQueue(_ queue: DatabaseQueue, recheckQuickCheck: Bool) throws {
+    /// Finish journal writes before the caller validates the single-file database.
+    static func convergeToDeleteJournalOnQueue(_ queue: DatabaseQueue) throws {
         try queue.writeWithoutTransaction { db in
             try performTruncateCheckpoint(db)
             try requireDeleteJournalMode(db, setDelete: true)
-        }
-        if recheckQuickCheck {
-            try queue.read { db in
-                try performQuickCheck(on: db)
-            }
         }
     }
 
@@ -395,7 +391,9 @@ struct CatalogDatabase: Sendable {
         var closed = false
         do {
             let initialMigrations = try queue.read { db -> [String] in
-                try performQuickCheck(on: db)
+                if runMigration {
+                    try performQuickCheck(on: db)
+                }
                 try validateAppliedMigrations(db)
                 return try readAppliedMigrationIDs(from: db)
             }
@@ -410,6 +408,7 @@ struct CatalogDatabase: Sendable {
                 try migrator.migrate(queue)
             }
 
+            try convergeToDeleteJournalOnQueue(queue)
             try queue.read { db in
                 try performQuickCheck(on: db)
                 try validateAppliedMigrations(db)
@@ -421,8 +420,6 @@ struct CatalogDatabase: Sendable {
                     throw CatalogSnapshotError.integrityCheckFailed
                 }
             }
-
-            try convergeToDeleteJournalOnQueue(queue, recheckQuickCheck: true)
         } catch let error as CatalogDatabaseError {
             try closeQueueOnce(queue, closed: &closed)
             if case let .futureSchema(applied, unknown) = error {
@@ -454,6 +451,7 @@ struct CatalogDatabase: Sendable {
         }
         var closed = false
         do {
+            try convergeToDeleteJournalOnQueue(queue)
             try queue.read { db in
                 guard try Int.fetchOne(db, sql: "PRAGMA foreign_keys") == 1 else {
                     throw CatalogSnapshotError.postReplaceValidationFailed
@@ -465,7 +463,6 @@ struct CatalogDatabase: Sendable {
                     throw CatalogSnapshotError.postReplaceValidationFailed
                 }
             }
-            try convergeToDeleteJournalOnQueue(queue, recheckQuickCheck: true)
         } catch let error as CatalogDatabaseError {
             try closeQueueOnce(queue, closed: &closed)
             throw CatalogSnapshotError.postReplaceValidationFailed
