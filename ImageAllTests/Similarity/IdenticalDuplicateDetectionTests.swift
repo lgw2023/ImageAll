@@ -1135,7 +1135,92 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         XCTAssertTrue(clusters.isEmpty)
     }
 
+    func testPerceptualCandidateLookupPreservesGreedyGroupsAndEvidence() throws {
+        let count = max(640, Int(ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_PERCEPTUAL_CLUSTER"] ?? "") ?? 640)
+        let runs = count > 640 ? 3 : 1
+        for skewed in (runs > 1 ? [false, true] : [false]) {
+            let env = try SimilarityTestSupport.Environment(label: "perceptual-corpus")
+            defer { env.cleanup() }
+            let ids = try seedPerceptualCorpus(env: env, count: skewed ? min(count, 8_192) : count, skewed: skewed)
+            let service = IdenticalDuplicateClusterService(database: env.database)
+            for run in 1...runs {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let clusters = try service.clusterIdenticalDuplicates(assetIDs: Array(ids.reversed()) + [ids[0]])
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                let expected = [
+                    IdenticalDuplicateCluster(kind: .byteIdentical, memberAssetIDs: [ids[3], ids[4]],
+                        representativeAssetID: ids[3], score: 0),
+                    IdenticalDuplicateCluster(kind: .perceptualDuplicate, memberAssetIDs: [ids[0], ids[1]],
+                        representativeAssetID: ids[0], score: 8),
+                ]
+                XCTAssertEqual(clusters.filter { $0.memberAssetIDs.contains { ids.prefix(8).contains($0) } }, expected)
+                if runs == 1 {
+                    XCTAssertEqual(clusters, expected)
+                } else {
+                    let lines: [String] = clusters.map { cluster in
+                        let members = cluster.memberAssetIDs.map(\.uuidString).joined(separator: ",")
+                        return "\(cluster.kind.rawValue) \(cluster.representativeAssetID.uuidString) \(cluster.score) \(members)"
+                    }
+                    let canonical = lines.joined(separator: "\n")
+                    let digest = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+                    print("PERCEPTUAL_CLUSTER count=\(ids.count) skewed=\(skewed) run=\(run) ms=\(elapsed) clusters=\(clusters.count) digest=\(digest)")
+                }
+            }
+        }
+    }
+
+    private func seedPerceptualCorpus(env: SimilarityTestSupport.Environment, count: Int, skewed: Bool) throws -> [UUID] {
+        let ids = (1...count).map { UUID(uuidString: String(format: "00000000-0000-4000-8000-%012llx", Int64($0)))! }
+        let distanceEight = [0, 1, 13, 14, 26, 27, 39, 52].reduce(UInt64(0)) { $0 | 1 << $1 }
+        let disjointEight = distanceEight << 2
+        let signature = Data(repeating: 20, count: 768)
+        let unrelatedSignature = Data(repeating: 255, count: 768)
+        try FolderReconcileTestSupport.seedActiveFolderSource(database: env.database, sourceID: env.sourceID, bookmark: env.bookmark)
+        var generator: UInt64 = 90501
+        try env.database.pool.write { db in
+            let asset = try db.makeStatement(sql: """
+                INSERT INTO asset (id, source_id, locator_kind, relative_path, file_name, locator_state,
+                    media_kind, media_type, content_revision, availability, record_created_at_ms, record_updated_at_ms)
+                VALUES (?, ?, 'file', ?, ?, 'current', 'image', 'public.png', ?, 'available', 0, 0)
+                """)
+            let fingerprint = try db.makeStatement(sql: """
+                INSERT INTO asset_similarity_fingerprint (asset_id, content_revision, algo_version,
+                    perceptual_hash, content_sha256, content_digest_origin, verification_signature,
+                    pixel_width, pixel_height, created_at_ms, updated_at_ms)
+                VALUES (?, 1, ?, ?, ?, ?, ?, ?, 900, 0, 0)
+                """)
+            let sourceID = env.sourceID.uuidString.lowercased()
+            for (i, id) in ids.enumerated() {
+                try autoreleasepool {
+                    let key = id.uuidString.lowercased()
+                    let name = "asset-\(i).png"
+                    try asset.execute(arguments: [key, sourceID, name, name, i == 7 ? 2 : 1])
+                    generator ^= generator << 13
+                    generator ^= generator >> 7
+                    generator ^= generator << 17
+                    let randomHash = skewed && i.isMultiple(of: 3) ? generator & 0x0fff_ffff : generator
+                    let keyHash = i < 8 ? [0, distanceEight, disjointEight, 0, 0, 0, 0, distanceEight][i] : randomHash
+                    let knownOriginal = i == 3 || i == 4
+                    try fingerprint.execute(arguments: [key, IdenticalDuplicatePolicy.perceptualAlgoVersion,
+                        PerceptualImageHash.encodeHash(keyHash), Data(repeating: 84, count: 32),
+                        knownOriginal ? AssetContentDigestOrigin.verifiedOriginalBytes.rawValue : AssetContentDigestOrigin.visualDerivative.rawValue,
+                        i == 5 ? unrelatedSignature : signature, i == 6 ? 3510 : (i >= 8 ? 2000 : 1200)])
+                }
+            }
+        }
+        return ids
+    }
+
     func testDifferentSolidColorsDoNotBecomeDeletionGradeDuplicates() throws {
+        let baseline = Data(repeating: 0, count: 768)
+        let atThreshold = Data(repeating: 12, count: 768)
+        var aboveThreshold = atThreshold
+        aboveThreshold[0] = 13
+        XCTAssertTrue(PerceptualImageHash.verificationMatches(leftSignature: baseline, leftWidth: 1920, leftHeight: 1080,
+            rightSignature: atThreshold, rightWidth: 1920, rightHeight: 1080))
+        XCTAssertFalse(PerceptualImageHash.verificationMatches(leftSignature: baseline, leftWidth: 1920, leftHeight: 1080,
+            rightSignature: aboveThreshold, rightWidth: 1920, rightHeight: 1080))
+
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
 
