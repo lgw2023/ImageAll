@@ -206,13 +206,16 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
 
         return try CatalogQueryErrorMapping.perform {
             try database.pool.read { db in
-            var arguments = StatementArguments()
-            let whereClause = try buildWhereClause(db: db, filter: request.filter, arguments: &arguments)
-            let orderClause = orderClause(for: request.sort)
-            let assetFromClause = assetFromClause(for: request.sort, filter: request.filter)
-            if let cursor = request.cursor {
-                let cursorClause = try buildCursorClause(cursor: cursor, arguments: &arguments)
-                let sql = """
+                var filterArguments = StatementArguments()
+                var canUseOrderedIndex = request.filter.folderScope == nil
+                let whereClause = try buildWhereClause(
+                    db: db, filter: request.filter, arguments: &filterArguments,
+                    canUseOrderedIndex: &canUseOrderedIndex
+                )
+                let ordering = indexedAssetOrdering(for: request.sort)
+                let orderedIndex = canUseOrderedIndex ? ordering : nil
+                let fromClause = orderedIndex.map { "FROM asset INDEXED BY \($0.index)" } ?? "FROM asset"
+                let select = """
                 SELECT
                     asset.id AS asset_id,
                     asset.source_id AS source_id,
@@ -247,64 +250,49 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                         FROM asset_tag_decision d
                         WHERE d.asset_id = asset.id AND d.decision = 'rejected'
                     ) AS rejected_tag_count
-                \(assetFromClause)
+                \(fromClause)
                 INNER JOIN source ON source.id = asset.source_id
                 WHERE asset.locator_state = 'current'
                     AND \(whereClause)
-                    AND \(cursorClause)
-                ORDER BY \(orderClause)
-                LIMIT ?
                 """
-                arguments += [request.limit]
-                let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-                return try makePageResult(rows: rows, sort: request.sort, limit: request.limit)
-            }
 
-            let sql = """
-            SELECT
-                asset.id AS asset_id,
-                asset.source_id AS source_id,
-                source.display_name AS source_display_name,
-                source.state AS source_state,
-                asset.relative_path AS relative_path,
-                asset.file_name AS file_name,
-                asset.media_kind AS media_kind,
-                asset.media_type AS media_type,
-                asset.duration_ms AS duration_ms,
-                    \(numericSortValueSQL(for: request.sort)) AS numeric_sort_value,
-                asset.media_created_at_ms AS media_created_at_ms,
-                asset.media_modified_at_ms AS media_modified_at_ms,
-                asset.file_modified_at_ms AS file_modified_at_ms,
-                asset.width AS width,
-                asset.height AS height,
-                asset.availability AS availability,
-                asset.content_revision AS content_revision,
-                \(CatalogQuerySQLHelpers.timeEmptyMarkerSQL) AS time_empty_marker,
-                \(CatalogQuerySQLHelpers.coalescedMediaTimeSQL) AS coalesced_time_ms,
-                \(CatalogQuerySQLHelpers.embeddedTimeEmptyMarkerSQL) AS embedded_time_empty_marker,
-                asset.media_created_at_ms AS embedded_time_ms,
-                \(CatalogQuerySQLHelpers.fileModifiedTimeEmptyMarkerSQL) AS file_modified_time_empty_marker,
-                asset.file_modified_at_ms AS file_modified_time_ms,
-                (
-                    SELECT COUNT(*)
-                    FROM asset_tag_decision d
-                    WHERE d.asset_id = asset.id AND d.decision = 'accepted'
-                ) AS accepted_tag_count,
-                (
-                    SELECT COUNT(*)
-                    FROM asset_tag_decision d
-                    WHERE d.asset_id = asset.id AND d.decision = 'rejected'
-                ) AS rejected_tag_count
-            \(assetFromClause)
-            INNER JOIN source ON source.id = asset.source_id
-            WHERE asset.locator_state = 'current'
-                AND \(whereClause)
-            ORDER BY \(orderClause)
-            LIMIT ?
-            """
-            arguments += [request.limit]
-            let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-            return try makePageResult(rows: rows, sort: request.sort, limit: request.limit)
+                func fetchRows(extraPredicate: String, order: String, arguments: StatementArguments, limit: Int) throws -> [Row] {
+                    try Row.fetchAll(
+                        db,
+                        sql: """
+                        \(select)
+                        \(extraPredicate)
+                        ORDER BY \(order)
+                        LIMIT ?
+                        """,
+                        arguments: arguments + [limit]
+                    )
+                }
+
+                var rows: [Row] = []
+                if let cursor = request.cursor,
+                   let orderedIndex,
+                   let ranges = indexedCursorRanges(cursor, ordering: orderedIndex)
+                {
+                    for range in ranges {
+                        let remaining = request.limit - rows.count
+                        guard remaining > 0 else { break }
+                        rows += try fetchRows(
+                            extraPredicate: "AND \(range.predicate)", order: range.order,
+                            arguments: filterArguments + range.arguments, limit: remaining
+                        )
+                    }
+                } else {
+                    var arguments = filterArguments
+                    let predicate = try request.cursor.map {
+                        try "AND " + buildCursorClause(cursor: $0, arguments: &arguments)
+                    } ?? ""
+                    rows = try fetchRows(
+                        extraPredicate: predicate, order: orderClause(for: request.sort),
+                        arguments: arguments, limit: request.limit
+                    )
+                }
+                return try makePageResult(rows: rows, sort: request.sort, limit: request.limit)
             }
         }
     }
@@ -670,82 +658,109 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         }
     }
 
+    private struct IndexedAssetOrdering {
+        let index: String
+        let marker: String
+        let value: String
+        let descending: Bool
+
+        var direction: String { descending ? "DESC" : "ASC" }
+        var comparison: String { descending ? "<" : ">" }
+        var tieOrder: String { "asset.id \(direction)" }
+        var valueOrder: String { "\(value) \(direction), \(tieOrder)" }
+        var fullOrder: String { "\(marker) ASC, \(valueOrder)" }
+    }
+
     private func orderClause(for sort: AssetPageSort) -> String {
+        if let indexed = indexedAssetOrdering(for: sort) { return indexed.fullOrder }
+        let value = numericSortValueSQL(for: sort)
+        let direction = (sort == .durationLongest || sort == .fileSizeLargest) ? "DESC" : "ASC"
+        return "(\(value) IS NULL) ASC, \(value) \(direction), asset.id \(direction)"
+    }
+
+    private func indexedAssetOrdering(for sort: AssetPageSort) -> IndexedAssetOrdering? {
         switch sort {
         case .durationShortest, .durationLongest, .fileSizeSmallest, .fileSizeLargest:
-            let value = numericSortValueSQL(for: sort)
-            let direction = (sort == .durationLongest || sort == .fileSizeLargest) ? "DESC" : "ASC"
-            return "(\(value) IS NULL) ASC, \(value) \(direction), asset.id \(direction)"
-        case .newest:
-            return """
-            \(CatalogQuerySQLHelpers.timeEmptyMarkerSQL) ASC,
-            \(CatalogQuerySQLHelpers.coalescedMediaTimeSQL) DESC,
-            asset.id DESC
-            """
-        case .oldest:
-            return """
-            \(CatalogQuerySQLHelpers.timeEmptyMarkerSQL) ASC,
-            \(CatalogQuerySQLHelpers.coalescedMediaTimeSQL) ASC,
-            asset.id ASC
-            """
-        case .embeddedTimeNewest:
-            return """
-            \(CatalogQuerySQLHelpers.embeddedTimeEmptyMarkerSQL) ASC,
-            asset.media_created_at_ms DESC,
-            asset.id DESC
-            """
-        case .embeddedTimeOldest:
-            return """
-            \(CatalogQuerySQLHelpers.embeddedTimeEmptyMarkerSQL) ASC,
-            asset.media_created_at_ms ASC,
-            asset.id ASC
-            """
-        case .fileModifiedNewest:
-            return """
-            \(CatalogQuerySQLHelpers.fileModifiedTimeEmptyMarkerSQL) ASC,
-            asset.file_modified_at_ms DESC,
-            asset.id DESC
-            """
-        case .fileModifiedOldest:
-            return """
-            \(CatalogQuerySQLHelpers.fileModifiedTimeEmptyMarkerSQL) ASC,
-            asset.file_modified_at_ms ASC,
-            asset.id ASC
-            """
+            return nil
+        case .oldest, .newest:
+            let descending = sort == .newest
+            return IndexedAssetOrdering(
+                index: descending ? "asset_current_time_desc_idx" : "asset_current_time_idx",
+                marker: CatalogQuerySQLHelpers.timeEmptyMarkerSQL,
+                value: CatalogQuerySQLHelpers.coalescedMediaTimeSQL, descending: descending
+            )
+        case .embeddedTimeOldest, .embeddedTimeNewest:
+            let descending = sort == .embeddedTimeNewest
+            return IndexedAssetOrdering(
+                index: descending ? "asset_current_embedded_time_desc_idx" : "asset_current_embedded_time_idx",
+                marker: CatalogQuerySQLHelpers.embeddedTimeEmptyMarkerSQL,
+                value: "asset.media_created_at_ms", descending: descending
+            )
+        case .fileModifiedOldest, .fileModifiedNewest:
+            let descending = sort == .fileModifiedNewest
+            return IndexedAssetOrdering(
+                index: descending ? "asset_current_file_modified_time_desc_idx" : "asset_current_file_modified_time_idx",
+                marker: CatalogQuerySQLHelpers.fileModifiedTimeEmptyMarkerSQL,
+                value: "asset.file_modified_at_ms", descending: descending
+            )
         case .fileNameAscending:
-            return """
-            \(CatalogQuerySQLHelpers.fileNamePresenceSQL) ASC,
-            asset.file_name COLLATE NOCASE ASC,
-            asset.id ASC
-            """
+            return IndexedAssetOrdering(
+                index: "asset_current_file_name_all_idx", marker: CatalogQuerySQLHelpers.fileNamePresenceSQL,
+                value: "asset.file_name COLLATE NOCASE", descending: false
+            )
         }
     }
 
-    /// Broad gallery pages are already ordered by one of these partial indexes.
-    /// Pinning that access path prevents the media-kind index from winning the
-    /// cost estimate and forcing SQLite to sort the whole matching result set.
-    private func assetFromClause(for sort: AssetPageSort, filter: AssetPageFilter) -> String {
-        if filter.folderScope != nil || CatalogQuerySQLHelpers.normalizedSearchText(filter.searchText) != nil {
-            return "FROM asset"
+    private struct AssetCursorRange {
+        let predicate: String
+        let order: String
+        let arguments: StatementArguments
+    }
+
+    /// The index orders the cursor's remaining rows in three disjoint ranges:
+    /// its own value with later IDs, later values, and the final NULL group.
+    /// Each range can seek on the index prefix and only fill the unfilled page.
+    private func indexedCursorRanges(
+        _ cursor: AssetPageCursor, ordering: IndexedAssetOrdering
+    ) -> [AssetCursorRange]? {
+        let marker: Int
+        let value: DatabaseValue?
+        let id: UUID
+        switch (cursor.sort, cursor.payload) {
+        case (.newest, .timeSort(let group, let key, let item)),
+             (.oldest, .timeSort(let group, let key, let item)),
+             (.embeddedTimeNewest, .embeddedTimeSort(let group, let key, let item)),
+             (.embeddedTimeOldest, .embeddedTimeSort(let group, let key, let item)),
+             (.fileModifiedNewest, .fileModifiedTimeSort(let group, let key, let item)),
+             (.fileModifiedOldest, .fileModifiedTimeSort(let group, let key, let item)):
+            (marker, value, id) = (group, key?.databaseValue, item)
+        case (.fileNameAscending, .fileNameSort(let group, let key, let item)):
+            (marker, value, id) = (group, key?.databaseValue, item)
+        default:
+            return nil
         }
-        switch sort {
-        case .durationShortest, .durationLongest, .fileSizeSmallest, .fileSizeLargest:
-            return "FROM asset"
-        case .newest:
-            return "FROM asset INDEXED BY asset_current_time_desc_idx"
-        case .oldest:
-            return "FROM asset INDEXED BY asset_current_time_idx"
-        case .embeddedTimeNewest:
-            return "FROM asset INDEXED BY asset_current_embedded_time_desc_idx"
-        case .embeddedTimeOldest:
-            return "FROM asset INDEXED BY asset_current_embedded_time_idx"
-        case .fileModifiedNewest:
-            return "FROM asset INDEXED BY asset_current_file_modified_time_desc_idx"
-        case .fileModifiedOldest:
-            return "FROM asset INDEXED BY asset_current_file_modified_time_idx"
-        case .fileNameAscending:
-            return "FROM asset INDEXED BY asset_current_file_name_all_idx"
+
+        let nullGroup = "\(ordering.marker) = 1 AND \(ordering.value) IS NULL"
+        let laterID = "asset.id \(ordering.comparison) ?"
+        let cursorID = CatalogQuerySQLHelpers.lowercaseUUID(id)
+        if marker == 1 {
+            return [AssetCursorRange(
+                predicate: "\(nullGroup) AND \(laterID)", order: ordering.tieOrder, arguments: [cursorID]
+            )]
         }
+        guard marker == 0, let value else { return nil }
+        let knownGroup = "\(ordering.marker) = 0"
+        return [
+            AssetCursorRange(
+                predicate: "\(knownGroup) AND \(ordering.value) = ? AND \(laterID)",
+                order: ordering.tieOrder, arguments: [value, cursorID]
+            ),
+            AssetCursorRange(
+                predicate: "\(knownGroup) AND \(ordering.value) \(ordering.comparison) ?",
+                order: ordering.valueOrder, arguments: [value]
+            ),
+            AssetCursorRange(predicate: nullGroup, order: ordering.tieOrder, arguments: []),
+        ]
     }
 
     private func buildCursorClause(cursor: AssetPageCursor, arguments: inout StatementArguments) throws -> String {
@@ -905,10 +920,83 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         """
     }
 
+    private struct AssetCandidateQuery {
+        let sql: String
+        let arguments: StatementArguments
+
+        /// Stop as soon as the candidate set exceeds a small index-driven page.
+        /// The membership query, when selected, runs in this same read snapshot.
+        func isSmall(in db: Database) throws -> Bool {
+            let probe = "SELECT 1 FROM (\(sql)) LIMIT 1 OFFSET 256"
+            return try Int.fetchOne(db, sql: probe, arguments: arguments) == nil
+        }
+
+        static func union(_ queries: [Self]) -> Self {
+            var arguments = StatementArguments()
+            for query in queries { arguments += query.arguments }
+            return Self(sql: queries.map(\.sql).joined(separator: " UNION ALL "), arguments: arguments)
+        }
+    }
+
+    private func boundedTagCandidates(
+        in db: Database, filter: AssetPageFilter
+    ) throws -> AssetCandidateQuery? {
+        // Keep the extra index work bounded even for unusually large filters.
+        let tagFilters = filter.tagDecisionFilters
+        guard !tagFilters.isEmpty, tagFilters.count <= 8 else { return nil }
+        let queries = tagFilters.map { tagFilter in
+            AssetCandidateQuery(
+                sql: "SELECT asset_id FROM asset_tag_decision INDEXED BY decision_tag_idx WHERE tag_id = ? AND decision = ?",
+                arguments: [CatalogQuerySQLHelpers.lowercaseUUID(tagFilter.tagID), tagFilter.decision.rawValue]
+            )
+        }
+        switch filter.tagMatchMode {
+        case .all:
+            // One selective member bounds an intersection. The full WHERE
+            // still checks every selected tag.
+            for query in queries where try query.isSmall(in: db) { return query }
+            return nil
+        case .any:
+            let query = AssetCandidateQuery.union(queries)
+            return try query.isSmall(in: db) ? query : nil
+        }
+    }
+
+    private func boundedTextCandidates(
+        in db: Database, phrase: String, sourceIDs: [String], tagIDs: [String]
+    ) throws -> AssetCandidateQuery? {
+        guard !sourceIDs.isEmpty || !tagIDs.isEmpty else { return nil }
+        var queries = [AssetCandidateQuery(
+            sql: "SELECT rowid FROM asset_search WHERE asset_search MATCH ?", arguments: [phrase]
+        )]
+        if !sourceIDs.isEmpty {
+            let placeholders = Array(repeating: "?", count: sourceIDs.count).joined(separator: ", ")
+            queries.append(AssetCandidateQuery(
+                sql: "SELECT rowid FROM asset WHERE source_id IN (\(placeholders))",
+                arguments: StatementArguments(sourceIDs)
+            ))
+        }
+        if !tagIDs.isEmpty {
+            let placeholders = Array(repeating: "?", count: tagIDs.count).joined(separator: ", ")
+            queries.append(AssetCandidateQuery(
+                sql: """
+                SELECT tagged.rowid
+                FROM asset_tag_decision AS d INDEXED BY decision_tag_idx
+                CROSS JOIN asset AS tagged ON tagged.id = d.asset_id
+                WHERE d.tag_id IN (\(placeholders))
+                """,
+                arguments: StatementArguments(tagIDs)
+            ))
+        }
+        let query = AssetCandidateQuery.union(queries)
+        return try query.isSmall(in: db) ? query : nil
+    }
+
     private func buildWhereClause(
         db: Database,
         filter: AssetPageFilter,
-        arguments: inout StatementArguments
+        arguments: inout StatementArguments,
+        canUseOrderedIndex: inout Bool
     ) throws -> String {
         var clauses = ["1 = 1"]
 
@@ -1100,6 +1188,11 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                     """
                 )
             }
+            if canUseOrderedIndex, let candidates = try boundedTagCandidates(in: db, filter: filter) {
+                clauses.append("asset.id IN (\(candidates.sql))")
+                arguments += candidates.arguments
+                canUseOrderedIndex = false
+            }
         }
 
         for excludedTagID in filter.excludedTagIDs {
@@ -1118,11 +1211,22 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
 
         if let searchText = CatalogQuerySQLHelpers.normalizedSearchText(filter.searchText) {
             let pattern = "%\(CatalogQuerySQLHelpers.escapeLikePattern(searchText))%"
+            // An embedded NUL is legal in a bound LIKE value but can truncate
+            // an FTS phrase. Preserve the existing evaluation for that input.
+            let canOptimizeText = !searchText.utf8.contains(0)
             let matchingSourceIDs = try String.fetchAll(
                 db,
                 sql: "SELECT id FROM source WHERE display_name LIKE ? ESCAPE '\\'",
                 arguments: [pattern]
             )
+            // The inner source join already guarantees that every remaining
+            // asset matches the query when all source names match it.
+            if canOptimizeText, !matchingSourceIDs.isEmpty,
+               matchingSourceIDs.count == (try Int.fetchOne(db, sql: "SELECT count(*) FROM source")) {
+                return clauses.joined(separator: " AND ")
+            }
+            let mayUseTextCandidates = canUseOrderedIndex && canOptimizeText
+            canUseOrderedIndex = false
             let matchingTagIDs = try String.fetchAll(
                 db,
                 sql: "SELECT id FROM tag WHERE name LIKE ? ESCAPE '\\'",
@@ -1146,6 +1250,14 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                     )
                     """
                 ]
+                if mayUseTextCandidates, let candidates = try boundedTextCandidates(
+                    in: db, phrase: trigramPhrase, sourceIDs: matchingSourceIDs, tagIDs: matchingTagIDs
+                ) {
+                    // This covers every possible OR branch. Keep the literal
+                    // verification below for trigram false positives.
+                    clauses.append("asset.rowid IN (\(candidates.sql))")
+                    arguments += candidates.arguments
+                }
                 arguments += [trigramPhrase, pattern, pattern]
             } else {
                 searchClauses = [

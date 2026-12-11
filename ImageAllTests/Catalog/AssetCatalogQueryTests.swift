@@ -1,3 +1,4 @@
+import CryptoKit
 import GRDB
 import XCTest
 @testable import ImageAll
@@ -401,7 +402,7 @@ final class AssetCatalogQueryTests: XCTestCase {
     }
 
     func testGalleryOverviewKeepsHundredThousandAssetTotalsAndEvidenceCoverageExact() throws {
-        let databaseURL = try DatabaseTestSupport.makeTempDatabaseURL()
+        let databaseURL = try makeTempDatabaseURL()
         let fixture = try CatalogQueryTestSupport.openScaleDatabase(
             at: databaseURL,
             assetCount: 100_000
@@ -1093,6 +1094,11 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertTrue(baseline.items.isEmpty)
         XCTAssertTrue(injection.items.isEmpty)
         XCTAssertTrue(quotedPhrase.items.isEmpty)
+        XCTAssertThrowsError(try fixture.query.fetchAssetPage(
+            AssetPageRequest(filter: .init(searchText: "\0abc"), sort: .newest, cursor: nil, limit: 200)
+        )) { error in
+            XCTAssertEqual(error as? CatalogQueryError, .persistenceFailure)
+        }
     }
 
     func testTwoCharacterAssetSearchKeepsLiteralLikeFallback() throws {
@@ -1415,6 +1421,10 @@ final class AssetCatalogQueryTests: XCTestCase {
     }
 
     func testTenThousandAndMillionSyntheticAssetsKeepQueryEnvelopeStable() throws {
+        if let fixtureDirectory = ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_CATALOG_SEEKS"] {
+            try measureIndexedPages(in: URL(fileURLWithPath: fixtureDirectory, isDirectory: true))
+            return
+        }
         for assetCount in [10_000, 1_000_000] {
             let databaseURL = try makeTempDatabaseURL()
             let fixture = try CatalogQueryTestSupport.openScaleDatabase(
@@ -1559,6 +1569,88 @@ final class AssetCatalogQueryTests: XCTestCase {
             add(attachment)
             XCTAssertLessThan(elapsed, threshold)
             try CatalogDatabase.closePool(fixture.database.pool)
+        }
+    }
+
+    private func measureIndexedPages(in directory: URL) throws {
+        let assetCount = 1_000_000
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("synthetic-cursor-catalog.sqlite")
+        let fileExists = FileManager.default.fileExists(atPath: path.path)
+        let database = try CatalogDatabase.open(at: path)
+        defer { try? CatalogDatabase.closePool(database.pool) }
+        let query = GRDBAssetCatalogQueryRepository(database: database)
+        let sparseTag = UUID(uuidString: "30000000-0000-4000-8000-ffffffffffff")!
+        let denseTag = UUID(uuidString: "30000000-0000-4000-8000-200000000001")!
+        let deepIndex = 100_000
+        let sparseIDs = [20, 10, 0].map(CatalogQueryTestSupport.scaleAssetID)
+        if !fileExists {
+            _ = try CatalogQueryTestSupport.seedScaleCatalog(database: database, assetCount: assetCount)
+            try database.pool.write { db in
+                try db.execute(
+                    sql: """
+                    INSERT INTO tag (id, name, normalized_name, state, created_at_ms, updated_at_ms)
+                    VALUES (?, 'Probe Scarlet', 'probe scarlet', 'active', 1, 1)
+                    """,
+                    arguments: [sparseTag.uuidString.lowercased()]
+                )
+                for id in sparseIDs {
+                    try db.execute(
+                        sql: "INSERT INTO asset_tag_decision (asset_id, tag_id, decision, updated_at_ms) VALUES (?, ?, 'accepted', 1)",
+                        arguments: [id.uuidString.lowercased(), sparseTag.uuidString.lowercased()]
+                    )
+                }
+            }
+        }
+        try database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM asset"), assetCount)
+        }
+        let timeCursor = AssetPageCursor(
+            sort: .newest,
+            payload: .timeSort(
+                timeEmptyMarker: 0, coalescedTimeMs: 1_700_000_000_000 + Int64(deepIndex),
+                assetID: CatalogQueryTestSupport.scaleAssetID(deepIndex)
+            )
+        )
+        let deepNameIndex = 900_000
+        func fileCursor(index: Int, name: String?) -> AssetPageCursor {
+            AssetPageCursor(sort: .fileNameAscending, payload: .fileNameSort(
+                hasFileName: name == nil ? 1 : 0, fileName: name,
+                assetID: CatalogQueryTestSupport.scaleAssetID(index)
+            ))
+        }
+        let denseFilter = AssetPageFilter(tagDecisionFilters: [.init(tagID: denseTag, decision: .accepted)])
+        let sparseFilter = AssetPageFilter(tagDecisionFilters: [.init(tagID: sparseTag, decision: .accepted)])
+        let cases: [(String, AssetPageRequest, [UUID])] = [
+            ("deep_time", .init(filter: .init(), sort: .newest, cursor: timeCursor, limit: 100),
+             stride(from: deepIndex - 1, through: deepIndex - 100, by: -1).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("deep_tag", .init(filter: denseFilter, sort: .newest, cursor: timeCursor, limit: 100),
+             stride(from: deepIndex - 10, through: deepIndex - 1_000, by: -10).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("deep_name", .init(filter: .init(), sort: .fileNameAscending, cursor: fileCursor(
+                index: deepNameIndex, name: "asset-900000.jpg"), limit: 100),
+             stride(from: deepNameIndex + 2, through: deepNameIndex + 200, by: 2).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("deep_unnamed", .init(filter: .init(), sort: .fileNameAscending, cursor: fileCursor(
+                index: deepNameIndex + 1, name: nil), limit: 100),
+             stride(from: deepNameIndex + 3, through: deepNameIndex + 201, by: 2).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("rare_tag", .init(filter: sparseFilter, sort: .newest, cursor: nil, limit: 100), sparseIDs),
+            ("rare_tag_search", .init(filter: .init(searchText: "Probe Scarlet"), sort: .newest, cursor: nil, limit: 100), sparseIDs),
+            ("dense_search", .init(filter: .init(searchText: "Synthetic"), sort: .newest, cursor: nil, limit: 100),
+             (assetCount - 100 ..< assetCount).reversed().map(CatalogQueryTestSupport.scaleAssetID)),
+            ("plain_first", .init(filter: .init(), sort: .newest, cursor: nil, limit: 100),
+             (assetCount - 100 ..< assetCount).reversed().map(CatalogQueryTestSupport.scaleAssetID)),
+        ]
+        for (name, request, ids) in cases {
+            let expected = try query.fetchAssetPage(request)
+            XCTAssertEqual(expected.items.map(\.assetID), ids)
+            let hash = SHA256.hash(data: Data(String(reflecting: expected).utf8))
+            let digest = hash.map { String(format: "%02x", $0) }.joined()
+            for sample in 1...15 {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = try query.fetchAssetPage(request)
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(result, expected)
+                print("CATALOG_SEEK name=\(name) round=\(sample) ns=\(elapsed) sha256=\(digest)")
+            }
         }
     }
 
