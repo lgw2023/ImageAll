@@ -28,7 +28,11 @@ final class CatalogBootstrapTests: XCTestCase {
         try StartupTestSupport.makePathsResolver(root: root).ensureRequiredDirectories(for: paths)
 
         let callLog = CatalogBootstrapCallLog()
-        let dependencies = StartupTestSupport.makeDependencies(root: root, callLog: callLog)
+        let dependencies = StartupTestSupport.makeDependencies(
+            root: root,
+            callLog: callLog,
+            openCurrentSchema: { _ in throw CatalogDatabaseError.integrityCheckFailed }
+        )
         let result = CatalogBootstrapCoordinator(dependencies: dependencies).bootstrap()
         guard case let .ready(token) = result else {
             return XCTFail("Expected ready")
@@ -106,6 +110,23 @@ final class CatalogBootstrapTests: XCTestCase {
         XCTAssertTrue(
             try FileManager.default.contentsOfDirectory(atPath: paths.backupsDirectory.path).isEmpty
         )
+
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_CATALOG_STARTUP"] == "1" {
+            let scaleRoot = try StartupTestSupport.makeTempRoot(testCase: self)
+            let scalePaths = try StartupTestSupport.resolvedPaths(root: scaleRoot)
+            try StartupTestSupport.makePathsResolver(root: scaleRoot).ensureRequiredDirectories(for: scalePaths)
+            let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: scalePaths.catalogDatabaseURL, assetCount: 100_000)
+            try fixture.database.pool.close()
+            let coordinator = CatalogBootstrapCoordinator(dependencies: StartupTestSupport.makeDependencies(root: scaleRoot))
+            var samples: [Duration] = []
+            for _ in 0..<10 {
+                let start = ContinuousClock.now
+                guard case let .ready(scaleToken) = coordinator.bootstrap() else { return XCTFail("Expected ready") }
+                samples.append(ContinuousClock.now - start)
+                try scaleToken.close()
+            }
+            print("catalog_startup assets=100000 samples=\(samples)")
+        }
     }
 
     func testCurrentSchemaInCleanWALModeStartsWithoutPersistedSidecars() throws {

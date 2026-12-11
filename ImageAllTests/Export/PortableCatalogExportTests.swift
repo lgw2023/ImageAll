@@ -146,6 +146,10 @@ final class PortableCatalogExportTests: XCTestCase {
         try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: true)
         let database = try CatalogDatabase.open(at: databaseURL)
         try insertPortableFacts(into: database)
+        let longSourceName = String(repeating: "相机\n", count: 20_000)
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = ? WHERE kind = 'photos'", arguments: [longSourceName])
+        }
 
         let result = try PortableCatalogExporter(database: database).export(
             PortableCatalogExportRequest(
@@ -205,6 +209,7 @@ final class PortableCatalogExportTests: XCTestCase {
             "00000000-0000-0000-0000-000000000001",
             "00000000-0000-0000-0000-000000000002",
         ])
+        XCTAssertEqual(sources[1]["display_name"] as? String, longSourceName)
         let assets = try jsonLines(at: result.bundleURL.appendingPathComponent("assets.jsonl"))
         XCTAssertTrue(assets[0]["photos_local_identifier"] is NSNull)
         XCTAssertTrue(assets[1]["relative_path"] is NSNull)
@@ -343,6 +348,10 @@ final class PortableCatalogExportTests: XCTestCase {
         XCTAssertLessThan(elapsed, threshold)
 
         let byteCount = manifest.files.reduce(Int64(0)) { $0 + $1.byteCount }
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_PORTABLE_EXPORT"] == "1" {
+            let digests = manifest.files.map { "\($0.filename)=\($0.sha256)" }.joined(separator: " ")
+            print("portable_export assets=\(assetCount) elapsed=\(elapsed) bytes=\(byteCount) \(digests)")
+        }
         let attachment = XCTAttachment(
             string: "assets=\(assetCount) export_seconds=\(elapsed) export_bytes=\(byteCount)"
         )

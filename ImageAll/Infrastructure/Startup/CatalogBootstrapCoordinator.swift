@@ -191,9 +191,10 @@ struct CatalogBootstrapCoordinator: Sendable {
         }
 
         let inspection: FormalDatabaseInspection
+        let inspectedDatabase: CatalogDatabase?
         do {
             dependencies.blockingWorkProbe?(.inspect)
-            inspection = try CatalogDatabase.inspectFormalDatabaseForStartup(
+            (inspection, inspectedDatabase) = try CatalogDatabase.inspectFormalDatabaseForStartup(
                 at: paths.catalogDatabaseURL
             )
             dependencies.callLog?.record(.inspect)
@@ -233,7 +234,7 @@ struct CatalogBootstrapCoordinator: Sendable {
         let database: CatalogDatabase
         do {
             dependencies.blockingWorkProbe?(.finalOpen)
-            database = try dependencies.openCurrentSchema(paths.catalogDatabaseURL)
+            database = try inspectedDatabase ?? dependencies.openCurrentSchema(paths.catalogDatabaseURL)
             openedDatabase = database
             dependencies.callLog?.record(.finalOpen)
         } catch let error as CatalogDatabaseError {

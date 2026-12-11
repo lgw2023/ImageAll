@@ -152,6 +152,7 @@ struct NoPortableExportFaultInjector: PortableExportFaultInjecting {
 
 struct PortableCatalogExporter: Sendable {
     static let currentFormatVersion = 3
+    fileprivate static let bufferSize = 65_536
 
     let database: CatalogDatabase
 
@@ -325,6 +326,8 @@ private extension PortableCatalogExporter {
 
         var count = 0
         do {
+            var buffer = Data(capacity: Self.bufferSize)
+            let lineBreak = Data([0x0a])
             let cursor = try Row.fetchCursor(db, sql: spec.sql)
             while let row = try cursor.next() {
                 let object = try spec.jsonObject(from: row)
@@ -332,9 +335,21 @@ private extension PortableCatalogExporter {
                     throw PortableCatalogExportError.validationFailed
                 }
                 let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-                try handle.write(contentsOf: data)
-                try handle.write(contentsOf: Data([0x0a]))
+                if data.count >= Self.bufferSize - buffer.count, !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                if data.count >= Self.bufferSize {
+                    try handle.write(contentsOf: data)
+                    try handle.write(contentsOf: lineBreak)
+                } else {
+                    buffer.append(data)
+                    buffer.append(0x0a)
+                }
                 count += 1
+            }
+            if !buffer.isEmpty {
+                try handle.write(contentsOf: buffer)
             }
             try handle.synchronize()
             try handle.close()
@@ -374,24 +389,30 @@ private enum PortableExportFileValidator {
         var recordCount = 0
         do {
             while true {
-                let chunk = try handle.read(upToCount: 65_536) ?? Data()
+                let chunk = try handle.read(upToCount: PortableCatalogExporter.bufferSize) ?? Data()
                 if chunk.isEmpty { break }
                 guard byteCount <= Int64.max - Int64(chunk.count) else {
                     throw PortableCatalogExportError.validationFailed
                 }
                 byteCount += Int64(chunk.count)
                 hasher.update(data: chunk)
+                var lineStart = buffer.startIndex
+                var searchStart = buffer.endIndex
                 buffer.append(chunk)
 
-                while let newline = buffer.firstIndex(of: 0x0a) {
-                    let line = Data(buffer[..<newline])
-                    buffer.removeSubrange(...newline)
+                while let newline = buffer[searchStart...].firstIndex(of: 0x0a) {
+                    let line = buffer[lineStart..<newline]
                     guard !line.isEmpty,
                           (try JSONSerialization.jsonObject(with: line)) is [String: Any]
                     else {
                         throw PortableCatalogExportError.validationFailed
                     }
                     recordCount += 1
+                    lineStart = buffer.index(after: newline)
+                    searchStart = lineStart
+                }
+                if lineStart != buffer.startIndex {
+                    buffer.removeSubrange(..<lineStart)
                 }
             }
             try handle.close()
