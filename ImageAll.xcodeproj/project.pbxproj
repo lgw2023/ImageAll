@@ -213,6 +213,7 @@
 		RR0000010000000000000007 /* FolderMediaClassifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0001010000000000000007 /* FolderMediaClassifier.swift */; };
 		RR0000010000000000000008 /* GRDBFolderReconcileRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0001010000000000000008 /* GRDBFolderReconcileRepository.swift */; };
 		RR0000010000000000000009 /* FolderReconcileHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0001010000000000000009 /* FolderReconcileHandler.swift */; };
+		RR0000010000000000000014 /* FolderIncrementalReconcile.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0001010000000000000014 /* FolderIncrementalReconcile.swift */; };
 		RR0000010000000000000012 /* FolderInfrastructurePorts.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0001010000000000000012 /* FolderInfrastructurePorts.swift */; };
 		RR0000010000000000000010 /* StrictJSONValidation.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0001010000000000000010 /* StrictJSONValidation.swift */; };
 		RR0000010000000000000011 /* FolderMovePathProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = RR0001010000000000000011 /* FolderMovePathProbe.swift */; };
@@ -550,6 +551,7 @@
 		RR0001010000000000000007 /* FolderMediaClassifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderMediaClassifier.swift; sourceTree = "<group>"; };
 		RR0001010000000000000008 /* GRDBFolderReconcileRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GRDBFolderReconcileRepository.swift; sourceTree = "<group>"; };
 		RR0001010000000000000009 /* FolderReconcileHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderReconcileHandler.swift; sourceTree = "<group>"; };
+		RR0001010000000000000014 /* FolderIncrementalReconcile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderIncrementalReconcile.swift; sourceTree = "<group>"; };
 		RR0001010000000000000012 /* FolderInfrastructurePorts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderInfrastructurePorts.swift; sourceTree = "<group>"; };
 		RR0001010000000000000010 /* StrictJSONValidation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StrictJSONValidation.swift; sourceTree = "<group>"; };
 		RR0001010000000000000011 /* FolderMovePathProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderMovePathProbe.swift; sourceTree = "<group>"; };
@@ -1297,6 +1299,7 @@
 				RR0001010000000000000007 /* FolderMediaClassifier.swift */,
 				RR0001010000000000000008 /* GRDBFolderReconcileRepository.swift */,
 				RR0001010000000000000009 /* FolderReconcileHandler.swift */,
+				RR0001010000000000000014 /* FolderIncrementalReconcile.swift */,
 				RR0001010000000000000012 /* FolderInfrastructurePorts.swift */,
 			);
 			path = Reconcile;
@@ -1835,6 +1838,7 @@
 			RR0000010000000000000007 /* FolderMediaClassifier.swift in Sources */,
 			RR0000010000000000000008 /* GRDBFolderReconcileRepository.swift in Sources */,
 			RR0000010000000000000009 /* FolderReconcileHandler.swift in Sources */,
+			RR0000010000000000000014 /* FolderIncrementalReconcile.swift in Sources */,
 			RR0000010000000000000012 /* FolderInfrastructurePorts.swift in Sources */,
 				II0000010000000000000001 /* V003AddDerivedImageCacheMigration.swift in Sources */,
 				KK0000010000000000000001 /* V004AddPersonalizationMigration.swift in Sources */,

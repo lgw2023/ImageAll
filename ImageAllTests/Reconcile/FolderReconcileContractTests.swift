@@ -180,6 +180,161 @@ final class FolderReconcileContractTests: XCTestCase {
         XCTAssertEqual(evidence.activeJobCount, 1)
     }
 
+    func testWatchedInPlaceEditsAndFullRecovery() throws {
+        let fixture = FolderReconcileTestSupport.TempFixtureRoot()
+        defer { fixture.cleanup() }
+        let root = try fixture.makeRoot(label: "watched-edit")
+        guard FolderIncrementalRoot(root) != nil else { throw XCTSkip("Local APFS required") }
+        let bookmark = Data("watched-edit-bookmark".utf8)
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let sourceID = UUID()
+        try FolderReconcileTestSupport.seedActiveFolderSource(database: database, sourceID: sourceID, bookmark: bookmark)
+        let queue = FolderReconcileTestSupport.makeQueue(database: database)
+        let clock = FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs)
+        let bookmarkPort = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: root])
+        let benchmark = ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_WATCHED_RECONCILE"]
+        let liveEvents = benchmark?.hasPrefix("live-") == true
+        let fullScan = benchmark?.hasSuffix("baseline") == true
+        let streams = TestFolderEventStreamFactory()
+        let eventSignal = DispatchSemaphore(value: 0)
+        let streamFactory: any FolderFileSystemEventStreamFactory = liveEvents
+            ? FoundationFolderFileSystemEventStreamFactory() : streams
+        let tracker = fullScan ? nil : FolderIncrementalReconcileTracker()
+        let monitor = FolderSourceMonitoringCoordinator(
+            repository: GRDBFolderSourceAuthorizationRepository(database: database), bookmarkPort: bookmarkPort,
+            rootValidator: FolderRootValidator(), dirtyTrigger: FolderSourceDirtyTrigger(database: database, clock: clock),
+            streamFactory: streamFactory, clock: clock, incrementalTracker: tracker
+        )
+        let execution = FolderReconcileTestSupport.makeCoordinator(queue: queue, handler: FolderReconcileHandler(
+            rootAccess: FolderReconcileTestSupport.makeSourceAccess(database: database, bookmarkPort: bookmarkPort),
+            incrementalTracker: tracker
+        ))
+        defer { monitor.stop() }
+
+        func runJob() throws -> JobRecordSnapshot {
+            let result = try XCTUnwrap(execution.claimAndExecuteOnce(ClaimNextInput(
+                owner: "watched-edit", leaseDurationMs: 60_000
+            )))
+            XCTAssertEqual(result.snapshot.state, .completed)
+            XCTAssertTrue(try queue.isSourceReconcileClean(sourceID: sourceID))
+            return result.snapshot
+        }
+        func requestFullScan() throws {
+            try monitor.requestFullReconcile(sourceID: sourceID) {
+                let command = try FolderReconcileJobFactory.makeEnqueueCommand(
+                    jobID: UUID(), sourceID: sourceID, notBeforeMs: clock.nowMs
+                )
+                _ = try queue.enqueueOrReuseActive(command)
+            }
+        }
+        func catalogRows() throws -> [FolderReconcileTestSupport.AssetRow] {
+            try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
+        }
+        func sendEdits(_ urls: [URL]) {
+            streams.send(.init(eventCount: urls.count, flags: [], modifiedFilePaths: urls.map(\.path)))
+        }
+
+        let fileCount = benchmark == nil ? 6 : 8_192
+        let bytes = FolderReconcileTestSupport.minimalPNGData() + Data([0])
+        let fixedDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let files = try (0..<fileCount).map { index in
+            try fixture.writeFile(root: root, relativePath: "folder-\(index / 128)/file-\(index).png",
+                                  contents: bytes, modificationDate: fixedDate)
+        }
+        if liveEvents {
+            // Keep the large fixture's write burst outside the live watch.
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+        try monitor.start(onChange: { if liveEvents { eventSignal.signal() } })
+        if liveEvents { XCTAssertEqual(eventSignal.wait(timeout: .now() + 5), .success) }
+        XCTAssertEqual(try runJob().progress.completed, fileCount)
+        let initialRows = try catalogRows()
+        let query = GRDBAssetCatalogQueryRepository(database: database)
+        let folders = try query.fetchSourceFolders(sourceID: sourceID)
+
+        if let benchmark {
+            let changed = Array(files.prefix(liveEvents ? 1 : 4))
+            let changedPaths = Set(changed.map { String($0.path.dropFirst(root.path.count + 1)) })
+            let initialIDs = initialRows.map(\.id)
+            for round in 1...5 {
+                if liveEvents {
+                    Thread.sleep(forTimeInterval: 0.35)
+                    XCTAssertEqual(eventSignal.wait(timeout: .now()), .timedOut, "No preceding event may enter this sample")
+                }
+                let beforeWrite = DispatchTime.now().uptimeNanoseconds
+                for url in changed {
+                    let handle = try FileHandle(forWritingTo: url)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data([UInt8(round)]))
+                    try handle.close()
+                }
+                let sinceWrite = DispatchTime.now().uptimeNanoseconds
+                if liveEvents {
+                    XCTAssertEqual(eventSignal.wait(timeout: .now() + 5), .success)
+                } else {
+                    sendEdits(changed)
+                }
+                let queued = DispatchTime.now().uptimeNanoseconds
+                let job = try runJob()
+                let end = DispatchTime.now().uptimeNanoseconds
+                XCTAssertEqual(job.progress.completed, fullScan ? fileCount : changed.count)
+                let rows = try catalogRows()
+                XCTAssertEqual(rows.map(\.id), initialIDs)
+                XCTAssertTrue(rows.allSatisfy { $0.availability == "available" && $0.locatorState == "current" &&
+                    $0.contentRevision == (changedPaths.contains($0.relativePath) ? round + 1 : 1)
+                })
+                XCTAssertEqual(try query.fetchSourceFolders(sourceID: sourceID), folders)
+                print("FOLDER_WATCHED files=\(fileCount) edits=\(changed.count) route=\(benchmark) round=\(round) job_ns=\(end - queued) event_to_clean_ns=\(end - sinceWrite) write_to_clean_ns=\(end - beforeWrite)")
+            }
+            return
+        }
+
+        let first = try XCTUnwrap(initialRows.first)
+        let digest = Data(repeating: 0xA5, count: 32)
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE file_fingerprint SET sha256 = ? WHERE asset_id = ?",
+                           arguments: [digest, first.id])
+        }
+        let originalFingerprint = FoundationFolderFileResourceReader().snapshot(for: files[0])
+        try (bytes.dropLast() + Data([1])).write(to: files[0])
+        try FileManager.default.setAttributes([.modificationDate: fixedDate], ofItemAtPath: files[0].path)
+        XCTAssertEqual(FoundationFolderFileResourceReader().snapshot(for: files[0]), originalFingerprint)
+        try (bytes + Data([2])).write(to: files[1])
+        sendEdits([files[0]])
+        sendEdits([files[1], files[0]])
+        XCTAssertEqual(try runJob().progress.completed, 2, "Only the two proven edits need scanning")
+        let sparse = try catalogRows()
+        XCTAssertEqual(sparse.map(\.id), initialRows.map(\.id))
+        XCTAssertEqual(sparse.map(\.contentRevision), [2, 2, 1, 1, 1, 1])
+        XCTAssertEqual(sparse.map(\.lastSeenGeneration), [2, 2, 1, 1, 1, 1])
+        XCTAssertNil(sparse[0].sha256)
+        XCTAssertEqual(try query.fetchSourceFolders(sourceID: sourceID), folders)
+
+        try (bytes + Data([3])).write(to: files[2])
+        sendEdits([files[2]])
+        try requestFullScan()
+        XCTAssertEqual(try runJob().progress.completed, fileCount, "A manual request still visits the entire folder")
+
+        try FileManager.default.removeItem(at: files[5])
+        try (bytes + Data([4])).write(to: files[3])
+        sendEdits([files[3]])
+        streams.send(.init(eventCount: 1, flags: [.mustScanSubdirectories, .kernelDropped]))
+        XCTAssertEqual(try runJob().progress.completed, fileCount - 1)
+        XCTAssertEqual(try catalogRows().last?.availability, "missing")
+
+        // The event alone cannot justify updating a newly substituted inode.
+        let oldURL = files[4]
+        let temporaryFile = try fixture.writeFile(root: root, relativePath: "substitute.png", contents: bytes + Data([5]))
+        try FileManager.default.removeItem(at: oldURL)
+        try FileManager.default.moveItem(at: temporaryFile, to: oldURL)
+        sendEdits([oldURL])
+        XCTAssertEqual(try runJob().progress.completed, fileCount - 1)
+        let replaced = try catalogRows().filter { $0.relativePath == "folder-0/file-4.png" }
+        XCTAssertEqual(replaced.map(\.locatorState), ["current", "historical"])
+        XCTAssertEqual(replaced.last?.id, initialRows[4].id)
+    }
+
     func testFolderMonitorRootLossMarksSourceUnavailableAndStopsAccess() throws {
         let fixture = FolderReconcileTestSupport.TempFixtureRoot()
         defer { fixture.cleanup() }
@@ -295,7 +450,8 @@ final class FolderReconcileContractTests: XCTestCase {
             database: database,
             bookmarkPort: bookmarkPort
         )
-        let handler = FolderReconcileHandler(rootAccess: access)
+        let tracker = FolderIncrementalReconcileTracker()
+        let handler = FolderReconcileHandler(rootAccess: access, incrementalTracker: tracker)
         let execution = FolderReconcileTestSupport.makeCoordinator(
             queue: queue,
             handler: handler
@@ -306,13 +462,16 @@ final class FolderReconcileContractTests: XCTestCase {
             rootValidator: FolderRootValidator(),
             dirtyTrigger: FolderSourceDirtyTrigger(database: database, clock: clock),
             streamFactory: FoundationFolderFileSystemEventStreamFactory(latency: 0.05),
-            clock: clock
+            clock: clock,
+            incrementalTracker: tracker
         )
         let workerQueue = DispatchQueue(label: "ImageAllTests.fsevents-reconcile")
         let initial = expectation(description: "initial reconcile")
         initial.assertForOverFulfill = false
         let changed = expectation(description: "event-driven reconcile")
         changed.assertForOverFulfill = false
+        let edited = expectation(description: "event-driven in-place edit")
+        edited.assertForOverFulfill = false
         let failure = LockedFailure()
 
         try monitor.start {
@@ -323,28 +482,39 @@ final class FolderReconcileContractTests: XCTestCase {
                         leaseDurationMs: FolderReconcileTestSupport.leaseDurationMs,
                         allowedKinds: [FolderReconcileJobFactory.kind]
                     )
+                    var lastJob: JobRecordSnapshot?
                     while let result = try execution.claimAndExecuteOnce(claim) {
                         guard result.snapshot.state == .completed else {
                             throw ProductionLibraryWorkspaceError.reconcileFailed
                         }
+                        lastJob = result.snapshot
                     }
-                    let names = try database.pool.read { db in
-                        try String.fetchAll(
+                    let rows = try database.pool.read { db in
+                        try Row.fetchAll(
                             db,
                             sql: """
-                            SELECT file_name FROM asset
+                            SELECT file_name, content_revision FROM asset
                             WHERE source_id = ? AND availability = 'available'
                             ORDER BY file_name
                             """,
                             arguments: [sourceID.uuidString.lowercased()]
                         )
                     }
+                    let names: [String] = rows.map { $0["file_name"] }
                     if names == ["first.png"] { initial.fulfill() }
-                    if names == ["first.png", "second.png"] { changed.fulfill() }
+                    if names == ["first.png", "second.png"] {
+                        changed.fulfill()
+                        let secondRevision: Int = rows[1]["content_revision"]
+                        if secondRevision == 2, let lastJob {
+                            if FolderIncrementalRoot(root) != nil { XCTAssertEqual(lastJob.progress.completed, 1) }
+                            edited.fulfill()
+                        }
+                    }
                 } catch {
                     failure.record(error)
                     initial.fulfill()
                     changed.fulfill()
+                    edited.fulfill()
                 }
             }
         }
@@ -352,13 +522,17 @@ final class FolderReconcileContractTests: XCTestCase {
         XCTAssertNil(failure.message)
 
         let secondData = firstData + Data([0x00])
-        try secondData.write(to: root.appendingPathComponent("second.png"))
+        let secondURL = root.appendingPathComponent("second.png")
+        try secondData.write(to: secondURL)
 
         wait(for: [changed], timeout: 5)
+        let editedData = secondData + Data([0x01])
+        try editedData.write(to: secondURL)
+        wait(for: [edited], timeout: 5)
         monitor.stop()
         XCTAssertNil(failure.message)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("first.png")), firstData)
-        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("second.png")), secondData)
+        XCTAssertEqual(try Data(contentsOf: secondURL), editedData)
         XCTAssertEqual(bookmarkPort.scopeStartCount, bookmarkPort.scopeStopCount)
     }
 

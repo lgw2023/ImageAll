@@ -859,6 +859,9 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
                     (resource_id IS NULL AND ? IS NULL)
                     OR resource_id = ?
                   )
+                  AND EXISTS (
+                    SELECT 1 FROM asset WHERE id = file_fingerprint.asset_id AND content_revision = ?
+                  )
                 """,
                 arguments: [
                     fileSHA256,
@@ -867,6 +870,7 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
                     expectedModifiedAtNs,
                     expectedResourceID,
                     expectedResourceID,
+                    contentRevision,
                 ]
             )
             guard db.changesCount == 1 else {

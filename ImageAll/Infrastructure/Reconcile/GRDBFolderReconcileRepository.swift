@@ -338,20 +338,18 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
     func completeGeneration(_ input: FolderCompleteGenerationInput) throws -> FolderCompleteGenerationResult {
         var successorJobID: UUID?
         let nowMs = queue.clock.nowMs
-        let progress = try monotonicProgress(
-            lease: input.lease,
-            checkpoint: input.checkpoint
-        )
         let jobCheckpoint = try makeJobCheckpoint(input.checkpoint)
 
         let snapshot = try queue.runLeaseProtectedTransaction(lease: input.lease) { db in
-            try validateCompleteInput(db: db, input: input)
-
             let jobRow = try requireRunningJob(db: db, lease: input.lease)
+            try validateCompleteInput(jobRow: jobRow, input: input)
             let persistedSnapshot = try JobPersistenceMapping.snapshot(from: jobRow)
             let control = persistedSnapshot.controlRequest
+            let source = control == .none ? try requireActiveFolderSource(db: db, sourceID: input.sourceID) : nil
 
-            if control == .none {
+            if let source, let incremental = input.incremental {
+                try applyIncrementalCompletion(db: db, source: source, input: input, incremental: incremental, nowMs: nowMs)
+            } else if source != nil {
                 try db.execute(
                     sql: """
                     UPDATE asset SET
@@ -413,7 +411,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                     persistedSnapshot.notBeforeMs,
                     jobCheckpoint.version,
                     jobCheckpoint.data,
-                    progress.completed,
+                    max(persistedSnapshot.progress.completed, input.checkpoint.candidateFiles),
                     nowMs,
                     input.lease.jobID.uuidString.lowercased(),
                     input.lease.leaseOwner,
@@ -424,13 +422,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 throw JobQueueError.staleLease(input.lease.jobID)
             }
 
-            if control == .none {
-                let currentDirtyEpoch: Int = try Int.fetchOne(
-                    db,
-                    sql: "SELECT dirty_epoch FROM source WHERE id = ?",
-                    arguments: [input.sourceID.uuidString.lowercased()]
-                ) ?? input.startedDirtyEpoch
-
+            if let source {
+                let currentDirtyEpoch: Int = source["dirty_epoch"]
                 if currentDirtyEpoch != input.startedDirtyEpoch {
                     let newJobID = UUID()
                     successorJobID = newJobID
@@ -454,6 +447,48 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
             checkpoint: input.checkpoint,
             successorJobID: successorJobID
         )
+    }
+
+    private func applyIncrementalCompletion(
+        db: Database, source: Row, input: FolderCompleteGenerationInput,
+        incremental: FolderCompleteGenerationInput.Incremental, nowMs: Int64
+    ) throws {
+        let bookmark: Data? = source["bookmark"]
+        let generation: Int = source["scan_generation"]
+        let dirtyEpoch: Int = source["dirty_epoch"]
+        let observations = incremental.observations
+        let count = observations.count
+        guard input.lease.attempts == 1, bookmark == incremental.bookmark,
+              generation == input.generation, dirtyEpoch == input.startedDirtyEpoch,
+              (1...FolderIncrementalReconcileTracker.pathLimit).contains(count),
+              input.checkpoint.committedAssets == count,
+              input.checkpoint.candidateFiles == count,
+              input.checkpoint.enumeratedEntries == count,
+              Set(observations.map { Data($0.relativePath.utf8) }).count == count
+        else { throw FolderReconcileRepositoryError.incrementalUnavailable }
+
+        // A sparse transaction can update an existing tree member, but cannot
+        // add, remove, resurrect or relocate one.
+        let indexedStates: Set<String> = ["available", "unsupported", "unreadable"]
+        for observation in observations {
+            try validateObservation(observation)
+            guard indexedStates.contains(observation.availability.rawValue),
+                  let resourceID = observation.resourceID,
+                  let existing = try fetchCurrentAsset(db: db, sourceID: input.sourceID, relativePath: observation.relativePath),
+                  indexedStates.contains(existing.availability),
+                  existing.resourceID == resourceID,
+                  let lastSeen = existing.lastSeenGeneration, lastSeen < generation,
+                  existing.contentRevision < Int.max,
+                  case .retain = resolveSamePathIdentity(existing: existing, observation: observation)
+            else { throw FolderReconcileRepositoryError.incrementalUnavailable }
+
+            try updateRetainedAsset(
+                db: db, assetID: existing.assetID, observation: observation, generation: generation,
+                contentRevision: existing.contentRevision + 1,
+                refreshLocation: fingerprintChanged(existing: existing, observation: observation),
+                nowMs: nowMs, invalidateDigest: true
+            )
+        }
     }
 
     func stopIncomplete(_ input: FolderStopIncompleteInput) throws -> FolderBatchCommitResult {
@@ -544,8 +579,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         }
     }
 
-    private func validateCompleteInput(db: Database, input: FolderCompleteGenerationInput) throws {
-        let jobRow = try requireRunningJob(db: db, lease: input.lease)
+    private func validateCompleteInput(jobRow: Row, input: FolderCompleteGenerationInput) throws {
         try validateJobKindAndVersion(jobRow: jobRow)
         try validateJobSourceConsistency(jobRow: jobRow, sourceID: input.sourceID)
         try validateGenerationConsistency(
@@ -557,10 +591,6 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         )
         try validateCheckpointValueDomain(input.checkpoint)
 
-        let control: String = jobRow["control_request"]
-        if control == JobControlRequest.none.rawValue {
-            _ = try requireActiveFolderSource(db: db, sourceID: input.sourceID)
-        }
     }
 
     private func validateStopInput(db: Database, input: FolderStopIncompleteInput) throws {
@@ -960,7 +990,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         generation: Int,
         contentRevision: Int,
         refreshLocation: Bool,
-        nowMs: Int64
+        nowMs: Int64,
+        invalidateDigest: Bool = false
     ) throws {
         let previousVideoVersion: Int
         if observation.mediaKind == .video {
@@ -1009,7 +1040,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 assetID.uuidString.lowercased(),
             ]
         )
-        try upsertFingerprint(db: db, assetID: assetID, observation: observation)
+        try upsertFingerprint(db: db, assetID: assetID, observation: observation, invalidateDigest: invalidateDigest)
         // A stable fingerprint means this is the same content. Preserve any
         // richer Photos or manually resolved location row, including place_id,
         // instead of replacing it with the folder decoder's best-effort facts.
@@ -1269,7 +1300,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
     private func upsertFingerprint(
         db: Database,
         assetID: UUID,
-        observation: FolderReconcileAssetObservation
+        observation: FolderReconcileAssetObservation,
+        invalidateDigest: Bool = false
     ) throws {
         try db.execute(
             sql: """
@@ -1280,7 +1312,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 modified_at_ns = excluded.modified_at_ns,
                 resource_id = excluded.resource_id,
                 sha256 = CASE
-                    WHEN file_fingerprint.size_bytes = excluded.size_bytes
+                    WHEN ? = 0 AND file_fingerprint.size_bytes = excluded.size_bytes
                      AND file_fingerprint.modified_at_ns = excluded.modified_at_ns
                     THEN file_fingerprint.sha256
                     ELSE NULL
@@ -1291,6 +1323,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 observation.sizeBytes!,
                 observation.modifiedAtNs!,
                 observation.resourceID,
+                invalidateDigest,
             ]
         )
     }
@@ -1419,6 +1452,7 @@ private struct ExistingAssetRecord {
 }
 
 enum FolderReconcileRepositoryError: Error, Equatable {
+    case incrementalUnavailable
     case checkpointInvalid
     case sourceNotFound
     case sourceNotActive

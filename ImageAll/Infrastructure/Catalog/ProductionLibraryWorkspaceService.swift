@@ -2555,7 +2555,9 @@ struct ProductionLibraryWorkspaceService:
                 sourceID: source.id,
                 notBeforeMs: clock.nowMs
             )
-            _ = try queue.enqueueOrReuseActive(command)
+            try folderSourceMonitor.requestFullReconcile(sourceID: source.id) {
+                _ = try queue.enqueueOrReuseActive(command)
+            }
         }
         for source in try photosConnection.fetchSources()
             where source.kind == .photos && source.state == .active && requested.contains(source.id)

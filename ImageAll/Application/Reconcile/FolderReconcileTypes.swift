@@ -148,12 +148,31 @@ struct FolderAssetBatchInput: Sendable {
 }
 
 struct FolderCompleteGenerationInput: Sendable {
+    struct Incremental: Sendable {
+        let bookmark: Data
+        let observations: [FolderReconcileAssetObservation]
+    }
+
     let lease: JobLeaseToken
     let sourceID: UUID
     let generation: Int
     let startedDirtyEpoch: Int
     let checkpoint: FolderReconcileCheckpointV1
     let leaseDurationMs: Int64
+    let incremental: Incremental?
+
+    init(
+        lease: JobLeaseToken, sourceID: UUID, generation: Int, startedDirtyEpoch: Int,
+        checkpoint: FolderReconcileCheckpointV1, leaseDurationMs: Int64, incremental: Incremental? = nil
+    ) {
+        self.lease = lease
+        self.sourceID = sourceID
+        self.generation = generation
+        self.startedDirtyEpoch = startedDirtyEpoch
+        self.checkpoint = checkpoint
+        self.leaseDurationMs = leaseDurationMs
+        self.incremental = incremental
+    }
 }
 
 struct FolderStopIncompleteInput: Sendable {

@@ -334,8 +334,10 @@ cache key 至少包含 asset ID、content revision、representation version、va
 
 > 延后：不阻塞首个“连接—扫描—浏览”产品闭环，转入加速计划技术债。
 
-- watcher 先建立，再启动 reconcile；每次 App 启动都排一次 reconcile；
+- watcher 先建立，再启动 reconcile。启动策略允许恢复监听后延后扫描。
 - FSEvents 只推进 dirty epoch 和合并 Job，不直接写 Asset；
+- Mac 本地 APFS 来源在同一监听会话内完成全扫后，自动任务可只读取最多 16 个已入库文件的原地内容修改。路径、资源 ID、来源授权和 dirty epoch 均须匹配。局部写入与 Job 完成同属租约保护事务，更新文件修订并清除旧 SHA-256。
+- 手动对账、监听中断、其他事件类型或无法证明原资产身份时执行全扫。局部任务的路径仅保存在内存，重试或重启后的任务执行全扫。
 - dropped/wrap/MustScanSubDirs 统一完整重扫；rootChanged/unmount 变 unavailable；
 - pause/cancel/retry 只使用阶段 0 已批准状态机的合法边界；
 - 活动 projection 只含聚合阶段、数量、时长、安全错误码和真实可用控制。

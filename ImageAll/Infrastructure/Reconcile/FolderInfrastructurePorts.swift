@@ -98,6 +98,13 @@ struct FoundationEnumerationResourceReader: FolderEnumerationResourceReading, Se
     }
 }
 
+struct FolderSourceDirtyRevision {
+    let generation: Int
+    let previousEpoch: Int
+    let dirtyEpoch: Int
+    let insertedJobID: UUID?
+}
+
 struct FolderSourceDirtyTrigger: Sendable {
     let database: CatalogDatabase
     let clock: any JobClock
@@ -115,20 +122,28 @@ struct FolderSourceDirtyTrigger: Sendable {
 
     @discardableResult
     func recordEventBatch(sourceID: UUID, eventCount: Int) throws -> Bool {
+        try recordRevision(sourceID: sourceID, eventCount: eventCount) != nil
+    }
+
+    func recordRevision(sourceID: UUID, eventCount: Int) throws -> FolderSourceDirtyRevision? {
         let delta = max(1, eventCount)
         return try database.pool.write { db in
             let sourceIDString = sourceID.uuidString.lowercased()
-            try db.execute(
+            guard let row = try Row.fetchOne(
+                db,
                 sql: """
                 UPDATE source SET dirty_epoch = dirty_epoch + ?, updated_at_ms = ?
                 WHERE id = ? AND kind = 'folder' AND state = 'active'
                       AND id NOT IN (SELECT source_id FROM phone_library_source)
+                RETURNING scan_generation, dirty_epoch
                 """,
                 arguments: [delta, clock.nowMs, sourceIDString]
+            ) else { return nil }
+            let dirtyEpoch: Int = row["dirty_epoch"]
+            return FolderSourceDirtyRevision(
+                generation: row["scan_generation"], previousEpoch: dirtyEpoch - delta, dirtyEpoch: dirtyEpoch,
+                insertedJobID: try enqueueIfNeeded(sourceID: sourceID, db: db)
             )
-            guard db.changesCount == 1 else { return false }
-            try enqueueIfNeeded(sourceID: sourceID, db: db)
-            return true
         }
     }
 
@@ -150,12 +165,12 @@ struct FolderSourceDirtyTrigger: Sendable {
             if try SourceReconcileFreshnessSQL.isSourceReconcileClean(sourceID: sourceID, db: db) {
                 return false
             }
-            try enqueueIfNeeded(sourceID: sourceID, db: db)
+            _ = try enqueueIfNeeded(sourceID: sourceID, db: db)
             return true
         }
     }
 
-    private func enqueueIfNeeded(sourceID: UUID, db: Database) throws {
+    private func enqueueIfNeeded(sourceID: UUID, db: Database) throws -> UUID? {
         let coalescingKey = FolderReconcileJobFactory.coalescingKey(sourceID: sourceID)
         let activeJobExists = try Bool.fetchOne(
             db,
@@ -168,13 +183,14 @@ struct FolderSourceDirtyTrigger: Sendable {
             """,
             arguments: [coalescingKey]
         ) ?? false
-        guard !activeJobExists else { return }
+        guard !activeJobExists else { return nil }
         let command = try FolderReconcileJobFactory.makeEnqueueCommand(
             jobID: idGenerator(),
             sourceID: sourceID,
             notBeforeMs: clock.nowMs
         )
         try JobInsertInTransaction.insertPendingJob(db, command: command, nowMs: clock.nowMs)
+        return command.id
     }
 }
 
@@ -196,6 +212,13 @@ struct FolderFileSystemEventFlags: OptionSet, Sendable {
 struct FolderFileSystemEventBatch: Sendable {
     let eventCount: Int
     let flags: FolderFileSystemEventFlags
+    let modifiedFilePaths: [String]?
+
+    init(eventCount: Int, flags: FolderFileSystemEventFlags, modifiedFilePaths: [String]? = nil) {
+        self.eventCount = eventCount
+        self.flags = flags
+        self.modifiedFilePaths = modifiedFilePaths
+    }
 }
 
 protocol FolderFileSystemEventStream: AnyObject, Sendable {
@@ -242,13 +265,14 @@ private final class FolderFileSystemEventCallbackBox: @unchecked Sendable {
 }
 
 private let folderFileSystemEventCallback: FSEventStreamCallback = {
-    _, info, eventCount, _, rawFlags, _ in
+    _, info, eventCount, eventPaths, rawFlags, _ in
     guard let info else { return }
     let callback = Unmanaged<FolderFileSystemEventCallbackBox>
         .fromOpaque(info)
         .takeUnretainedValue()
         .callback
-    let flags = UnsafeBufferPointer(start: rawFlags, count: eventCount).reduce(
+    let eventFlags = UnsafeBufferPointer(start: rawFlags, count: eventCount)
+    let flags = eventFlags.reduce(
         into: FolderFileSystemEventFlags()
     ) { aggregate, rawFlag in
         if rawFlag & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
@@ -270,7 +294,19 @@ private let folderFileSystemEventCallback: FSEventStreamCallback = {
             aggregate.insert(.unmounted)
         }
     }
-    callback(FolderFileSystemEventBatch(eventCount: eventCount, flags: flags))
+    let required = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
+    let allowed = required | FSEventStreamEventFlags(kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemCreated)
+    let modifiedFilePaths: [String]?
+    if (1...FolderIncrementalReconcileTracker.pathLimit).contains(eventCount),
+       flags.isEmpty, eventFlags.allSatisfy({ $0 & required == required && $0 & ~allowed == 0 }) {
+        let paths = UnsafeBufferPointer(
+            start: eventPaths.assumingMemoryBound(to: Optional<UnsafePointer<CChar>>.self), count: eventCount
+        )
+        modifiedFilePaths = paths.compactMap { $0.flatMap { String(validatingUTF8: $0) } }
+    } else {
+        modifiedFilePaths = nil
+    }
+    callback(FolderFileSystemEventBatch(eventCount: eventCount, flags: flags, modifiedFilePaths: modifiedFilePaths))
 }
 
 private final class FoundationFolderFileSystemEventStream: FolderFileSystemEventStream, @unchecked Sendable {
@@ -376,12 +412,14 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
     private let rootValidator: FolderRootValidator
     private let dirtyTrigger: FolderSourceDirtyTrigger
     private let streamFactory: any FolderFileSystemEventStreamFactory
+    private let incrementalTracker: FolderIncrementalReconcileTracker?
     private let clock: any JobClock
     private let lock = NSLock()
     private let operationLock = NSRecursiveLock()
     private let volumeNotificationCenter: NotificationCenter?
     private let recoveryQueue = DispatchQueue(label: "com.imageall.folder-source-recovery", qos: .utility)
     private var mountObserver: (any NSObjectProtocol)?
+    private var unmountObserver: (any NSObjectProtocol)?
     private var monitoringGeneration: UUID?
     private var sessions: [UUID: Session] = [:]
     private var onChange: (@Sendable () -> Void)?
@@ -393,7 +431,8 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
         dirtyTrigger: FolderSourceDirtyTrigger,
         streamFactory: any FolderFileSystemEventStreamFactory,
         clock: any JobClock = SystemJobClock(),
-        volumeNotificationCenter: NotificationCenter? = nil
+        volumeNotificationCenter: NotificationCenter? = nil,
+        incrementalTracker: FolderIncrementalReconcileTracker? = nil
     ) {
         self.repository = repository
         self.bookmarkPort = bookmarkPort
@@ -402,6 +441,7 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
         self.streamFactory = streamFactory
         self.clock = clock
         self.volumeNotificationCenter = volumeNotificationCenter
+        self.incrementalTracker = incrementalTracker
     }
 
     deinit {
@@ -421,6 +461,7 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
             mountObserver = volumeNotificationCenter.addObserver(
                 forName: NSWorkspace.didMountNotification, object: nil, queue: nil
             ) { [weak self] _ in
+                self?.incrementalTracker?.invalidateAll()
                 self?.recoveryQueue.async { [weak self] in
                     guard let self else { return }
                     self.operationLock.withLock {
@@ -428,6 +469,11 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
                         try? self.synchronize(enqueueInitialReconciles: false)
                     }
                 }
+            }
+            unmountObserver = volumeNotificationCenter.addObserver(
+                forName: NSWorkspace.didUnmountNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.incrementalTracker?.invalidateAll()
             }
         }
         try synchronize(enqueueInitialReconciles: enqueueInitialReconciles)
@@ -457,12 +503,15 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
             } else { sources.append(source) }
         }
         let activeIDs = Set(sources.filter { $0.state == .active }.map(\.id))
-        let removedSessions = lock.withLock { () -> [Session] in
-            let removed = sessions.compactMap { activeIDs.contains($0.key) ? nil : $0.value }
+        let removedSessions = lock.withLock {
+            let removed = sessions.filter { !activeIDs.contains($0.key) }
             sessions = sessions.filter { activeIDs.contains($0.key) }
             return removed
         }
-        removedSessions.forEach { $0.stop() }
+        for (sourceID, session) in removedSessions {
+            incrementalTracker?.start(sourceID: sourceID, session: nil)
+            session.stop()
+        }
 
         for source in sources {
             let alreadyWatching = lock.withLock { sessions[source.id] != nil }
@@ -487,6 +536,9 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
                     continue
                 }
                 lock.withLock { sessions[source.id] = session }
+                if let incrementalTracker, let root = FolderIncrementalRoot(session.rootURL) {
+                    incrementalTracker.start(sourceID: source.id, session: .init(id: session.id, root: root))
+                }
                 if restored { notifyChange() }
                 // Soft auth restore may activate many large folders at once. Keep
                 // security-scoped sessions alive for reads, but skip the initial
@@ -515,13 +567,28 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
             volumeNotificationCenter?.removeObserver(mountObserver)
             self.mountObserver = nil
         }
-        let stoppedSessions = lock.withLock { () -> [Session] in
-            let stopped = Array(sessions.values)
+        if let unmountObserver {
+            volumeNotificationCenter?.removeObserver(unmountObserver)
+            self.unmountObserver = nil
+        }
+        let stoppedSessions = lock.withLock {
+            let stopped = sessions
             sessions.removeAll()
             onChange = nil
             return stopped
         }
-        stoppedSessions.forEach { $0.stop() }
+        for (sourceID, session) in stoppedSessions {
+            incrementalTracker?.start(sourceID: sourceID, session: nil)
+            session.stop()
+        }
+    }
+
+    func requestFullReconcile(sourceID: UUID, enqueue: () throws -> Void) rethrows {
+        if let incrementalTracker {
+            try incrementalTracker.requestFull(sourceID: sourceID, enqueue: enqueue)
+        } else {
+            try enqueue()
+        }
     }
 
     private func makeSession(for source: StoredFolderSourceRecord) throws -> Session {
@@ -566,6 +633,7 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
         defer { operationLock.unlock() }
         guard lock.withLock({ sessions[sourceID]?.id == sessionID }) else { return }
         if batch.flags.indicatesRootUnavailable {
+            incrementalTracker?.start(sourceID: sourceID, session: nil)
             try? repository.updateObservedAccessState(
                 sourceID: sourceID,
                 state: .unavailable,
@@ -577,12 +645,15 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
             return
         }
 
-        if (try? dirtyTrigger.recordEventBatch(
-            sourceID: sourceID,
-            eventCount: batch.eventCount
-        )) == true {
-            notifyChange()
+        let changed: Bool?
+        if let incrementalTracker {
+            changed = try? incrementalTracker.recordEvents(sourceID: sourceID, sessionID: sessionID, batch: batch) {
+                try dirtyTrigger.recordRevision(sourceID: sourceID, eventCount: batch.eventCount)
+            }
+        } else {
+            changed = try? dirtyTrigger.recordEventBatch(sourceID: sourceID, eventCount: batch.eventCount)
         }
+        if changed == true { notifyChange() }
     }
 
     private func notifyChange() {

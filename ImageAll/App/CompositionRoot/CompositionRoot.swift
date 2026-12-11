@@ -217,6 +217,7 @@ struct CompositionRoot {
             relationshipChecker: FoundationFolderRootRelationshipChecker(),
             clock: clock
         )
+        let incrementalTracker = FolderIncrementalReconcileTracker()
         let folderSourceMonitor = FolderSourceMonitoringCoordinator(
             repository: sourceRepository,
             bookmarkPort: bookmark,
@@ -227,11 +228,13 @@ struct CompositionRoot {
             ),
             streamFactory: FoundationFolderFileSystemEventStreamFactory(),
             clock: clock,
-            volumeNotificationCenter: NSWorkspace.shared.notificationCenter
+            volumeNotificationCenter: NSWorkspace.shared.notificationCenter,
+            incrementalTracker: incrementalTracker
         )
         let handler = FolderReconcileHandler(
             rootAccess: sourceAccess,
-            interactiveIOGate: interactiveIOGate
+            interactiveIOGate: interactiveIOGate,
+            incrementalTracker: incrementalTracker
         )
         let photosConnection = PhotosLibraryConnectionService(
             database: runtime.database,

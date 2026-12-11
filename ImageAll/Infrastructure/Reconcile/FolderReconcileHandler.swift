@@ -9,6 +9,14 @@ struct FolderReconcileSourceAccessService: Sendable {
     var onScopeStop: (@Sendable () -> Void)?
 
     func withActiveSourceRootURL<T>(sourceID: UUID, allowManagedPhoneSource: Bool = true, perform: (URL) throws -> T) throws -> T {
+        try withActiveSourceRoot(sourceID: sourceID, allowManagedPhoneSource: allowManagedPhoneSource) { url, _ in
+            try perform(url)
+        }
+    }
+
+    func withActiveSourceRoot<T>(
+        sourceID: UUID, allowManagedPhoneSource: Bool, perform: (URL, Data) throws -> T
+    ) throws -> T {
         if !allowManagedPhoneSource, try repository.isManagedPhoneSource(sourceID) {
             throw FolderReconcileHandlerError.sourceUnavailable
         }
@@ -32,7 +40,7 @@ struct FolderReconcileSourceAccessService: Sendable {
 
     private func resolveAccess<T>(
         source: StoredFolderSourceRecord,
-        perform: (URL) throws -> T
+        perform: (URL, Data) throws -> T
     ) throws -> T {
         let resolved: BookmarkResolveResult
         do {
@@ -77,22 +85,23 @@ struct FolderReconcileSourceAccessService: Sendable {
             throw FolderReconcileHandlerError.authorizationRequired
         }
 
-        if resolved.isStale {
-            do {
-                try refreshStaleBookmarkInCurrentScope(sourceID: source.id, resolvedURL: resolved.url)
-            } catch {
-                throw FolderReconcileHandlerError.authorizationRequired
-            }
+        let bookmark: Data
+        do {
+            bookmark = try resolved.isStale
+                ? refreshStaleBookmarkInCurrentScope(sourceID: source.id, resolvedURL: resolved.url)
+                : source.bookmark
+        } catch {
+            throw FolderReconcileHandlerError.authorizationRequired
         }
 
-        return try perform(resolved.url)
+        return try perform(resolved.url, bookmark)
     }
 
     func validateRootContinuity(at url: URL) -> FolderRootValidationOutcome {
         rootValidator.validateRoot(at: url)
     }
 
-    private func refreshStaleBookmarkInCurrentScope(sourceID: UUID, resolvedURL: URL) throws {
+    private func refreshStaleBookmarkInCurrentScope(sourceID: UUID, resolvedURL: URL) throws -> Data {
         let newBookmark: Data
         do {
             newBookmark = try bookmarkPort.createReadOnlyBookmark(for: resolvedURL)
@@ -106,6 +115,7 @@ struct FolderReconcileSourceAccessService: Sendable {
             bookmark: newBookmark,
             nowMs: clock.nowMs
         )
+        return newBookmark
     }
 
     private func persistAccessObservation(
@@ -135,6 +145,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
     let fileResourceReader: any FolderFileResourceReading
     let enumerationResourceReader: any FolderEnumerationResourceReading
     let interactiveIOGate: InteractiveIOPriorityGate?
+    let incrementalTracker: FolderIncrementalReconcileTracker?
 
     var kind: String { FolderReconcileJobFactory.kind }
     var supportedPayloadVersions: Set<Int> { [FolderReconcileJobFactory.payloadVersion] }
@@ -145,13 +156,15 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
         enumerationConfig: FolderEnumerationConfig = .productionDefault,
         fileResourceReader: any FolderFileResourceReading = FoundationFolderFileResourceReader(),
         enumerationResourceReader: any FolderEnumerationResourceReading = FoundationEnumerationResourceReader(),
-        interactiveIOGate: InteractiveIOPriorityGate? = nil
+        interactiveIOGate: InteractiveIOPriorityGate? = nil,
+        incrementalTracker: FolderIncrementalReconcileTracker? = nil
     ) {
         self.rootAccess = rootAccess
         self.enumerationConfig = enumerationConfig
         self.fileResourceReader = fileResourceReader
         self.enumerationResourceReader = enumerationResourceReader
         self.interactiveIOGate = interactiveIOGate
+        self.incrementalTracker = incrementalTracker
     }
 
     func execute(
@@ -283,7 +296,37 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
         let classifier = FolderMediaClassifier(resourceReader: fileResourceReader)
 
         do {
-            try rootAccess.withActiveSourceRootURL(sourceID: sourceID, allowManagedPhoneSource: false) { rootURL in
+            try rootAccess.withActiveSourceRoot(sourceID: sourceID, allowManagedPhoneSource: false) { rootURL, bookmark in
+                let watcher = incrementalTracker?.session(sourceID: sourceID, root: FolderIncrementalRoot(rootURL))
+                if let incrementalTracker, let plan = incrementalTracker.plan(
+                    sourceID: sourceID, session: watcher, jobID: lease.jobID, begin: begin
+                ), let observations = readIncrementalObservations(plan: plan, rootURL: rootURL, classifier: classifier),
+                   case .valid = rootAccess.validateRootContinuity(at: rootURL) {
+                    let checkpoint = FolderReconcileCheckpointV1(
+                        generation: begin.generation, startedDirtyEpoch: begin.startedDirtyEpoch,
+                        attempt: lease.attempts, enumeratedEntries: observations.count,
+                        candidateFiles: observations.count, committedAssets: observations.count,
+                        unsupportedAssets: observations.count { $0.availability == .unsupported },
+                        unreadableAssets: observations.count { $0.availability == .unreadable }
+                    )
+                    do {
+                        let result = try incrementalTracker.finishIncremental(sourceID: sourceID, plan: plan) {
+                            try context.reconcileBatch.completeGeneration(.init(
+                                lease: lease, sourceID: sourceID, generation: begin.generation,
+                                startedDirtyEpoch: begin.startedDirtyEpoch, checkpoint: checkpoint,
+                                leaseDurationMs: context.leaseDurationMs,
+                                incremental: .init(bookmark: bookmark, observations: observations)
+                            ))
+                        }
+                        if let result {
+                            currentCheckpoint = result.checkpoint
+                            return
+                        }
+                    } catch FolderReconcileRepositoryError.incrementalUnavailable {
+                        // The lease and generation remain usable for ordinary traversal.
+                    }
+                }
+
                 let session = FolderDirectoryEnumerator(
                     rootURL: rootURL,
                     config: enumerationConfig,
@@ -459,7 +502,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                 }
 
                 if finalFlush.jobSnapshot.state == .running {
-                    _ = try context.reconcileBatch.completeGeneration(
+                    let result = try context.reconcileBatch.completeGeneration(
                         FolderCompleteGenerationInput(
                             lease: lease,
                             sourceID: sourceID,
@@ -469,6 +512,9 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                             leaseDurationMs: context.leaseDurationMs
                         )
                     )
+                    if let watcher, FolderIncrementalRoot(rootURL) == watcher.root {
+                        incrementalTracker?.finishedFullScan(sourceID: sourceID, session: watcher, result: result)
+                    }
                 }
             }
         } catch FolderReconcileTraversalFailure.unsafeRelativePath {
@@ -512,6 +558,46 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
             progress: JobProgress(completed: finalProgress, total: nil),
             settledByHandler: true
         )
+    }
+
+    private func readIncrementalObservations(
+        plan: FolderIncrementalReconcileTracker.Plan, rootURL: URL, classifier: FolderMediaClassifier
+    ) -> [FolderReconcileAssetObservation]? {
+        let root = plan.session.root
+        var observations: [FolderReconcileAssetObservation] = []
+        var identities: [FolderIncrementalFileIdentity] = []
+        for path in plan.paths {
+            func read() -> (FolderReconcileAssetObservation, FolderIncrementalFileIdentity)? {
+                guard let name = RelativePathRules.fileName(from: path),
+                      !ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(name),
+                      let identity = FolderIncrementalFileIdentity(root: root, relativePath: path) else { return nil }
+                let url = rootURL.appendingPathComponent(path)
+                let availability: AssetAvailability
+                let metadata: FolderMediaMetadata
+                switch classifier.classify(fileURL: url, fileName: name) {
+                case let .available(value): (availability, metadata) = (.available, value)
+                case let .unsupported(value): (availability, metadata) = (.unsupported, value)
+                case let .unreadable(value): (availability, metadata) = (.unreadable, value)
+                case .ignored: return nil
+                }
+                guard metadata.hasProvenFingerprint, metadata.resourceID != nil else { return nil }
+                return (makeObservation(relativePath: path, fileName: name, availability: availability, metadata: metadata), identity)
+            }
+
+            let result: (FolderReconcileAssetObservation, FolderIncrementalFileIdentity)?
+            if let interactiveIOGate {
+                result = interactiveIOGate.withBackgroundWork { autoreleasepool(invoking: read) }
+            } else {
+                result = autoreleasepool(invoking: read)
+            }
+            guard let (observation, identity) = result else { return nil }
+            observations.append(observation)
+            identities.append(identity)
+        }
+        guard FolderIncrementalRoot(rootURL) == root,
+              zip(plan.paths, identities).allSatisfy({ FolderIncrementalFileIdentity(root: root, relativePath: $0.0) == $0.1 })
+        else { return nil }
+        return observations
     }
 
     private func requireProvenFingerprint(_ metadata: FolderMediaMetadata) throws {

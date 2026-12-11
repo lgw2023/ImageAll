@@ -914,7 +914,7 @@ enum SourceReconcileFreshnessSQL {
                        WHERE j.source_id = s.id
                            AND j.kind IN (?, ?)
                            AND j.state = 'completed'
-                       ORDER BY j.updated_at_ms DESC
+                       ORDER BY j.updated_at_ms DESC, j.scan_generation DESC
                        LIMIT 1
                    ) AS last_completed_dirty_epoch
             FROM source s
