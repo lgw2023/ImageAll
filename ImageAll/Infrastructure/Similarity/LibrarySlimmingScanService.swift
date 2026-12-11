@@ -99,12 +99,8 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         mediaKind: MediaKind,
         onProgress: LibrarySlimmingScanProgressHandler? = nil
     ) throws -> LibrarySlimmingScanResult {
-        let requestedSeeds = Array(Set(seedAssetIDs)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
-        let requestedUniverse = Array(Set(universeAssetIDs).union(requestedSeeds)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
+        let requestedSeeds = Set(seedAssetIDs).sorted()
+        let requestedUniverse = Set(universeAssetIDs).union(requestedSeeds).sorted()
         let universe = try retainingRequestedMedia(
             assetIDs: requestedUniverse,
             mediaKind: mediaKind
@@ -196,9 +192,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         let clusters = (identicalMapped + sceneClusters).sorted(by: Self.clusterSort)
         return LibrarySlimmingScanResult(
             clusters: clusters,
-            pendingAnalysisAssetIDs: Array(Set(seedPending)).sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            },
+            pendingAnalysisAssetIDs: Set(seedPending).sorted(),
             analyzedAssetCount: universe.count,
             policyVersion: thresholds.policyVersion
         )
@@ -209,9 +203,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         mediaKind: MediaKind,
         onProgress: LibrarySlimmingScanProgressHandler? = nil
     ) throws -> LibrarySlimmingScanResult {
-        let requestedIDs = Array(Set(assetIDs)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
+        let requestedIDs = Set(assetIDs).sorted()
         let uniqueIDs = try retainingRequestedMedia(
             assetIDs: requestedIDs,
             mediaKind: mediaKind
@@ -276,9 +268,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         let clusters = (identicalMapped + sceneClusters).sorted(by: Self.clusterSort)
         return LibrarySlimmingScanResult(
             clusters: clusters,
-            pendingAnalysisAssetIDs: pending.sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            },
+            pendingAnalysisAssetIDs: pending.sorted(),
             analyzedAssetCount: uniqueIDs.count,
             policyVersion: thresholds.policyVersion
         )
@@ -408,23 +398,26 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
     ) throws -> [UUID] {
         guard !assetIDs.isEmpty else { return [] }
         let idStrings = assetIDs.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: idStrings.count).joined(separator: ", ")
-        let knownKinds = try database.pool.read { db -> [UUID: MediaKind] in
-            let rows = try Row.fetchAll(
-                db,
-                sql: "SELECT id, media_kind FROM asset WHERE id IN (\(placeholders))",
-                arguments: StatementArguments(idStrings)
-            )
-            var result: [UUID: MediaKind] = [:]
-            for row in rows {
-                guard let id = UUID(uuidString: row["id"]),
-                      let kind = MediaKind(rawValue: row["media_kind"])
-                else { continue }
-                result[id] = kind
+        let incompatible = try database.pool.read { db -> Set<UUID> in
+            var result: Set<UUID> = []
+            for offset in stride(from: 0, to: idStrings.count, by: 512) {
+                try autoreleasepool {
+                    let batch = idStrings[offset..<min(offset + 512, idStrings.count)]
+                    let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                    let rows = try Row.fetchCursor(db,
+                        sql: "SELECT id, media_kind FROM asset WHERE id IN (\(placeholders))",
+                        arguments: StatementArguments(batch))
+                    while let row = try rows.next() {
+                        guard let kind = MediaKind(rawValue: row["media_kind"]), kind != mediaKind,
+                              let id = UUID(uuidString: row["id"])
+                        else { continue }
+                        result.insert(id)
+                    }
+                }
             }
             return result
         }
-        return assetIDs.filter { knownKinds[$0] == nil || knownKinds[$0] == mediaKind }
+        return assetIDs.filter { !incompatible.contains($0) }
     }
 
     private func withPolicyVersion(
@@ -594,8 +587,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
             return lhs.memberAssetIDs.count > rhs.memberAssetIDs.count
         }
         if lhs.score != rhs.score { return lhs.score > rhs.score }
-        return lhs.representativeAssetID.uuidString.lowercased()
-            < rhs.representativeAssetID.uuidString.lowercased()
+        return lhs.representativeAssetID < rhs.representativeAssetID
     }
 
     private static func kindRank(_ kind: SlimmingClusterKind) -> Int {
@@ -1030,9 +1022,7 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
         mediaKind: MediaKind
     ) throws -> LibrarySlimmingAnalysisJobSnapshot {
         let seeds = Set(seedAssetIDs)
-        let members = Array(Set(assetIDs).union(seeds)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
+        let members = Set(assetIDs).union(seeds).sorted()
         guard !members.isEmpty else {
             throw FingerprintCompletionError.notFound
         }
@@ -1068,20 +1058,13 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
             // The resumable job and its frozen analysis universe are one
             // durable unit. A crash must never expose a claimable empty job.
             try JobInsertInTransaction.insertPendingJob(db, command: command, nowMs: nowMs)
+            let insert = try db.makeStatement(sql: """
+                INSERT INTO library_slimming_scan_member (job_id, asset_id, ordinal, is_seed)
+                VALUES (?, ?, ?, ?)
+                """)
+            let jobKey = jobID.uuidString.lowercased()
             for (ordinal, assetID) in members.enumerated() {
-                try db.execute(
-                    sql: """
-                    INSERT INTO library_slimming_scan_member (
-                        job_id, asset_id, ordinal, is_seed
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    arguments: [
-                        jobID.uuidString.lowercased(),
-                        assetID.uuidString.lowercased(),
-                        ordinal,
-                        seeds.contains(assetID) ? 1 : 0,
-                    ]
-                )
+                try insert.execute(arguments: [jobKey, normalizedMembers[ordinal], ordinal, seeds.contains(assetID) ? 1 : 0])
             }
         }
         return try snapshot(jobID: jobID)
@@ -1647,9 +1630,7 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                     ) {
                         return settled
                     }
-                    let members = try allMembers(jobID: lease.jobID)
-                    let assetIDs = members.map(\.assetID)
-                    let seeds = members.filter(\.isSeed).map(\.assetID)
+                    let (assetIDs, seeds) = try allMemberIDs(jobID: lease.jobID)
                     let clusteringCheckpoint =
                         try LibrarySlimmingAnalysisJobFactory.encodeCheckpoint(state)
                     let clusteringProgress = progress(
@@ -1809,18 +1790,26 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
         }
     }
 
-    private func allMembers(jobID: UUID) throws -> [Member] {
+    private func allMemberIDs(jobID: UUID) throws -> (assets: [UUID], seeds: [UUID]) {
         try database.pool.read { db in
-            try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
-                SELECT ordinal, asset_id, is_seed
+                SELECT asset_id, is_seed
                 FROM library_slimming_scan_member
                 WHERE job_id = ?
                 ORDER BY ordinal
                 """,
                 arguments: [jobID.uuidString.lowercased()]
-            ).compactMap(Self.member)
+            )
+            var assets: [UUID] = []
+            var seeds: [UUID] = []
+            while let row = try rows.next() {
+                guard let id = UUID(uuidString: row["asset_id"]) else { continue }
+                assets.append(id)
+                if (row["is_seed"] as Int) == 1 { seeds.append(id) }
+            }
+            return (assets, seeds)
         }
     }
 
