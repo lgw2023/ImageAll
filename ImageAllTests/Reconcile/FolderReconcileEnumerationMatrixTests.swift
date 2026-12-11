@@ -225,13 +225,19 @@ enum ShellFixtureSupport {
     }
 
     static func makeUnixSocket(at url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        _ = try runShell("python3", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()", url.path)
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let status = try runShell(
+            "python3", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()",
+            url.lastPathComponent, workingDirectory: directory
+        )
+        XCTAssertEqual(status, 0)
     }
 
-    private static func runShell(_ launchPath: String, _ args: String...) throws -> Int32 {
+    private static func runShell(_ launchPath: String, _ args: String..., workingDirectory: URL? = nil) throws -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath == "python3" ? "/usr/bin/python3" : "/usr/bin/\(launchPath)")
+        process.currentDirectoryURL = workingDirectory
         if launchPath == "python3" {
             process.arguments = Array(args)
         } else {

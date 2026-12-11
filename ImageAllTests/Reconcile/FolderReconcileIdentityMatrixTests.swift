@@ -27,6 +27,15 @@ final class FolderReconcileIdentityMatrixTests: XCTestCase {
         let (database, sourceID, coordinator, queue) = try makeScanHarness(fixture: fixture, label: "idem")
         _ = try runOnce(coordinator: coordinator)
         let first = try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
+        let root = try XCTUnwrap(fixture.roots.first)
+        let reader = FoundationFolderFileResourceReader()
+        for url in [root.appendingPathComponent("a.png"), root.appendingPathComponent("missing.png")] {
+            XCTAssertEqual(reader.snapshot(for: url), FolderFileResourceSnapshot(
+                sizeBytes: reader.fileSizeBytes(for: url),
+                modifiedAtNs: reader.modifiedAtNs(for: url),
+                resourceID: reader.resourceIdentifier(for: url)
+            ))
+        }
         _ = try FolderReconcileTestSupport.enqueueReconcileJob(queue: queue, sourceID: sourceID, jobID: UUID())
         _ = try runOnce(coordinator: coordinator, owner: "w2")
         let second = try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)

@@ -302,18 +302,16 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                     case let .candidateFile(relativePath, fileName):
                         currentCheckpoint = incrementCandidate(currentCheckpoint)
                         let fileURL = rootURL.appendingPathComponent(relativePath)
-                        let liveSizeBytes = fileResourceReader.fileSizeBytes(for: fileURL)
-                        let liveModifiedAtNs = fileResourceReader.modifiedAtNs(for: fileURL)
-                        let liveResourceID = fileResourceReader.resourceIdentifier(for: fileURL)
+                        let live = fileResourceReader.snapshot(for: fileURL)
                         let reusableObservation: FolderReconcileAssetObservation?
-                        if let liveSizeBytes, let liveModifiedAtNs {
+                        if let sizeBytes = live.sizeBytes, let modifiedAtNs = live.modifiedAtNs {
                             reusableObservation = try context.reconcileBatch.lookupReusableObservation(
                                 sourceID: sourceID,
                                 relativePath: relativePath,
                                 fileName: fileName,
-                                sizeBytes: liveSizeBytes,
-                                modifiedAtNs: liveModifiedAtNs,
-                                resourceID: liveResourceID
+                                sizeBytes: sizeBytes,
+                                modifiedAtNs: modifiedAtNs,
+                                resourceID: live.resourceID
                             )
                         } else {
                             reusableObservation = nil
@@ -330,7 +328,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                                 currentCheckpoint = incrementCommitted(currentCheckpoint)
                             }
                         } else {
-                            switch classifier.classify(fileURL: fileURL, fileName: fileName, relativePath: relativePath) {
+                            switch classifier.classify(fileURL: fileURL, fileName: fileName) {
                             case .ignored:
                                 currentCheckpoint = incrementIgnored(currentCheckpoint)
                             case let .available(metadata):

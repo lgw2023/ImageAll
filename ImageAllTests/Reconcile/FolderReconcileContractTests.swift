@@ -1,4 +1,5 @@
 import AppKit
+import GRDB
 import XCTest
 @testable import ImageAll
 
@@ -568,6 +569,65 @@ final class FolderReconcileContractTests: XCTestCase {
         let refreshedFolders = try GRDBAssetCatalogQueryRepository(database: database)
             .fetchSourceFolders(sourceID: sourceID)
         XCTAssertEqual(refreshedFolders.map(\.relativePath), ["本科", "本科/2019级", "研究生"])
+
+        func rawFolderRows() throws -> [String] {
+            try database.pool.read { db in
+                try String.fetchAll(db, sql: """
+                    SELECT hex(relative_path) || ':' || coalesce(hex(parent_relative_path), '') || ':' || hex(name)
+                    FROM source_folder WHERE source_id = ? ORDER BY relative_path
+                    """, arguments: [sourceID.uuidString.lowercased()])
+            }
+        }
+        for path in ["'legacy//👩‍🎓/实际名称.png'", "'legacy/前缀' || char(0) || '/other.png'"] {
+            try database.pool.write { db in
+                try db.execute(sql: """
+                    UPDATE asset SET relative_path = \(path), file_name = 'old-name.png'
+                    WHERE source_id = ? AND file_name IN ('活动.png', 'old-name.png')
+                    """, arguments: [sourceID.uuidString.lowercased()])
+                try SourceFolderIndex.rebuild(in: db, sourceID: sourceID)
+            }
+            let distinctFolders = try rawFolderRows()
+            try database.pool.write { db in try SourceFolderIndex.rebuildAll(in: db) }
+            XCTAssertEqual(distinctFolders, try rawFolderRows())
+        }
+
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_FOLDER_INDEX"] == "1" {
+            for filesPerFolder in [800, 7, 1] {
+                let scaleDatabase = try CatalogDatabase.open(at: makeTempDatabaseURL())
+                let scaleSourceID = UUID()
+                let id = scaleSourceID.uuidString.lowercased()
+                try FolderReconcileTestSupport.seedActiveFolderSource(database: scaleDatabase, sourceID: scaleSourceID, bookmark: bookmark)
+                try scaleDatabase.pool.write { db in
+                    try db.execute(sql: """
+                        WITH RECURSIVE items(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM items WHERE i < 100000)
+                        INSERT INTO asset (id, source_id, locator_kind, locator_state, relative_path, file_name,
+                                           media_type, availability, record_created_at_ms, record_updated_at_ms)
+                        SELECT printf('7b7a9950-0a45-4960-9c67-%012x', i), ?, 'file', 'current',
+                               printf('library/y%02d/m%02d/group%06d/asset-%06d.jpg', i%5, i%4, i/?, i),
+                               printf('asset-%06d.jpg', i), 'public.jpeg', 'available', 1, 1
+                        FROM items
+                        """, arguments: [id, filesPerFolder])
+                }
+                let scaleQuery = GRDBAssetCatalogQueryRepository(database: scaleDatabase)
+                try scaleDatabase.pool.write { db in try SourceFolderIndex.rebuildAll(in: db) }
+                let expected = try scaleQuery.fetchSourceFolders(sourceID: scaleSourceID)
+                var baseline: [UInt64] = []
+                var optimized: [UInt64] = []
+                for pair in 0 ..< 5 {
+                    for legacy in pair.isMultiple(of: 2) ? [true, false] : [false, true] {
+                        let start = DispatchTime.now().uptimeNanoseconds
+                        try scaleDatabase.pool.write { db in
+                            if legacy { try SourceFolderIndex.rebuildAll(in: db) }
+                            else { try SourceFolderIndex.rebuild(in: db, sourceID: scaleSourceID) }
+                        }
+                        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                        if legacy { baseline.append(elapsed) } else { optimized.append(elapsed) }
+                        XCTAssertEqual(try scaleQuery.fetchSourceFolders(sourceID: scaleSourceID), expected)
+                    }
+                }
+                print("folder_index files=100000 grouping=\(filesPerFolder) dirs=\(expected.count) baseline_ns=\(baseline) optimized_ns=\(optimized)")
+            }
+        }
     }
 
     func testFakeHandlerRegressionStillCoordinatorSettles() throws {

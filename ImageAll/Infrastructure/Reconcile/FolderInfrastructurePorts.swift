@@ -4,13 +4,46 @@ import Foundation
 import GRDB
 
 /// Read-only file resource facts used by media classification and move probing.
+struct FolderFileResourceSnapshot: Equatable, Sendable {
+    let sizeBytes: Int64?
+    let modifiedAtNs: Int64?
+    let resourceID: Data?
+}
+
 protocol FolderFileResourceReading: Sendable {
+    func snapshot(for url: URL) -> FolderFileResourceSnapshot
     func fileSizeBytes(for url: URL) -> Int64?
     func modifiedAtNs(for url: URL) -> Int64?
     func resourceIdentifier(for url: URL) -> Data?
 }
 
+extension FolderFileResourceReading {
+    func snapshot(for url: URL) -> FolderFileResourceSnapshot {
+        FolderFileResourceSnapshot(
+            sizeBytes: fileSizeBytes(for: url),
+            modifiedAtNs: modifiedAtNs(for: url),
+            resourceID: resourceIdentifier(for: url)
+        )
+    }
+}
+
 struct FoundationFolderFileResourceReader: FolderFileResourceReading, Sendable {
+    func snapshot(for url: URL) -> FolderFileResourceSnapshot {
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey]) {
+            return FolderFileResourceSnapshot(
+                sizeBytes: values.fileSize.map(Int64.init),
+                modifiedAtNs: values.contentModificationDate.map(Self.nanoseconds),
+                resourceID: Self.identifierData(values.fileResourceIdentifier)
+            )
+        }
+        // Some providers fail a combined request even if individual facts are readable.
+        return FolderFileResourceSnapshot(
+            sizeBytes: fileSizeBytes(for: url),
+            modifiedAtNs: modifiedAtNs(for: url),
+            resourceID: resourceIdentifier(for: url)
+        )
+    }
+
     func fileSizeBytes(for url: URL) -> Int64? {
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
               let size = values.fileSize
@@ -26,14 +59,19 @@ struct FoundationFolderFileResourceReader: FolderFileResourceReading, Sendable {
         else {
             return nil
         }
-        return Int64(date.timeIntervalSince1970 * 1_000_000_000)
+        return Self.nanoseconds(date)
     }
 
     func resourceIdentifier(for url: URL) -> Data? {
         let values = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey])
-        guard let object = values?.fileResourceIdentifier else {
-            return nil
-        }
+        return Self.identifierData(values?.fileResourceIdentifier)
+    }
+
+    private static func nanoseconds(_ date: Date) -> Int64 {
+        Int64(date.timeIntervalSince1970 * 1_000_000_000)
+    }
+
+    private static func identifierData(_ object: Any?) -> Data? {
         if let data = object as? Data {
             return data
         }

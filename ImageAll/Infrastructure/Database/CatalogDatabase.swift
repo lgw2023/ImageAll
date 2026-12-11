@@ -724,7 +724,65 @@ enum SourceFolderIndex {
             sql: "DELETE FROM source_folder WHERE source_id = ?",
             arguments: [sourceID]
         )
-        try insertFolders(in: db, sourceID: sourceID)
+        // Legacy TEXT can contain embedded NULs. Keep SQLite's original
+        // delimiter and substring behavior on those rows.
+        if try Bool.fetchOne(
+            db,
+            sql: "SELECT EXISTS(SELECT 1 FROM asset WHERE source_id = ? AND instr(relative_path, char(0)) > 0)",
+            arguments: [sourceID]
+        ) == true {
+            try insertFolders(in: db, sourceID: sourceID)
+        } else {
+            try insertDistinctFolders(in: db, sourceID: sourceID)
+        }
+    }
+
+    private static let folderParent = DatabaseFunction("imageall_folder_parent", argumentCount: 1, pure: true) { arguments in
+        guard let path = String.fromDatabaseValue(arguments[0]),
+              let separator = path.utf8.lastIndex(of: 0x2F)
+        else { return "" }
+        return String(decoding: path.utf8[..<separator], as: UTF8.self)
+    }
+
+    private static func insertDistinctFolders(in db: Database, sourceID: String) throws {
+        db.add(function: folderParent)
+        defer { db.remove(function: folderParent) }
+        // UNION expands each parent directory only once across all media rows.
+        try db.execute(
+            sql: """
+            WITH RECURSIVE directories(path) AS (
+                SELECT CASE
+                    WHEN asset.file_name IS NOT NULL AND asset.file_name != ''
+                      AND instr(asset.file_name, '/') = 0 AND instr(asset.file_name, char(0)) = 0
+                      AND substr(asset.relative_path, 1, 1) != '/'
+                      AND substr(asset.relative_path, -(length(asset.file_name) + 1)) = '/' || asset.file_name
+                    THEN substr(asset.relative_path, 1, length(asset.relative_path) - length(asset.file_name) - 1)
+                    ELSE imageall_folder_parent(ltrim(asset.relative_path, '/'))
+                END
+                FROM asset
+                JOIN source ON source.id = asset.source_id
+                WHERE source.kind = 'folder'
+                  AND asset.locator_kind = 'file'
+                  AND asset.locator_state = 'current'
+                  AND asset.availability NOT IN ('missing', 'recycled')
+                  AND asset.relative_path IS NOT NULL
+                  AND instr(asset.relative_path, '/') > 0
+                  AND asset.source_id = ?1
+
+                UNION
+
+                SELECT imageall_folder_parent(path) FROM directories WHERE path != ''
+            ),
+            entry AS MATERIALIZED (
+                SELECT path, imageall_folder_parent(path) AS parent FROM directories WHERE path != ''
+            )
+            INSERT OR IGNORE INTO source_folder (source_id, relative_path, parent_relative_path, name)
+            SELECT ?1, path, nullif(parent, ''),
+                   substr(path, CASE WHEN parent = '' THEN 1 ELSE length(parent) + 2 END)
+            FROM entry
+            """,
+            arguments: [sourceID]
+        )
     }
 
     private static func insertFolders(in db: Database, sourceID: String?) throws {

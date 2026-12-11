@@ -181,19 +181,14 @@ struct FolderMediaClassifier: Sendable {
         self.videoMetadataReader = videoMetadataReader
     }
 
-    func classify(fileURL: URL, fileName: String, relativePath: String? = nil) -> FolderMediaClassification {
-        let rel = relativePath ?? fileName
+    func classify(fileURL: URL, fileName: String) -> FolderMediaClassification {
         let ext = (fileName as NSString).pathExtension
         guard let declaredType = UTType(filenameExtension: ext) else {
             return .ignored
         }
 
         let candidateUTI = declaredType.identifier
-        let fingerprint = (
-            sizeBytes: fileSizeBytes(fileURL, relativePath: rel),
-            modifiedAtNs: modifiedAtNs(fileURL, relativePath: rel),
-            resourceID: resourceIdentifier(fileURL)
-        )
+        let fingerprint = resourceReader.snapshot(for: fileURL)
 
         if ApprovedSourceMediaTypes.isVideoMediaType(candidateUTI) {
             if let video = videoMetadataReader.metadata(
@@ -292,8 +287,7 @@ struct FolderMediaClassifier: Sendable {
                         fileURL: fileURL,
                         mediaType: actualType,
                         source: source,
-                        index: 0,
-                        relativePath: rel
+                        index: 0
                     )
                 )
             }
@@ -305,8 +299,7 @@ struct FolderMediaClassifier: Sendable {
                     fileURL: fileURL,
                     mediaType: actualType,
                     source: source,
-                    index: 0,
-                    relativePath: rel
+                    index: 0
                 )
             )
         }
@@ -339,14 +332,14 @@ struct FolderMediaClassifier: Sendable {
         }
 
         return .available(
-            makeMetadata(fileURL: fileURL, mediaType: actualType, properties: properties, dimensions: dimensions, relativePath: rel)
+            makeMetadata(fileURL: fileURL, mediaType: actualType, properties: properties, dimensions: dimensions)
         )
     }
 
     private func classifyWithCascadeFallback(
         fileURL: URL,
         candidateUTI: String,
-        fingerprint: (sizeBytes: Int64?, modifiedAtNs: Int64?, resourceID: Data?),
+        fingerprint: FolderFileResourceSnapshot,
         failureReason: FolderMediaClassificationFailureReason
     ) -> FolderMediaClassification {
         let rawLikely = ApprovedSourceMediaTypes.isCameraRaw(candidateUTI)
@@ -384,16 +377,14 @@ struct FolderMediaClassifier: Sendable {
         fileURL: URL,
         mediaType: String,
         source: CGImageSource,
-        index: Int,
-        relativePath: String
+        index: Int
     ) -> FolderMediaMetadata {
         let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
         return makeMetadata(
             fileURL: fileURL,
             mediaType: mediaType,
             properties: properties,
-            dimensions: logicalDimensions(properties),
-            relativePath: relativePath
+            dimensions: logicalDimensions(properties)
         )
     }
 
@@ -401,18 +392,18 @@ struct FolderMediaClassifier: Sendable {
         fileURL: URL,
         mediaType: String,
         properties: [CFString: Any]?,
-        dimensions: (width: Int?, height: Int?),
-        relativePath: String
+        dimensions: (width: Int?, height: Int?)
     ) -> FolderMediaMetadata {
-        FolderMediaMetadata(
+        let fingerprint = resourceReader.snapshot(for: fileURL)
+        return FolderMediaMetadata(
             mediaType: mediaType,
             width: dimensions.width,
             height: dimensions.height,
             mediaCreatedAtMs: mediaCreatedAtMs(properties),
             location: location(properties),
-            sizeBytes: fileSizeBytes(fileURL, relativePath: relativePath),
-            modifiedAtNs: modifiedAtNs(fileURL, relativePath: relativePath),
-            resourceID: resourceIdentifier(fileURL)
+            sizeBytes: fingerprint.sizeBytes,
+            modifiedAtNs: fingerprint.modifiedAtNs,
+            resourceID: fingerprint.resourceID
         )
     }
 
@@ -497,17 +488,4 @@ struct FolderMediaClassifier: Sendable {
         return Int64(date.timeIntervalSince1970 * 1000)
     }
 
-    private func fileSizeBytes(_ url: URL, relativePath: String) -> Int64? {
-        _ = relativePath
-        return resourceReader.fileSizeBytes(for: url)
-    }
-
-    private func modifiedAtNs(_ url: URL, relativePath: String) -> Int64? {
-        _ = relativePath
-        return resourceReader.modifiedAtNs(for: url)
-    }
-
-    private func resourceIdentifier(_ url: URL) -> Data? {
-        resourceReader.resourceIdentifier(for: url)
-    }
 }
