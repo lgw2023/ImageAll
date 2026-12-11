@@ -45,6 +45,35 @@ final class DerivedImageRenderingTests: XCTestCase {
         try assertFormatGenerates(expectedUTI: UTType.png.identifier, sourceData: data)
     }
 
+    func testOpaqueSRGBPreviewsMatchTheColorRasterAfterOrientation() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let jpeg = UTType.jpeg.identifier
+        let original = Fixtures.makeQuadrantImage(width: 2_560, height: 1_921)
+        let input = try Fixtures.encodeImage(original, uti: jpeg, properties: [kCGImagePropertyOrientation: 6] as CFDictionary)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(input as CFData, nil))
+
+        let variants: [(DerivedImageVariant, Int)] = [(.preview, 2_048), (.gridOriginal, 512)]
+        for (variant, maxEdge) in variants {
+            let options = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+            ] as CFDictionary
+            let oriented = try XCTUnwrap(CGImageSourceCreateThumbnailAtIndex(source, 0, options))
+            XCTAssertEqual(oriented.height, maxEdge)
+            let raster = try XCTUnwrap(CGContext(data: nil, width: oriented.width, height: oriented.height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            raster.interpolationQuality = .high
+            raster.draw(oriented, in: CGRect(x: 0, y: 0, width: oriented.width, height: oriented.height))
+            let expected = try Fixtures.encodeImage(try XCTUnwrap(raster.makeImage()), uti: jpeg,
+                properties: [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+            let artifact = try renderer.render(sourceBytes: input, variant: variant, expectedMediaType: jpeg)
+            XCTAssertEqual(artifact.bytes, expected)
+        }
+    }
+
     func testSVGPreviewRasterizesLogicalCanvasAndPreservesTransparency() throws {
         let svg = Data(
             """

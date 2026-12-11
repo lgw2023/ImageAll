@@ -176,6 +176,15 @@ struct DerivedImageRenderer: Sendable {
     }
 
     private func aspectFit(image: CGImage, maxEdge: Int, inspectAlpha: Bool) throws -> RasterizedImage {
+        let opaque = image.alphaInfo == .none || image.alphaInfo == .noneSkipFirst || image.alphaInfo == .noneSkipLast
+        // Image I/O has already oriented and resized these pixels. The drawing
+        // pass would copy them into another sRGB raster of the same dimensions.
+        if !inspectAlpha, opaque, image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+           image.colorSpace == Self.sRGB, image.decode == nil,
+           max(image.width, image.height) <= maxEdge
+        {
+            return RasterizedImage(image: image, hasNonOpaqueAlpha: false)
+        }
         let srcWidth = CGFloat(image.width)
         let srcHeight = CGFloat(image.height)
         let srcMax = max(srcWidth, srcHeight)
