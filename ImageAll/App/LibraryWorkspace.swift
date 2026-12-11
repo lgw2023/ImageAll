@@ -1853,6 +1853,8 @@ final class LibraryWorkspaceModel: ObservableObject {
     private var favoriteStateLoadTask: Task<Void, Never>?
     private var assetPageRequestID: UUID?
     private var reviewPageRequestID: UUID?
+    private var needsReviewQueueRefreshAfterRead = false
+    private var hasAppPersonalSampleSuggestionResult = false
     private var hiddenRecycledAssetIDs: Set<UUID> = []
     private var thumbnailMemoryCache = LibraryThumbnailMemoryCache(capacity: 3_000)
     private let decodedThumbnailCache = LibraryDecodedThumbnailCache()
@@ -8237,6 +8239,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         guard !isGeneratingPersonalLibrarySuggestions,
               !isRebuildingPersonalModel
         else { return }
+        hasAppPersonalSampleSuggestionResult = false
         guard let runtime = localModelSuggestions else {
             personalLibrarySuggestionState = .serviceUnavailable
             return
@@ -8310,6 +8313,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             return
         }
 
+        hasAppPersonalSampleSuggestionResult = false
         isGeneratingAppPersonalSampleSuggestions = true
         appPersonalSampleSuggestionProgress = nil
         notice = nil
@@ -8385,7 +8389,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let checked = candidates.count
             let skipped = batch.skippedCount
             await refreshReviewState()
-            // App 路径不入 job 队列；refresh 会把状态清回 idle，完成后需再写回。
+            hasAppPersonalSampleSuggestionResult = true
             personalLibrarySuggestionState = .completed(
                 checked: checked,
                 suggested: inserted,
@@ -8458,6 +8462,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             return
         }
 
+        hasAppPersonalSampleSuggestionResult = false
         isGeneratingAppPersonalTagLibrarySuggestions = true
         appPersonalTagLibrarySuggestionProgress = nil
         notice = nil
@@ -9975,7 +9980,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     }
                     await self.refreshFolderNavigation()
                     await self.reloadLoadedAssetWindow()
-                    await self.refreshReviewState()
+                    await self.refreshReviewState(deferQueueReloadWhileLoading: true)
                     self.startPersonalizationRunnerIfNeeded()
                 } catch {
                     self.catalogReconcileRunRequested = false
@@ -11676,7 +11681,10 @@ extension LibraryWorkspaceModel {
         await applyJobActivityAction(action, to: activity.id)
     }
 
-    func refreshReviewState(reloadActiveQueue: Bool = true) async {
+    func refreshReviewState(
+        reloadActiveQueue: Bool = true,
+        deferQueueReloadWhileLoading: Bool = false
+    ) async {
         let reviewPort = review
         let sourceFilter = resolvedReviewSourceFilter
         let mediaKind = selectedMediaKind
@@ -11695,20 +11703,17 @@ extension LibraryWorkspaceModel {
                 suggestionOverviews = snapshot.tagOverviews
             }
             let personalJob = snapshot.personalLibrarySuggestionJob
-            if let personalJob {
-                if personalLibrarySuggestionJobID != personalJob.id {
-                    personalLibrarySuggestionJobID = personalJob.id
-                }
-                let presentation = Self.personalLibraryPresentation(for: personalJob)
+            if personalLibrarySuggestionJobID != personalJob?.id {
+                personalLibrarySuggestionJobID = personalJob?.id
+            }
+            // The immediate sample run owns its presentation until a persistent job takes over.
+            if !isGeneratingAppPersonalSampleSuggestions,
+               !hasAppPersonalSampleSuggestionResult || personalJob?.state.isTerminal == false
+            {
+                hasAppPersonalSampleSuggestionResult = false
+                let presentation = personalJob.map { Self.personalLibraryPresentation(for: $0) } ?? .idle
                 if personalLibrarySuggestionState != presentation {
                     personalLibrarySuggestionState = presentation
-                }
-            } else {
-                if personalLibrarySuggestionJobID != nil {
-                    personalLibrarySuggestionJobID = nil
-                }
-                if personalLibrarySuggestionState != .idle {
-                    personalLibrarySuggestionState = .idle
                 }
             }
             let standardJob = snapshot.standardLibrarySuggestionJob
@@ -11739,7 +11744,11 @@ extension LibraryWorkspaceModel {
             if reloadActiveQueue,
                case let .tagQueue(tagID, _) = reviewMode
             {
-                await loadReviewQueueFirstPage(tagID: tagID)
+                if deferQueueReloadWhileLoading, isLoadingReviewQueue {
+                    needsReviewQueueRefreshAfterRead = true
+                } else {
+                    await loadReviewQueueFirstPage(tagID: tagID)
+                }
             }
             if let assetID = primarySelectedAssetID, reviewMode == nil {
                 let pending = try await Self.offMain {
@@ -12089,6 +12098,7 @@ extension LibraryWorkspaceModel {
 
     private func clearReviewModeState() {
         reviewPageRequestID = UUID()
+        needsReviewQueueRefreshAfterRead = false
         reviewMode = nil
         reviewQueueItems = []
         selectedReviewItemID = nil
@@ -12098,9 +12108,10 @@ extension LibraryWorkspaceModel {
     func loadReviewQueueFirstPage(tagID: UUID) async {
         let requestID = UUID()
         reviewPageRequestID = requestID
+        needsReviewQueueRefreshAfterRead = false
         isLoadingReviewQueue = true
         reviewQueueError = nil
-        defer { if reviewPageRequestID == requestID { isLoadingReviewQueue = false } }
+        defer { finishReviewQueueFirstPage(requestID: requestID) }
         let reviewPort = review
         let sourceFilter = resolvedReviewSourceFilter
         let tagFilter = reviewQueueTagFilter
@@ -12154,6 +12165,19 @@ extension LibraryWorkspaceModel {
         } catch {
             guard reviewPageRequestID == requestID else { return }
             reviewQueueError = "无法载入审核建议，请重试。"
+        }
+    }
+
+    private func finishReviewQueueFirstPage(requestID: UUID) {
+        guard reviewPageRequestID == requestID else { return }
+        isLoadingReviewQueue = false
+        guard needsReviewQueueRefreshAfterRead else { return }
+        needsReviewQueueRefreshAfterRead = false
+        Task { [weak self] in
+            guard let self, self.reviewPageRequestID == requestID,
+                  case let .tagQueue(tagID, _) = self.reviewMode
+            else { return }
+            await self.loadReviewQueueFirstPage(tagID: tagID)
         }
     }
 

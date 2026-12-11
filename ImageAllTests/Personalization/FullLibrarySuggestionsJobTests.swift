@@ -190,8 +190,56 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(snapshot.tagOverviews.count, 32)
         XCTAssertEqual(counter.value, 8)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil), snapshot)
+        XCTAssertEqual(counter.value, 8)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: []).totalPendingSuggestionCount, 0)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .video, sourceIDs: nil).totalPendingSuggestionCount, 0)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil), snapshot)
+
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE tag SET state = 'archived' WHERE normalized_name = 'batch-00'")
+        }
+        let updated = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+        XCTAssertEqual(updated.tagOverviews.count, snapshot.tagOverviews.count - 1)
+        XCTAssertEqual(updated.totalPendingSuggestionCount, snapshot.totalPendingSuggestionCount)
         try fixture.database.pool.read { db in
             db.trace(options: [])
+        }
+
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_REVIEW_SNAPSHOT"] == "1" {
+            func measureReviewSnapshot(_ expected: PersonalizationReviewStateSnapshot) throws {
+                var rebuilt: [UInt64] = []
+                var reused: [UInt64] = []
+                for _ in 0 ..< 30 {
+                    _ = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: [fixture.sourceID])
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let first = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+                    let middle = DispatchTime.now().uptimeNanoseconds
+                    let again = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+                    let end = DispatchTime.now().uptimeNanoseconds
+                    XCTAssertEqual(first, expected)
+                    XCTAssertEqual(again, expected)
+                    rebuilt.append(middle - start)
+                    reused.append(end - middle)
+                }
+                print("review_snapshot tags=\(expected.tagOverviews.count) samples=\(rebuilt.count) rebuilt_ns=\(rebuilt) reused_ns=\(reused)")
+            }
+
+            try measureReviewSnapshot(updated)
+            try fixture.database.pool.write { db in
+                try db.execute(sql: """
+                    WITH RECURSIVE labels(i) AS (
+                        SELECT 1 UNION ALL SELECT i + 1 FROM labels WHERE i < 1024
+                    )
+                    INSERT INTO tag (id, name, normalized_name, state, created_at_ms, updated_at_ms)
+                    SELECT printf('74686814-79b6-4cac-a3ab-%012x', i),
+                           '合成审核标签 ' || i, 'synthetic-review-label-' || i, 'active', ?, ?
+                    FROM labels
+                    """, arguments: [fixture.cutoffMs, fixture.cutoffMs])
+            }
+            let large = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+            XCTAssertEqual(large.tagOverviews.count, updated.tagOverviews.count + 1024)
+            try measureReviewSnapshot(large)
         }
 
         let repository = GRDBPersonalizationReviewRepository(database: fixture.database)

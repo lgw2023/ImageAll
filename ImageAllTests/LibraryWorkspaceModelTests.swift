@@ -4558,6 +4558,11 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             model.personalLibrarySuggestionState,
             .completed(checked: 3, suggested: 2, skipped: 1)
         )
+        await model.refreshReviewState()
+        XCTAssertEqual(
+            model.personalLibrarySuggestionState,
+            .completed(checked: 3, suggested: 2, skipped: 1)
+        )
         XCTAssertTrue(model.supportsAppPersonalSampleSuggestions)
         XCTAssertTrue(model.usesAppPersonalSampleSuggestionsPath)
     }
@@ -13354,7 +13359,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
                 ),
                 reconciledItems: [asset],
                 tags: [reviewTag, placeTag],
-                startsConnected: true
+                startsConnected: true,
+                hasPendingCatalogReconcileJobs: false
             ),
             review: review
         )
@@ -13362,7 +13368,22 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await model.enterReviewQueue(tagID: reviewTag.id, displayName: reviewTag.displayName)
         await model.selectReviewItem(item.id)
 
-        await model.toggleIncludedTagFilter(placeTag.id, matchMode: .any)
+        let filterReadStarted = expectation(description: "Filtered queue read has started")
+        let catalogRefreshStarted = expectation(description: "Catalog refresh reloads the filtered queue")
+        let releaseFilterRead = DispatchSemaphore(value: 0)
+        review.beforeNextFilteredQueueRead {
+            filterReadStarted.fulfill()
+            _ = releaseFilterRead.wait(timeout: .now() + 5)
+        }
+        let included = Task { await model.toggleIncludedTagFilter(placeTag.id, matchMode: .any) }
+        await fulfillment(of: [filterReadStarted], timeout: 2)
+
+        let pageReads = review.queueFetchCallCount
+        review.beforeNextFilteredQueueRead { catalogRefreshStarted.fulfill() }
+        await model.refreshReviewState(deferQueueReloadWhileLoading: true)
+        XCTAssertEqual(review.queueFetchCallCount, pageReads)
+        releaseFilterRead.signal()
+        await included.value
 
         XCTAssertEqual(review.lastQueueTagFilter.decisions, [
             TagDecisionFilter(tagID: placeTag.id, decision: .accepted),
@@ -13371,6 +13392,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertTrue(model.selectedAssetIDs.isEmpty)
         XCTAssertNil(model.selectedReviewItemID)
         XCTAssertEqual(model.reviewQueueItems.map(\.assetID), [asset.assetID])
+        await fulfillment(of: [catalogRefreshStarted], timeout: 2)
 
         await model.toggleExcludedTagFilter(placeTag.id)
         XCTAssertTrue(review.lastQueueTagFilter.decisions.isEmpty)
@@ -20327,6 +20349,7 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
     private var storedPersonalModelRebuildEnqueueCallCount = 0
     private var storedQueueFetchCallCount = 0
     private var storedLastQueueTagFilter = ReviewQueueTagFilter()
+    private var storedBeforeFilteredQueueRead: (@Sendable () -> Void)?
     private var failsQueueRead = false
     func setQueueReadFailure(_ fails: Bool) { lock.withLock { failsQueueRead = fails } }
     private var storedReviewStateSnapshotCallCount = 0
@@ -20494,7 +20517,13 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
         cursor: ReviewQueueCursor?,
         limit: Int
     ) throws -> ReviewQueuePage {
-        lock.withLock { storedLastQueueTagFilter = tagFilter }
+        let beforeRead = lock.withLock {
+            storedLastQueueTagFilter = tagFilter
+            guard !tagFilter.isEmpty else { return nil as (@Sendable () -> Void)? }
+            defer { storedBeforeFilteredQueueRead = nil }
+            return storedBeforeFilteredQueueRead
+        }
+        beforeRead?()
         guard mediaKind == queueMediaKind else {
             return ReviewQueuePage(items: [], nextCursor: nil)
         }
@@ -20505,6 +20534,10 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
 
     var lastQueueTagFilter: ReviewQueueTagFilter {
         lock.withLock { storedLastQueueTagFilter }
+    }
+
+    func beforeNextFilteredQueueRead(_ operation: @escaping @Sendable () -> Void) {
+        lock.withLock { storedBeforeFilteredQueueRead = operation }
     }
 
     func pendingSuggestionsForAsset(assetID: UUID) throws -> [AssetPendingSuggestion] {

@@ -1490,10 +1490,14 @@ final class CatalogReadSnapshotCache<Value: Sendable>: @unchecked Sendable {
     private weak var reader: Database?
     private var cached: (version: Int64, value: Value)?
 
-    func fetch(from pool: DatabasePool, load: (Database) throws -> Value) throws -> Value {
+    func fetch(
+        from pool: DatabasePool,
+        matching: (Value) -> Bool = { _ in true },
+        load: (Database) throws -> Value
+    ) throws -> Value {
         try lock.withLock {
             try pool.read { db in
-                try fetchLocked(from: db, matching: { _ in true }, load: load)
+                try fetchLocked(from: db, matching: matching, load: load)
             }
         }
     }

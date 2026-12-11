@@ -11,6 +11,18 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
     let personalLibrarySuggestionsEnabled: Bool
     let standardLibrarySuggestionsEnabled: Bool
     let personalModelRebuildEnabled: Bool
+    private let reviewSnapshotCache = CatalogReadSnapshotCache<CachedReviewSnapshot>()
+
+    private struct ReviewSnapshotScope: Equatable, Sendable {
+        let mediaKind: MediaKind
+        let sourceIDs: [UUID]?
+        let locale: Locale
+    }
+
+    private struct CachedReviewSnapshot: Sendable {
+        let scope: ReviewSnapshotScope
+        let snapshot: PersonalizationReviewStateSnapshot
+    }
 
     init(
         database: CatalogDatabase,
@@ -72,7 +84,8 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
         mediaKind: MediaKind,
         sourceIDs: [UUID]?
     ) throws -> PersonalizationReviewStateSnapshot {
-        try database.pool.read { db in
+        let scope = ReviewSnapshotScope(mediaKind: mediaKind, sourceIDs: sourceIDs, locale: .current)
+        return try reviewSnapshotCache.fetch(from: database.pool, matching: { $0.scope == scope }) { db in
             let inputs = try review.overviewInputs(
                 mediaKind: mediaKind,
                 sourceIDs: sourceIDs,
@@ -87,7 +100,7 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
                 mediaKind: mediaKind,
                 on: db
             )
-            return PersonalizationReviewStateSnapshot(
+            let snapshot = PersonalizationReviewStateSnapshot(
                 totalPendingSuggestionCount: overviews.reduce(0) {
                     $0 + $1.pendingSuggestionCount
                 },
@@ -95,7 +108,8 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
                 personalLibrarySuggestionJob: personalJob.map(personalLibraryProjection),
                 standardLibrarySuggestionJob: standardJob.map(standardLibraryProjection)
             )
-        }
+            return CachedReviewSnapshot(scope: scope, snapshot: snapshot)
+        }.snapshot
     }
 
     private func makeTagOverviews(
