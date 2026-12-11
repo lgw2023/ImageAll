@@ -2179,7 +2179,20 @@ final class PhoneArchiveImportTests: XCTestCase {
         let sourceEpoch = UUID()
 
         init() throws {
-            root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            // Exercise the production quota on the volume chosen by the isolated test runner.
+            let environment = ProcessInfo.processInfo.environment
+            let isolatedTemporaryPath = environment["IMAGEALL_TEST_HOST_ISOLATION"] == "1" ? environment["TMPDIR"] : nil
+            let temporaryDirectory = (
+                isolatedTemporaryPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+                    ?? FileManager.default.temporaryDirectory
+            ).standardizedFileURL.resolvingSymlinksInPath()
+            let fixturePath = temporaryDirectory.path
+            let protectedRoots = ["/Volumes/HDD2", "/Volumes/SSD1/ImageAll/user"]
+            let isProtected = protectedRoots.contains { fixturePath == $0 || fixturePath.hasPrefix($0 + "/") }
+            let fixtureDirectory = try XCTUnwrap(
+                isProtected ? nil : temporaryDirectory, "Archive fixtures require an isolated temporary directory"
+            )
+            root = fixtureDirectory.appendingPathComponent(
                 "ImageAll-PhoneArchiveImport-\(UUID().uuidString)", isDirectory: true
             )
             incoming = root.appendingPathComponent("incoming", isDirectory: true)
