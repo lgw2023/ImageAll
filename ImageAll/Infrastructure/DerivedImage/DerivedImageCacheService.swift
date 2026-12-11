@@ -967,7 +967,6 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         _ = try store.publish(
             artifact: artifact,
             entryID: entryID,
-            format: artifact.storageFormat,
             stagingName: stagingName,
             session: session
         )
@@ -1125,7 +1124,6 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         _ = try store.publish(
             artifact: artifact,
             entryID: entryID,
-            format: artifact.storageFormat,
             stagingName: stagingName,
             session: session
         )
@@ -1351,7 +1349,6 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         _ = try store.publish(
             artifact: artifact,
             entryID: entryID,
-            format: artifact.storageFormat,
             stagingName: stagingName,
             session: session
         )
@@ -1589,7 +1586,6 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
         _ = try store.publish(
             artifact: artifact,
             entryID: entryID,
-            format: artifact.storageFormat,
             stagingName: stagingName,
             session: session
         )

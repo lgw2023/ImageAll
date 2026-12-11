@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -103,7 +102,6 @@ struct DerivedImageCacheStore: Sendable {
     func publish(
         artifact: DerivedImageEncodedArtifact,
         entryID: UUID,
-        format: DerivedImageStorageFormat,
         stagingName: String,
         session: DerivedImageAnchoredCacheSession
     ) throws -> String {
@@ -126,15 +124,13 @@ struct DerivedImageCacheStore: Sendable {
                 throw DerivedImageError.derivedCachePersistenceFailed
             }
             let prefixLength = min(max(1, artifact.bytes.count / 8), artifact.bytes.count - 1)
-            let prefix = artifact.bytes.prefix(prefixLength)
-            let suffix = artifact.bytes.suffix(from: prefixLength)
-            try DerivedImageSecureIO.writeAll(bytes: Data(prefix), to: stagingFD)
+            try DerivedImageSecureIO.writeAll(bytes: artifact.bytes.prefix(prefixLength), to: stagingFD)
 
             if faultInjector.shouldFault(at: .stagingWrite) {
                 throw DerivedImageError.derivedCachePersistenceFailed
             }
 
-            try DerivedImageSecureIO.writeAll(bytes: Data(suffix), to: stagingFD)
+            try DerivedImageSecureIO.writeAll(bytes: artifact.bytes.suffix(from: prefixLength), to: stagingFD)
 
             if faultInjector.shouldFault(at: .stagingSync) {
                 throw DerivedImageError.derivedCachePersistenceFailed
@@ -143,29 +139,11 @@ struct DerivedImageCacheStore: Sendable {
             Darwin.close(stagingFD)
             stagingFD = -1
 
-            let (stagedBytes, stagedSize) = try session.readStaging(name: stagingName)
-            guard stagedSize == artifact.byteSize else {
+            // Exact equality with the renderer's validated output verifies
+            // staging without decoding or hashing the same image again.
+            guard try session.stagingMatches(name: stagingName, expected: artifact.bytes) else {
                 throw DerivedImageError.derivedCachePersistenceFailed
             }
-            let digest = SHA256.hash(data: stagedBytes)
-            guard Data(digest) == artifact.sha256 else {
-                throw DerivedImageError.derivedCachePersistenceFailed
-            }
-
-            let renderer = DerivedImageRenderer()
-            try renderer.validateEncoded(
-                DerivedImageEncodedArtifact(
-                    bytes: stagedBytes,
-                    byteSize: stagedSize,
-                    sha256: Data(digest),
-                    storageFormat: format,
-                    pixelWidth: artifact.pixelWidth,
-                    pixelHeight: artifact.pixelHeight
-                ),
-                expectedFormat: format,
-                expectedWidth: artifact.pixelWidth,
-                expectedHeight: artifact.pixelHeight
-            )
 
             if faultInjector.shouldFault(at: .stagingValidate) {
                 throw DerivedImageError.derivedCachePersistenceFailed
@@ -176,7 +154,7 @@ struct DerivedImageCacheStore: Sendable {
             if faultInjector.shouldFault(at: .finalRename) {
                 throw DerivedImageError.derivedCachePersistenceFailed
             }
-            try session.publishStagingFile(stagingName: stagingName, entryID: entryID, format: format)
+            try session.publishStagingFile(stagingName: stagingName, entryID: entryID, format: artifact.storageFormat)
             if faultInjector.shouldFault(at: .afterRenameBeforeDB) {
                 throw DerivedImageError.derivedCachePersistenceFailed
             }

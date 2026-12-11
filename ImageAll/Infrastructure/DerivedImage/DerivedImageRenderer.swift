@@ -4,6 +4,25 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// Output admitted by the renderer after validating the encoded image.
+struct DerivedImageEncodedArtifact: Equatable, Sendable {
+    let bytes: Data
+    let sha256: Data
+    let storageFormat: DerivedImageStorageFormat
+    let pixelWidth: Int
+    let pixelHeight: Int
+
+    var byteSize: Int64 { Int64(bytes.count) }
+
+    fileprivate init(bytes: Data, format: DerivedImageStorageFormat, image: CGImage) {
+        self.bytes = bytes
+        sha256 = Data(SHA256.hash(data: bytes))
+        storageFormat = format
+        pixelWidth = image.width
+        pixelHeight = image.height
+    }
+}
+
 struct DerivedImageRenderer: Sendable {
     static var supportedSourceMediaTypes: Set<String> {
         ApprovedSourceMediaTypes.exactIdentifiers
@@ -82,57 +101,20 @@ struct DerivedImageRenderer: Sendable {
 
         let sourceHasAlpha = sourceImageHasAlpha(source: source, index: frameIndex)
 
-        let outputImage: CGImage
+        let output: RasterizedImage
         switch variant {
         case .gridSmall:
-            outputImage = try aspectFill(image: oriented, targetWidth: 256, targetHeight: 256)
+            output = try aspectFill(image: oriented, targetWidth: 256, targetHeight: 256, inspectAlpha: sourceHasAlpha)
         case .gridRegular:
-            outputImage = try aspectFill(image: oriented, targetWidth: 512, targetHeight: 512)
+            output = try aspectFill(image: oriented, targetWidth: 512, targetHeight: 512, inspectAlpha: sourceHasAlpha)
         case .gridOriginal:
-            outputImage = try aspectFit(image: oriented, maxEdge: 512, allowUpscale: false)
+            output = try aspectFit(image: oriented, maxEdge: 512, inspectAlpha: sourceHasAlpha)
         case .preview:
-            outputImage = try aspectFit(image: oriented, maxEdge: 2048, allowUpscale: false)
+            output = try aspectFit(image: oriented, maxEdge: 2048, inspectAlpha: sourceHasAlpha)
         }
 
-        let hasMeaningfulAlpha = sourceHasAlpha && imageHasNonOpaqueAlpha(outputImage)
-        let format: DerivedImageStorageFormat = hasMeaningfulAlpha ? .png : .jpeg
-        let encoded = try encode(image: outputImage, format: format)
-        try validateEncoded(
-            encoded,
-            expectedFormat: format,
-            expectedWidth: outputImage.width,
-            expectedHeight: outputImage.height
-        )
-        return encoded
-    }
-
-    func validateEncoded(
-        _ artifact: DerivedImageEncodedArtifact,
-        expectedFormat: DerivedImageStorageFormat,
-        expectedWidth: Int,
-        expectedHeight: Int
-    ) throws {
-        guard artifact.storageFormat == expectedFormat else {
-            throw DerivedImageError.derivedEncodeFailed
-        }
-        guard artifact.pixelWidth == expectedWidth, artifact.pixelHeight == expectedHeight else {
-            throw DerivedImageError.derivedEncodeFailed
-        }
-        guard artifact.bytes.count == artifact.byteSize else {
-            throw DerivedImageError.derivedEncodeFailed
-        }
-        let digest = SHA256.hash(data: artifact.bytes)
-        guard Data(digest) == artifact.sha256 else {
-            throw DerivedImageError.derivedEncodeFailed
-        }
-        guard try decodesAsSingleImage(
-            artifact.bytes,
-            format: expectedFormat,
-            width: expectedWidth,
-            height: expectedHeight
-        ) else {
-            throw DerivedImageError.derivedEncodeFailed
-        }
+        let format: DerivedImageStorageFormat = output.hasNonOpaqueAlpha ? .png : .jpeg
+        return try encode(image: output.image, format: format)
     }
 
     func validateStoredBytes(
@@ -166,18 +148,19 @@ struct DerivedImageRenderer: Sendable {
             throw DerivedImageError.derivedEncodeFailed
         }
         let bytes = data as Data
-        let digest = SHA256.hash(data: bytes)
-        return DerivedImageEncodedArtifact(
-            bytes: bytes,
-            byteSize: Int64(bytes.count),
-            sha256: Data(digest),
-            storageFormat: format,
-            pixelWidth: image.width,
-            pixelHeight: image.height
-        )
+        guard try decodesAsSingleImage(bytes, format: format, width: image.width, height: image.height)
+        else { throw DerivedImageError.derivedEncodeFailed }
+        return DerivedImageEncodedArtifact(bytes: bytes, format: format, image: image)
     }
 
-    private func aspectFill(image: CGImage, targetWidth: Int, targetHeight: Int) throws -> CGImage {
+    private struct RasterizedImage {
+        let image: CGImage
+        let hasNonOpaqueAlpha: Bool
+    }
+
+    private func aspectFill(
+        image: CGImage, targetWidth: Int, targetHeight: Int, inspectAlpha: Bool
+    ) throws -> RasterizedImage {
         let srcWidth = CGFloat(image.width)
         let srcHeight = CGFloat(image.height)
         let scale = max(CGFloat(targetWidth) / srcWidth, CGFloat(targetHeight) / srcHeight)
@@ -186,37 +169,32 @@ struct DerivedImageRenderer: Sendable {
         let x = (CGFloat(targetWidth) - drawWidth) / 2
         let y = (CGFloat(targetHeight) - drawHeight) / 2
 
-        guard let context = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: Self.sRGB,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            throw DerivedImageError.derivedEncodeFailed
-        }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: x, y: y, width: drawWidth, height: drawHeight))
-        guard let output = context.makeImage() else {
-            throw DerivedImageError.derivedEncodeFailed
-        }
-        return output
+        return try draw(
+            image, width: targetWidth, height: targetHeight,
+            in: CGRect(x: x, y: y, width: drawWidth, height: drawHeight), inspectAlpha: inspectAlpha
+        )
     }
 
-    private func aspectFit(image: CGImage, maxEdge: Int, allowUpscale: Bool) throws -> CGImage {
+    private func aspectFit(image: CGImage, maxEdge: Int, inspectAlpha: Bool) throws -> RasterizedImage {
         let srcWidth = CGFloat(image.width)
         let srcHeight = CGFloat(image.height)
         let srcMax = max(srcWidth, srcHeight)
-        let scale = allowUpscale ? CGFloat(maxEdge) / srcMax : min(1, CGFloat(maxEdge) / srcMax)
+        let scale = min(1, CGFloat(maxEdge) / srcMax)
         let targetWidth = max(1, Int((srcWidth * scale).rounded()))
         let targetHeight = max(1, Int((srcHeight * scale).rounded()))
+        return try draw(
+            image, width: targetWidth, height: targetHeight,
+            in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight), inspectAlpha: inspectAlpha
+        )
+    }
 
+    private func draw(
+        _ image: CGImage, width: Int, height: Int, in rect: CGRect, inspectAlpha: Bool
+    ) throws -> RasterizedImage {
         guard let context = CGContext(
             data: nil,
-            width: targetWidth,
-            height: targetHeight,
+            width: width,
+            height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: Self.sRGB,
@@ -225,11 +203,18 @@ struct DerivedImageRenderer: Sendable {
             throw DerivedImageError.derivedEncodeFailed
         }
         context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        context.draw(image, in: rect)
+        var hasNonOpaqueAlpha = false
+        if inspectAlpha {
+            guard let pixels = context.data else { throw DerivedImageError.derivedEncodeFailed }
+            hasNonOpaqueAlpha = containsNonOpaqueAlpha(
+                pixels, width: width, height: height, bytesPerRow: context.bytesPerRow
+            )
+        }
         guard let output = context.makeImage() else {
             throw DerivedImageError.derivedEncodeFailed
         }
-        return output
+        return RasterizedImage(image: output, hasNonOpaqueAlpha: hasNonOpaqueAlpha)
     }
 
     private func decodesAsSingleImage(
@@ -263,29 +248,25 @@ struct DerivedImageRenderer: Sendable {
         return false
     }
 
-    private func imageHasNonOpaqueAlpha(_ image: CGImage) -> Bool {
-        guard let dataProvider = image.dataProvider, let data = dataProvider.data as Data? else {
-            return false
-        }
-        let bytes = [UInt8](data)
-        guard image.bitsPerPixel >= 32, image.bitsPerComponent == 8 else { return false }
-        let bytesPerPixel = image.bitsPerPixel / 8
-        let alphaIndex: Int
-        switch image.alphaInfo {
-        case .premultipliedLast, .last, .alphaOnly:
-            alphaIndex = bytesPerPixel - 1
-        case .premultipliedFirst, .first:
-            alphaIndex = 0
-        default:
-            return false
-        }
-        for row in 0 ..< image.height {
-            for col in 0 ..< image.width {
-                let offset = row * image.bytesPerRow + col * bytesPerPixel + alphaIndex
-                guard offset < bytes.count else { continue }
-                if bytes[offset] < 255 {
+    private func containsNonOpaqueAlpha(
+        _ pixels: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int
+    ) -> Bool {
+        // The drawing context stores 8-bit premultiplied RGBA. Test every
+        // alpha byte in its buffer, including any pixels after the last vector.
+        typealias Pixels = SIMD4<UInt64>
+        let alphaMask = Pixels(repeating: UInt64(0xff00_0000_ff00_0000).littleEndian)
+        let vectorSize = MemoryLayout<Pixels>.size
+        let rowSize = width * 4
+        let vectorEnd = rowSize - rowSize % vectorSize
+        for index in 0 ..< height {
+            let row = pixels.advanced(by: index * bytesPerRow)
+            for offset in stride(from: 0, to: vectorEnd, by: vectorSize) {
+                if row.loadUnaligned(fromByteOffset: offset, as: Pixels.self) & alphaMask != alphaMask {
                     return true
                 }
+            }
+            for offset in stride(from: vectorEnd + 3, to: rowSize, by: 4) {
+                if row.load(fromByteOffset: offset, as: UInt8.self) != .max { return true }
             }
         }
         return false

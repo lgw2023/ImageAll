@@ -438,6 +438,24 @@ final class DerivedImageCacheHitAndConcurrencyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(subdirFD, 0)
     }
 
+    func testStagingVerificationComparesPartialFinalChunkAndLength() throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "staging-byte-verification")
+        defer { env.cleanup() }
+        let session = try DerivedImageAnchoredCacheSession.open(cachesDirectory: env.cachesDirectory)
+        defer { session.closeHandles() }
+        let name = DerivedImageCachePathLayout.stagingFileName()
+        let expected = Data(repeating: 0xa5, count: 65_536 + 17)
+        let fd = try session.writeStagingExclusive(name: name, bytes: expected)
+        Darwin.close(fd)
+
+        XCTAssertTrue(try session.stagingMatches(name: name, expected: expected))
+        var corrupted = expected
+        corrupted[corrupted.count - 1] = 0x5a
+        XCTAssertFalse(try session.stagingMatches(name: name, expected: corrupted))
+        XCTAssertFalse(try session.stagingMatches(name: name, expected: expected.dropLast()))
+        XCTAssertFalse(try session.stagingMatches(name: name, expected: expected + Data([0xa5])))
+    }
+
     func testCrossInstanceConcurrentSameKeyRaceReturnsWinnerBytes() async throws {
         let env = try DerivedImageTestSupport.TempEnvironment(label: "cross-instance-race")
         defer { env.cleanup() }
