@@ -1108,12 +1108,20 @@ final class AssetCatalogQueryTests: XCTestCase {
                 sql: "UPDATE asset SET file_name = 'QZ.jpg' WHERE id = ?",
                 arguments: [fixture.ids.assetMiddle.uuidString.lowercased()]
             )
+            try db.execute(
+                sql: "UPDATE asset SET relative_path = 'literal_%/photo.jpg' WHERE id = ?",
+                arguments: [fixture.ids.assetNoTime.uuidString.lowercased()]
+            )
         }
 
         let page = try fixture.query.fetchAssetPage(
             AssetPageRequest(filter: AssetPageFilter(searchText: "QZ"), sort: .newest, cursor: nil, limit: 200)
         )
         XCTAssertEqual(page.items.map(\.assetID), [fixture.ids.assetMiddle])
+        let pathOnly = try fixture.query.fetchAssetPage(
+            AssetPageRequest(filter: .init(searchText: "_%"), sort: .newest, cursor: nil, limit: 200)
+        )
+        XCTAssertEqual(pathOnly.items.map(\.assetID), [fixture.ids.assetNoTime])
     }
 
     func testWhitespaceOnlySearchMatchesUnfiltered() throws {

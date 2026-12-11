@@ -208,11 +208,12 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             try database.pool.read { db in
                 var filterArguments = StatementArguments()
                 var canUseOrderedIndex = request.filter.folderScope == nil
+                let ordering = indexedAssetOrdering(for: request.sort)
                 let whereClause = try buildWhereClause(
                     db: db, filter: request.filter, arguments: &filterArguments,
-                    canUseOrderedIndex: &canUseOrderedIndex
+                    canUseOrderedIndex: &canUseOrderedIndex,
+                    probeShortSearch: request.cursor == nil && ordering != nil
                 )
-                let ordering = indexedAssetOrdering(for: request.sort)
                 let canSeekLiteralPage = request.cursor != nil && isUnscopedShortSearch(request.filter)
                 let orderedIndex = canUseOrderedIndex || canSeekLiteralPage ? ordering : nil
                 let fromClause = orderedIndex.map { "FROM asset INDEXED BY \($0.index)" } ?? "FROM asset"
@@ -1123,7 +1124,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         db: Database,
         filter: AssetPageFilter,
         arguments: inout StatementArguments,
-        canUseOrderedIndex: inout Bool
+        canUseOrderedIndex: inout Bool,
+        probeShortSearch: Bool
     ) throws -> String {
         var clauses = ["1 = 1"]
 
@@ -1387,6 +1389,32 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                 }
                 arguments += [trigramPhrase, pattern, pattern]
             } else {
+                if probeShortSearch, canOptimizeText,
+                   filter == AssetPageFilter(searchText: filter.searchText),
+                   matchingSourceIDs.isEmpty, matchingTagIDs.isEmpty {
+                    // A current row can have a path only in the file locator index.
+                    // Both indexes can verify the literal LIKE without loading asset rows.
+                    let limit = 257
+                    let rowIDs = try Int64.fetchAll(db, sql: """
+                        SELECT rowid FROM asset INDEXED BY asset_current_file_name_all_idx
+                        WHERE locator_state = 'current' AND file_name LIKE ? ESCAPE '\\'
+                        UNION ALL
+                        SELECT rowid FROM asset INDEXED BY asset_current_file_locator_uq
+                        WHERE locator_state = 'current' AND locator_kind = 'file'
+                          AND relative_path LIKE ? ESCAPE '\\'
+                        LIMIT ?
+                        """, arguments: [pattern, pattern, limit])
+                    if rowIDs.isEmpty {
+                        clauses.append("0")
+                        return clauses.joined(separator: " AND ")
+                    }
+                    if rowIDs.count < limit {
+                        let placeholders = Array(repeating: "?", count: rowIDs.count).joined(separator: ", ")
+                        clauses.append("asset.rowid IN (\(placeholders))")
+                        arguments += StatementArguments(rowIDs)
+                        return clauses.joined(separator: " AND ")
+                    }
+                }
                 searchClauses = [
                     "asset.file_name LIKE ? ESCAPE '\\'",
                     "asset.relative_path LIKE ? ESCAPE '\\'",
