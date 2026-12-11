@@ -16636,6 +16636,37 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         cache.store(videos, for: videosQuery)
         XCTAssertEqual(cache.snapshot(for: .global), photos)
         XCTAssertEqual(cache.snapshot(for: videosQuery), videos)
+
+        let counter = CatalogSQLStatementCounter()
+        try database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event,
+                   statement.sql.uppercased().hasPrefix("SELECT COUNT(*)\nFROM ASSET") {
+                    counter.increment()
+                }
+            }
+        }
+        defer { try? database.pool.read { $0.trace(options: []) } }
+        let all = WorldMapCatalogQuery(bounds: nil, mediaScope: .all)
+        let away = WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: -10, south: 3, east: 10, north: 12),
+            mediaScope: .all
+        )
+        let globe = try map.fetchSnapshot(query: all)
+        let panned = try map.fetchSnapshot(query: away)
+        XCTAssertEqual(panned.eligiblePhotoCount, globe.eligiblePhotoCount)
+        XCTAssertEqual(panned.locatedPhotoCount, globe.locatedPhotoCount)
+        XCTAssertTrue(panned.clusters.isEmpty)
+        XCTAssertEqual(counter.value, 2)
+
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?",
+                           arguments: [unlocated.uuidString.lowercased()])
+        }
+        let refreshed = try map.fetchSnapshot(query: away)
+        XCTAssertEqual(refreshed.eligiblePhotoCount, globe.eligiblePhotoCount - 1)
+        XCTAssertEqual(refreshed.locatedPhotoCount, globe.locatedPhotoCount - 1)
+        XCTAssertEqual(counter.value, 4)
     }
 
     func testClusterSelectionDrillsDownToOnlyThatPhotoTowerAndReportsTruncation() throws {

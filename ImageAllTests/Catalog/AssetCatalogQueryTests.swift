@@ -1,3 +1,4 @@
+import GRDB
 import XCTest
 @testable import ImageAll
 
@@ -267,9 +268,71 @@ final class AssetCatalogQueryTests: XCTestCase {
             }
         }
 
-        _ = try fixture.query.fetchGalleryOverview()
-
+        let original = try fixture.query.fetchGalleryOverview()
         XCTAssertEqual(counter.value, 1)
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), original)
+        XCTAssertEqual(counter.value, 1)
+
+        enum TestFailure: Error { case rollback }
+        XCTAssertThrowsError(try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Rolled back' WHERE kind = 'folder'")
+            throw TestFailure.rollback
+        })
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), original)
+
+        // A commit from another pool must invalidate the same reader's result.
+        let writer = try DatabaseQueue(path: fixture.database.pool.path)
+        try writer.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Renamed' WHERE kind = 'folder'")
+        }
+        let updated = try fixture.query.fetchGalleryOverview()
+        XCTAssertNotEqual(updated, original)
+        XCTAssertTrue(updated.sources.contains { $0.displayName == "Renamed" })
+        XCTAssertEqual(counter.value, 2)
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), updated)
+        XCTAssertEqual(counter.value, 2)
+
+        try writer.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Pinned' WHERE kind = 'folder'")
+        }
+        let racingReads = CatalogSQLStatementCounter()
+        try fixture.database.pool.read { db in
+            db.trace { event in
+                guard case let .statement(statement) = event,
+                      statement.sql.uppercased().hasPrefix("WITH OVERVIEW_ASSET")
+                else { return }
+                racingReads.increment()
+                if racingReads.value == 1 {
+                    do {
+                        try writer.write { writerDB in
+                            try writerDB.execute(sql: "UPDATE source SET display_name = 'Committed during read' WHERE kind = 'folder'")
+                        }
+                    } catch {
+                        XCTFail("Concurrent commit failed: \(error)")
+                    }
+                }
+            }
+        }
+        let pinned = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(pinned.sources.contains { $0.displayName == "Pinned" })
+        DispatchQueue.concurrentPerform(iterations: 6) { _ in
+            do {
+                let latest = try fixture.query.fetchGalleryOverview()
+                XCTAssertTrue(latest.sources.contains { $0.displayName == "Committed during read" })
+            } catch {
+                XCTFail("Concurrent read failed: \(error)")
+            }
+        }
+        XCTAssertEqual(racingReads.value, 2)
+
+        try writer.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Reopened' WHERE kind = 'folder'")
+        }
+        fixture.database.pool.invalidateReadOnlyConnections()
+        let reopened = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(reopened.sources.contains { $0.displayName == "Reopened" })
+        try fixture.database.pool.close()
+        XCTAssertThrowsError(try fixture.query.fetchGalleryOverview())
     }
 
     func testGalleryOverviewAggregatesExactUniqueSourcesPositiveTagsAndYears() throws {
@@ -358,6 +421,23 @@ final class AssetCatalogQueryTests: XCTestCase {
             CatalogQueryTestSupport.scaleDecisionCount(assetCount: 100_000)
         )
         XCTAssertEqual(overview.positiveTags.map(\.totalCount), [10_000])
+
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_GALLERY_OVERVIEW"] == "1" {
+            var firstReads: [Duration] = []
+            var repeatedReads: [Duration] = []
+            for _ in 0..<30 {
+                let query = GRDBAssetCatalogQueryRepository(database: fixture.database)
+                let start = ContinuousClock.now
+                let computed = try query.fetchGalleryOverview()
+                firstReads.append(ContinuousClock.now - start)
+                let repeatStart = ContinuousClock.now
+                let repeated = try query.fetchGalleryOverview()
+                repeatedReads.append(ContinuousClock.now - repeatStart)
+                XCTAssertEqual(computed, overview)
+                XCTAssertEqual(repeated, overview)
+            }
+            print("gallery_overview rows=100000 first_reads=\(firstReads) repeated_reads=\(repeatedReads)")
+        }
     }
 
     func testInvalidPageLimitIsRejected() throws {
@@ -1502,7 +1582,7 @@ final class AssetCatalogQueryTests: XCTestCase {
     }
 }
 
-private final class CatalogSQLStatementCounter: @unchecked Sendable {
+final class CatalogSQLStatementCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var storedValue = 0
 

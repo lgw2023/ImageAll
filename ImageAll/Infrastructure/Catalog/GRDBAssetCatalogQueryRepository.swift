@@ -3,6 +3,7 @@ import GRDB
 
 struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
     let database: CatalogDatabase
+    private let galleryOverviewCache = CatalogReadSnapshotCache<GalleryOverviewSnapshot>()
 
     /// Only the current PhotoKit video revision may accept observations from its
     /// already-authorized playback resource. This does not modify media identity.
@@ -310,9 +311,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
 
     func fetchGalleryOverview() throws -> GalleryOverviewSnapshot {
         try CatalogQueryErrorMapping.perform {
-            try database.pool.read { db in
-                let rows = try Row.fetchAll(db, sql: Self.galleryOverviewSQL)
-                return try makeGalleryOverview(rows: rows)
+            try galleryOverviewCache.fetch(from: database.pool) { db in
+                try makeGalleryOverview(rows: Row.fetchAll(db, sql: Self.galleryOverviewSQL))
             }
         }
     }
@@ -1481,6 +1481,43 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
     FROM favorite_summary
     ORDER BY section_order, position
     """
+}
+
+/// Keeps one value derived from a single read transaction. SQLite's data
+/// version is meaningful only on that reader and within its snapshot.
+final class CatalogReadSnapshotCache<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var reader: Database?
+    private var cached: (version: Int64, value: Value)?
+
+    func fetch(from pool: DatabasePool, load: (Database) throws -> Value) throws -> Value {
+        try lock.withLock {
+            try pool.read { db in
+                try fetchLocked(from: db, matching: { _ in true }, load: load)
+            }
+        }
+    }
+
+    func fetch(from db: Database, matching: (Value) -> Bool, load: (Database) throws -> Value) throws -> Value {
+        try lock.withLock {
+            try fetchLocked(from: db, matching: matching, load: load)
+        }
+    }
+
+    private func fetchLocked(from db: Database, matching: (Value) -> Bool, load: (Database) throws -> Value) throws -> Value {
+        guard db.configuration.readonly, db.isInsideTransaction else {
+            return try load(db)
+        }
+        let version = try Int64.fetchOne(db, sql: "PRAGMA main.data_version")
+        if let cached, reader === db, version == cached.version, matching(cached.value) {
+            return cached.value
+        }
+
+        let value = try load(db)
+        reader = db
+        cached = version.map { ($0, value) }
+        return value
+    }
 }
 
 private extension Row {

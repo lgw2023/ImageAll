@@ -215,29 +215,41 @@ extension WorldMapMediaScope {
 
 struct GRDBWorldMapCatalogRepository: Sendable {
     let database: CatalogDatabase
+    private let totalsCache = CatalogReadSnapshotCache<MediaTotals>()
+
+    private struct MediaTotals: Sendable {
+        let scope: WorldMapMediaScope
+        let eligible: Int
+        let located: Int
+    }
 
     func fetchSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
         let normalized = try NormalizedWorldMapCatalogQuery(query)
+        let scope = query.effectiveMediaScope
+        let eligibility = Self.eligibleMediaWhereSQL(scope: scope)
         return try database.pool.read { db in
-            let eligiblePhotoCount = try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                WHERE \(Self.eligibleMediaWhereSQL(scope: query.effectiveMediaScope))
-                """
-            ) ?? 0
-            let locatedPhotoCount = try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                JOIN asset_location AS location ON location.asset_id = asset.id
-                WHERE \(Self.eligibleMediaWhereSQL(scope: query.effectiveMediaScope))
-                  AND location.latitude IS NOT NULL
-                  AND location.longitude IS NOT NULL
-                """
-            ) ?? 0
+            let totals = try totalsCache.fetch(from: db, matching: { $0.scope == scope }) { reader in
+                let eligible = try Int.fetchOne(
+                    reader,
+                    sql: """
+                    SELECT COUNT(*)
+                    FROM asset
+                    WHERE \(eligibility)
+                    """
+                ) ?? 0
+                let located = try Int.fetchOne(
+                    reader,
+                    sql: """
+                    SELECT COUNT(*)
+                    FROM asset
+                    JOIN asset_location AS location ON location.asset_id = asset.id
+                    WHERE \(eligibility)
+                      AND location.latitude IS NOT NULL
+                      AND location.longitude IS NOT NULL
+                    """
+                ) ?? 0
+                return MediaTotals(scope: scope, eligible: eligible, located: located)
+            }
 
             var arguments = StatementArguments([
                 normalized.cellDegrees,
@@ -265,7 +277,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                     FROM asset
                     JOIN asset_location AS location ON location.asset_id = asset.id
                     LEFT JOIN place ON place.id = location.place_id
-                    WHERE \(Self.eligibleMediaWhereSQL(scope: query.effectiveMediaScope))
+                    WHERE \(eligibility)
                       AND location.latitude IS NOT NULL
                       AND location.longitude IS NOT NULL
                       \(spatialWhereSQL)
@@ -326,9 +338,9 @@ struct GRDBWorldMapCatalogRepository: Sendable {
             }
             return WorldMapCatalogSnapshot(
                 clusters: clusters,
-                eligiblePhotoCount: eligiblePhotoCount,
-                locatedPhotoCount: locatedPhotoCount,
-                unlocatedPhotoCount: max(0, eligiblePhotoCount - locatedPhotoCount)
+                eligiblePhotoCount: totals.eligible,
+                locatedPhotoCount: totals.located,
+                unlocatedPhotoCount: max(0, totals.eligible - totals.located)
             )
         }
     }
