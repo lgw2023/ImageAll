@@ -616,11 +616,13 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         var rows: [Row] = []
         if position == nil || position?.value != nil {
             let numericValue = ordersBySize ? "page_fingerprint.size_bytes" : "asset.duration_ms"
+            let broadSize = ordersBySize && request.filter == AssetPageFilter()
+            let tieBreaker = broadSize ? "page_fingerprint.asset_id" : "asset.id"
             let fromClause: String
             if ordersBySize {
                 // With a broad filter, start with the smaller size table. For
                 // scoped filters the planner can use either side of the join.
-                if request.filter == AssetPageFilter() {
+                if broadSize {
                     fromClause = """
                     FROM file_fingerprint AS page_fingerprint
                     CROSS JOIN asset ON asset.id = page_fingerprint.asset_id
@@ -638,10 +640,24 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             var knownArguments = arguments
             let cursorPredicate: String
             if let cursor = position, let value = cursor.value {
-                cursorPredicate = "AND (\(numericValue), asset.id) \(comparison) (?, ?)"
+                cursorPredicate = "AND (\(numericValue), \(tieBreaker)) \(comparison) (?, ?)"
                 knownArguments += [value, cursor.assetID]
             } else {
                 cursorPredicate = ""
+            }
+            let predicate = """
+                asset.locator_state = 'current'
+                AND \(numericValue) IS NOT NULL
+                AND \(whereClause)
+                \(cursorPredicate)
+                """
+            var sizeBound = ""
+            if broadSize, let bound = try sampledFileSizeBound(
+                db: db, predicate: predicate, arguments: knownArguments, direction: direction, limit: request.limit
+            ) {
+                let boundComparison = descending ? ">=" : "<="
+                sizeBound = "AND (\(numericValue), \(tieBreaker)) \(boundComparison) (?, ?)"
+                knownArguments += [bound.size, bound.assetID]
             }
             rows = try Row.fetchAll(
                 db,
@@ -650,11 +666,9 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                     SELECT asset.rowid AS asset_rowid, \(numericValue) AS sort_value
                     \(fromClause)
                     JOIN source ON source.id = asset.source_id
-                    WHERE asset.locator_state = 'current'
-                      AND \(numericValue) IS NOT NULL
-                      AND \(whereClause)
-                      \(cursorPredicate)
-                    ORDER BY sort_value \(direction), asset.id \(direction)
+                    WHERE \(predicate)
+                      \(sizeBound)
+                    ORDER BY sort_value \(direction), \(tieBreaker) \(direction)
                     LIMIT ?
                 )
                 SELECT \(assetPageColumns(numericValue: "numeric_page.sort_value"))
@@ -696,6 +710,49 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             arguments: unknownArguments + [remaining]
         )
         return rows
+    }
+
+    private func sampledFileSizeBound(
+        db: Database, predicate: String, arguments: StatementArguments, direction: String, limit: Int
+    ) throws -> (size: Int64, assetID: String)? {
+        // Sample disjoint rowid ranges so each qualifying key is counted once.
+        // Keep the extra joins small relative to the full scan, even with rowid gaps.
+        let rangeWidth: Int64 = 128
+        let rangeCount: Int64 = 17
+        let minimumCount = 32_768
+        let extent = try Row.fetchOne(db, sql: """
+            SELECT (SELECT MIN(rowid) FROM file_fingerprint) AS first_row,
+                   (SELECT MAX(rowid) FROM file_fingerprint) AS last_row
+            """)
+        guard let first: Int64 = extent?["first_row"], let last: Int64 = extent?["last_row"] else { return nil }
+        let (span, overflow) = last.subtractingReportingOverflow(first)
+        guard !overflow, span >= Int64(minimumCount - 1),
+              try Int64.fetchOne(db, sql: "SELECT rowid FROM file_fingerprint LIMIT 1 OFFSET ?",
+                                 arguments: [minimumCount - 1]) != nil
+        else { return nil }
+        let step = (span - (rangeWidth - 1)) / (rangeCount - 1)
+        let starts = (0..<rangeCount - 1).map { first + $0 * step } + [last - (rangeWidth - 1)]
+        let values = Array(repeating: "(?)", count: starts.count).joined(separator: ", ")
+        // A bound exists only when this page's predicates admit at least a page
+        // of sampled keys. The exact scan must include everything at or better
+        // than the worst of those keys, including ties on size.
+        let row = try Row.fetchOne(
+            db,
+            sql: """
+            WITH sample_starts(first_row) AS (VALUES \(values))
+            SELECT page_fingerprint.size_bytes, page_fingerprint.asset_id
+            FROM sample_starts
+            CROSS JOIN file_fingerprint AS page_fingerprint
+                ON page_fingerprint.rowid BETWEEN sample_starts.first_row AND sample_starts.first_row + ?
+            CROSS JOIN asset ON asset.id = page_fingerprint.asset_id
+            JOIN source ON source.id = asset.source_id
+            WHERE \(predicate)
+            ORDER BY page_fingerprint.size_bytes \(direction), page_fingerprint.asset_id \(direction)
+            LIMIT 1 OFFSET ?
+            """,
+            arguments: StatementArguments(starts) + [rangeWidth - 1] + arguments + [limit - 1]
+        )
+        return row.map { ($0["size_bytes"], $0["asset_id"]) }
     }
 
     private func makePageResult(rows: [Row], sort: AssetPageSort, limit: Int) throws -> AssetPageResult {

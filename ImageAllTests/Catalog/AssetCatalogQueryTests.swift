@@ -55,6 +55,45 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertTrue(try page(AssetPageFilter(mediaKinds: [.image])).items.allSatisfy { $0.mediaKind == .image })
     }
 
+    func testLargeSizePagesUseVisibleKeysAndPreserveTiesAndUnknowns() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 66_000)
+        defer { try? CatalogDatabase.closePool(fixture.database.pool) }
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO file_fingerprint (asset_id, size_bytes, modified_at_ns)
+                SELECT id, (rowid - 1) / 4, 1 FROM asset
+                WHERE locator_kind = 'file' ORDER BY rowid
+                """)
+            try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE rowid > 65000")
+        }
+        let bounded = CatalogSQLStatementCounter()
+        try fixture.database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event,
+                   statement.sql.contains("AND (page_fingerprint.size_bytes, page_fingerprint.asset_id) >=") {
+                    bounded.increment()
+                }
+            }
+        }
+        let id = CatalogQueryTestSupport.scaleAssetID
+        let first = try fixture.query.fetchAssetPage(.init(filter: .init(), sort: .fileSizeLargest, cursor: nil, limit: 101))
+        XCTAssertEqual(first.items.map(\.assetID), stride(from: 64_998, through: 64_798, by: -2).map(id))
+        let cursor = try XCTUnwrap(first.nextCursor)
+        XCTAssertEqual(cursor.payload, .numericSort(emptyMarker: 0, value: 16_199, assetID: id(64_798)))
+        let next = try fixture.query.fetchAssetPage(.init(filter: .init(), sort: .fileSizeLargest, cursor: cursor, limit: 10))
+        XCTAssertEqual(next.items.map(\.assetID), stride(from: 64_796, through: 64_778, by: -2).map(id))
+        XCTAssertEqual(bounded.value, 2)
+
+        // One known-size asset remains after this cursor. An underfilled sample
+        // must leave that asset in the result before the unknown-size segment.
+        let nearEnd = AssetPageCursor(sort: .fileSizeSmallest, payload: .numericSort(
+            emptyMarker: 0, value: 16_249, assetID: id(64_996)
+        ))
+        let tail = try fixture.query.fetchAssetPage(.init(filter: .init(), sort: .fileSizeSmallest, cursor: nearEnd, limit: 5))
+        XCTAssertEqual(tail.items.map(\.assetID), [64_998, 1, 3, 5, 7].map(id))
+        XCTAssertEqual(tail.nextCursor?.payload, .numericSort(emptyMarker: 1, value: nil, assetID: id(7)))
+    }
+
     func testSourceFolderPagesLoadOnlyDirectChildrenWithinLimit() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         let sourceID = fixture.ids.sourceA
