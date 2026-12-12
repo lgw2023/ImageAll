@@ -586,16 +586,19 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
         let seed = UUID(uuidString: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")!
         let hit = UUID(uuidString: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")!
         let distractor = UUID(uuidString: "cccccccc-cccc-4ccc-8ccc-cccccccccccc")!
+        let otherHit = UUID(uuidString: "dddddddd-dddd-4ddd-8ddd-dddddddddddd")!
 
         let featurePrints: [UUID: [Float]] = [
             seed: [1, 0, 0],
             hit: [0.99, 0.01, 0],
             distractor: [0, 1, 0],
+            otherHit: [0.99, -0.01, 0],
         ]
         let embeddings: [UUID: [Float]] = [
             seed: [1, 0],
             hit: [0.99, 0.01],
             distractor: [0, 1],
+            otherHit: [0.99, -0.01],
         ]
 
         let clusters = NearDuplicateSceneClusterService().clusterAroundSeeds(
@@ -605,7 +608,8 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
             modelIdentity: sceneModelIdentity
         )
         XCTAssertEqual(clusters.count, 1)
-        XCTAssertEqual(Set(clusters[0].memberAssetIDs), Set([seed, hit]))
+        XCTAssertEqual(clusters[0].memberAssetIDs, [seed, hit, otherHit])
+        XCTAssertEqual(clusters[0].score, SimilarityVectorMath.cosineSimilarity(embeddings[hit]!, embeddings[otherHit]!))
         XCTAssertFalse(clusters[0].memberAssetIDs.contains(distractor))
     }
 
@@ -685,6 +689,21 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
             5.0,
             accuracy: 1e-6
         )
+    }
+
+    func testL2PruningKeepsAnInclusiveRoundedRadiusAcrossBlocks() {
+        let zero = [Float](repeating: 0, count: 65)
+        var boundary = zero
+        boundary[0] = 1
+        boundary[32] = 1
+        let radius = sqrt(2.0)
+        let limit = SimilarityVectorMath.l2PruningLimit(radius: radius)
+        XCTAssertEqual(SimilarityVectorMath.l2Distance(zero, boundary, pruningLimit: limit), radius)
+
+        boundary[32] = 2
+        XCTAssertNil(SimilarityVectorMath.l2Distance(zero, boundary, pruningLimit: limit))
+        XCTAssertEqual(SimilarityVectorMath.l2Distance(zero, boundary), sqrt(5.0))
+        XCTAssertNil(SimilarityVectorMath.cosineSimilarity([.nan, 1], [0, 1]))
     }
 
     func testRaisedDINOThresholdSplitsPreviouslyClusteredPair() {

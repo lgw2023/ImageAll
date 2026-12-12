@@ -95,6 +95,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         onFeatureDistanceEvaluation: (() -> Void)?
     ) -> Set<EdgeKey> {
         var recallEdges: Set<EdgeKey> = []
+        let pruningLimit = Self.featurePrintPruningLimit(thresholds)
         onProgress?(0, ids.count)
         for i in 0..<ids.count {
             let leftID = ids[i]
@@ -105,7 +106,7 @@ struct NearDuplicateSceneClusterService: Sendable {
                 let rightID = ids[j]
                 guard let rightFP = featurePrints[rightID] else { continue }
                 onFeatureDistanceEvaluation?()
-                guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP),
+                guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP, pruningLimit: pruningLimit),
                       thresholds.acceptsFeaturePrintDistance(distance)
                 else { continue }
                 neighbors.append((rightID, distance))
@@ -130,6 +131,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         onFeatureDistanceEvaluation: (() -> Void)?
     ) -> Set<EdgeKey> {
         var recallEdges: Set<EdgeKey> = []
+        let pruningLimit = Self.featurePrintPruningLimit(thresholds)
         var idsByDimension: [Int: [UUID]] = [:]
         for id in ids {
             guard let vector = featurePrints[id], !vector.isEmpty else { continue }
@@ -183,7 +185,7 @@ struct NearDuplicateSceneClusterService: Sendable {
                 for candidate in candidates {
                     guard let rightFP = featurePrints[candidate] else { continue }
                     onFeatureDistanceEvaluation?()
-                    guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP),
+                    guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP, pruningLimit: pruningLimit),
                           thresholds.acceptsFeaturePrintDistance(distance)
                     else { continue }
                     neighbors.append((candidate, distance))
@@ -198,6 +200,12 @@ struct NearDuplicateSceneClusterService: Sendable {
         }
         onProgress?(ids.count, ids.count)
         return recallEdges
+    }
+
+    private static func featurePrintPruningLimit(_ thresholds: NearDuplicateSceneThresholds) -> Double {
+        thresholds.featurePrintL2Mode == .radius
+            ? SimilarityVectorMath.l2PruningLimit(radius: thresholds.featurePrintMaxL2Distance)
+            : .infinity
     }
 
     private static func boundedCandidates(
@@ -283,6 +291,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         guard !seeds.isEmpty, !candidates.isEmpty else { return [] }
 
         let effective = thresholds.clamped()
+        let pruningLimit = Self.featurePrintPruningLimit(effective)
         let topK = effective.featurePrintRecallMode == .allCandidates
             ? Int.max
             : effective.featurePrintRecallTopK
@@ -298,7 +307,7 @@ struct NearDuplicateSceneClusterService: Sendable {
             var neighbors: [(id: UUID, distance: Double, cosine: Double)] = []
             for candidate in candidates where !claimedCandidates.contains(candidate) {
                 guard let candidateFP = featurePrints[candidate],
-                      let distance = SimilarityVectorMath.l2Distance(seedFP, candidateFP),
+                      let distance = SimilarityVectorMath.l2Distance(seedFP, candidateFP, pruningLimit: pruningLimit),
                       effective.acceptsFeaturePrintDistance(distance),
                       let candidateEmb = embeddings[candidate],
                       let cosine = SimilarityVectorMath.cosineSimilarity(seedEmb, candidateEmb),
@@ -312,48 +321,44 @@ struct NearDuplicateSceneClusterService: Sendable {
                 return $0.id < $1.id
             }
             var hits: [UUID] = []
+            // Complete-link checks already compute every accepted pair's cosine.
+            var score = 1.0
             for neighbor in neighbors {
                 if hits.count == topK {
                     break
                 }
+                guard let candidateFP = featurePrints[neighbor.id],
+                      let candidateEmbedding = embeddings[neighbor.id] else { continue }
+                var minimumCosine = neighbor.cosine
                 let isCompleteLink = hits.allSatisfy { existingID in
                     guard let existingFP = featurePrints[existingID],
-                          let candidateFP = featurePrints[neighbor.id],
                           let distance = SimilarityVectorMath.l2Distance(
                               existingFP,
-                              candidateFP
+                              candidateFP,
+                              pruningLimit: pruningLimit
                           ),
                           effective.acceptsFeaturePrintDistance(distance),
                           let existingEmbedding = embeddings[existingID],
-                          let candidateEmbedding = embeddings[neighbor.id],
                           let cosine = SimilarityVectorMath.cosineSimilarity(
                               existingEmbedding,
                               candidateEmbedding
-                          )
+                          ),
+                          effective.acceptsDINOCosine(cosine)
                     else {
                         return false
                     }
-                    return effective.acceptsDINOCosine(cosine)
+                    minimumCosine = min(minimumCosine, cosine)
+                    return true
                 }
                 if isCompleteLink {
                     hits.append(neighbor.id)
+                    score = min(score, minimumCosine)
                 }
             }
             guard !hits.isEmpty else { continue }
             claimedCandidates.formUnion(hits)
 
             let members = ([seed] + hits).sorted()
-            var score = 1.0
-            for i in 0 ..< members.count {
-                for j in (i + 1) ..< members.count {
-                    if let left = embeddings[members[i]],
-                       let right = embeddings[members[j]],
-                       let cosine = SimilarityVectorMath.cosineSimilarity(left, right)
-                    {
-                        score = min(score, cosine)
-                    }
-                }
-            }
             clusters.append(
                 SlimmingCluster(
                     id: Self.stableClusterID(kind: .nearDuplicateScene, members: members),

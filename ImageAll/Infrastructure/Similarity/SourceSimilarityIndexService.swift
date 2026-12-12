@@ -897,6 +897,7 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         mediaKind: MediaKind
     ) throws -> (clusterCount: Int, indexedCount: Int) {
         let maxL2 = try loadMaxL2(sourceID: sourceID, mediaKind: mediaKind)
+        let pruningLimit = SimilarityVectorMath.l2PruningLimit(radius: maxL2)
         let members = try database.pool.read { db -> [(assetID: UUID, bucketKey: Int64)] in
             let rows = try Row.fetchAll(
                 db,
@@ -935,7 +936,7 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                 guard let leftVector = vectors[sorted[i]] else { continue }
                 for j in (i + 1)..<sorted.count {
                     guard let rightVector = vectors[sorted[j]],
-                          let distance = SimilarityVectorMath.l2Distance(leftVector, rightVector),
+                          let distance = SimilarityVectorMath.l2Distance(leftVector, rightVector, pruningLimit: pruningLimit),
                           distance <= maxL2
                     else { continue }
                     adjacency[sorted[i], default: []].insert(sorted[j])
