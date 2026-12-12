@@ -207,18 +207,24 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         return try CatalogQueryErrorMapping.perform {
             try database.pool.read { db in
                 var filterArguments = StatementArguments()
-                var canUseOrderedIndex = request.filter.folderScope == nil
+                let favoriteCandidates = try boundedFavoriteCandidates(in: db, filter: request.filter)
+                var canUseOrderedIndex = request.filter.folderScope == nil && favoriteCandidates == nil
                 let ordering = indexedAssetOrdering(for: request.sort)
                 let whereClause = try buildWhereClause(
                     db: db, filter: request.filter, arguments: &filterArguments,
                     canUseOrderedIndex: &canUseOrderedIndex,
-                    probeShortSearch: request.cursor == nil && ordering != nil
+                    probeShortSearch: request.cursor == nil && ordering != nil,
+                    favoriteCandidates: favoriteCandidates
                 )
                 let canSeekLiteralPage = request.cursor != nil && isUnscopedShortSearch(request.filter)
                 let orderedIndex = canUseOrderedIndex || canSeekLiteralPage ? ordering : nil
-                let fromClause = orderedIndex.map { "FROM asset INDEXED BY \($0.index)" } ?? "FROM asset"
+                // A media-kind or source index may still scan the entire scope even
+                // with the small rowid list. NOT INDEXED leaves the rowid lookup available.
+                let assetTable = favoriteCandidates == nil ? "asset" : "asset NOT INDEXED"
+                let fromClause = orderedIndex.map { "FROM asset INDEXED BY \($0.index)" } ?? "FROM \(assetTable)"
                 if let numericRows = try fetchNumericPageRows(
-                    db: db, request: request, whereClause: whereClause, arguments: filterArguments
+                    db: db, request: request, whereClause: whereClause, arguments: filterArguments,
+                    assetTable: assetTable
                 ) {
                     return try makePageResult(rows: numericRows, sort: request.sort, limit: request.limit)
                 }
@@ -592,7 +598,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
     }
 
     private func fetchNumericPageRows(
-        db: Database, request: AssetPageRequest, whereClause: String, arguments: StatementArguments
+        db: Database, request: AssetPageRequest, whereClause: String, arguments: StatementArguments,
+        assetTable: String
     ) throws -> [Row]? {
         let ordersBySize: Bool
         switch request.sort {
@@ -629,12 +636,12 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                     """
                 } else {
                     fromClause = """
-                    FROM asset
+                    FROM \(assetTable)
                     JOIN file_fingerprint AS page_fingerprint ON page_fingerprint.asset_id = asset.id
                     """
                 }
             } else {
-                fromClause = request.filter == AssetPageFilter() ? "FROM asset NOT INDEXED" : "FROM asset"
+                fromClause = request.filter == AssetPageFilter() ? "FROM asset NOT INDEXED" : "FROM \(assetTable)"
             }
 
             var knownArguments = arguments
@@ -698,7 +705,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             db,
             sql: """
             SELECT \(assetPageColumns(numericValue: "NULL"))
-            FROM asset
+            FROM \(assetTable)
             JOIN source ON source.id = asset.source_id
             WHERE asset.locator_state = 'current'
               AND \(missingValue)
@@ -1147,6 +1154,23 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         }
     }
 
+    private func boundedFavoriteCandidates(in db: Database, filter: AssetPageFilter) throws -> String? {
+        guard filter.favorite == .favorited, filter.folderScope == nil else { return nil }
+        let favoriteTable = "asset_favorite_state AS favorite INDEXED BY asset_favorite_state_favorite_idx"
+        let indexPredicate = "(favorite.desired_value = 1 OR favorite.photos_observed_value = 1)"
+        // Include observed-only favorites in the probe to bound how many index
+        // entries the desired-state filter can inspect.
+        let indexEntries = AssetCandidateQuery(
+            sql: "SELECT favorite.asset_id FROM \(favoriteTable) WHERE \(indexPredicate)", arguments: []
+        )
+        guard try indexEntries.isSmall(in: db) else { return nil }
+        return """
+            SELECT matching_asset.rowid FROM \(favoriteTable)
+            CROSS JOIN asset AS matching_asset ON matching_asset.id = favorite.asset_id
+            WHERE \(indexPredicate) AND favorite.desired_value = 1
+            """
+    }
+
     private func boundedTextCandidates(
         in db: Database, phrase: String, sourceIDs: [String], tagIDs: [String]
     ) throws -> AssetCandidateQuery? {
@@ -1182,7 +1206,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         filter: AssetPageFilter,
         arguments: inout StatementArguments,
         canUseOrderedIndex: inout Bool,
-        probeShortSearch: Bool
+        probeShortSearch: Bool,
+        favoriteCandidates: String?
     ) throws -> String {
         var clauses = ["1 = 1"]
 
@@ -1323,7 +1348,9 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             )
         }
 
-        if filter.favorite == .favorited {
+        if let favoriteCandidates {
+            clauses.append("asset.rowid IN (\(favoriteCandidates))")
+        } else if filter.favorite == .favorited {
             clauses.append(
                 """
                 EXISTS (

@@ -4,6 +4,51 @@ import XCTest
 @testable import ImageAll
 
 final class AssetCatalogQueryTests: XCTestCase {
+    func testFavoritesPageUsesDesiredStateAcrossSparseAndDenseIndex() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 512)
+        let id = CatalogQueryTestSupport.scaleAssetID
+        try fixture.database.pool.write { db in
+            for index in [0, 1, 2, 4, 8] {
+                try db.execute(sql: """
+                    INSERT INTO asset_favorite_state (
+                        asset_id, desired_value, photos_observed_value, sync_status, requested_at_ms, updated_at_ms
+                    ) VALUES (?, ?, 1, 'pending', 1, 1)
+                    """, arguments: [id(index).uuidString.lowercased(), index != 1])
+            }
+            try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?",
+                           arguments: [id(4).uuidString.lowercased()])
+            try db.execute(sql: """
+                INSERT INTO file_fingerprint (asset_id, size_bytes, modified_at_ns) VALUES (?, 20, 1), (?, 500, 1)
+                """, arguments: [id(0).uuidString.lowercased(), id(8).uuidString.lowercased()])
+        }
+
+        func checkPages(sort: AssetPageSort, expected: [Int]) throws -> [AssetPageResult] {
+            let filter = AssetPageFilter(mediaKinds: [.image], favorite: .favorited)
+            let first = try fixture.query.fetchAssetPage(.init(filter: filter, sort: sort, cursor: nil, limit: 2))
+            XCTAssertEqual(first.items.map(\.assetID), expected.prefix(2).map(id))
+            let cursor = try XCTUnwrap(first.nextCursor)
+            let second = try fixture.query.fetchAssetPage(.init(filter: filter, sort: sort, cursor: cursor, limit: 2))
+            XCTAssertEqual(second.items.map(\.assetID), expected.dropFirst(2).map(id))
+            XCTAssertNil(second.nextCursor)
+            return [first, second]
+        }
+        let sparseByDate = try checkPages(sort: .newest, expected: [8, 2, 0])
+        let sparseBySize = try checkPages(sort: .fileSizeLargest, expected: [8, 0, 2])
+
+        // Observed favorites can remain ahead of a pending deselection. Keep those
+        // entries outside the results when they fill the bounded index probe.
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO asset_favorite_state (
+                    asset_id, desired_value, photos_observed_value, sync_status, requested_at_ms, updated_at_ms
+                )
+                SELECT id, 0, 1, 'pending', 1, 1 FROM asset WHERE id > ?
+                """, arguments: [id(8).uuidString.lowercased()])
+        }
+        XCTAssertEqual(try checkPages(sort: .newest, expected: [8, 2, 0]), sparseByDate)
+        XCTAssertEqual(try checkPages(sort: .fileSizeLargest, expected: [8, 0, 2]), sparseBySize)
+    }
+
     func testVideoDurationOrientationAndNumericSortsHaveStableNullLastPages() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         let ids = [fixture.ids.assetNewest, fixture.ids.assetMiddle, fixture.ids.assetOldest, fixture.ids.assetNoTime]
