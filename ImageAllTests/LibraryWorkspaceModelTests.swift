@@ -2016,7 +2016,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             reconciledItems: [asset],
             startsConnected: true,
             blocksReconcileRuns: true,
-            catalogReconcileProgress: progress
+            catalogReconcileProgress: progress,
+            hasPendingCatalogReconcileJobs: false
         )
         let model = LibraryWorkspaceModel(
             service: service,
@@ -2024,17 +2025,32 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         )
 
         await model.start()
-        while !service.hasStartedBlockedReconcile {
-            await Task.yield()
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while !service.isMonitoringSources, clock.now < deadline {
+            try? await clock.sleep(for: .milliseconds(1))
         }
+        XCTAssertTrue(service.isMonitoringSources)
+        service.triggerFolderMonitoringChange()
+        while !service.hasStartedBlockedReconcile, clock.now < deadline {
+            try? await clock.sleep(for: .milliseconds(1))
+        }
+        XCTAssertTrue(service.hasStartedBlockedReconcile)
+        XCTAssertTrue(model.isCatalogScanning)
+        XCTAssertTrue(model.isBusy)
         await model.selectSource(sourceID)
         service.publishReconciledItems()
-        await waitForCatalogProgress(progress, model: model)
+        while model.catalogReconcileProgress != progress, clock.now < deadline {
+            try? await clock.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(model.catalogReconcileProgress, progress)
+        XCTAssertTrue(model.isCatalogScanProgressVisible)
         await waitForItems([asset.assetID], model: model)
 
         XCTAssertTrue(model.isCatalogScanning)
         service.releaseBlockedReconcile()
         await waitForCatalogScanToFinish(model)
+        XCTAssertFalse(model.isCatalogScanProgressVisible)
     }
 
     func testSelectOtherFolderSourceWhileScanBlockedUpdatesGrid() async {

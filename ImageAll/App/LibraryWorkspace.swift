@@ -1687,7 +1687,8 @@ final class LibraryWorkspaceModel: ObservableObject {
     @Published private(set) var contextualTagFeedAnchorTargetDecision: LibraryInspectorTagDecisionState = .unknown
     @Published private(set) var isLoadingContextualTagFeed = false
     @Published private(set) var contextualTagFeedStatusMessage: String?
-    @Published private(set) var isCatalogScanning = false
+    private(set) var isCatalogScanning = false
+    @Published private(set) var isCatalogScanProgressVisible = false
     @Published private(set) var catalogReconcileProgress: CatalogReconcileProgress?
     @Published private(set) var assetGridRevision = 0
     @Published private(set) var suggestionOverviews: [SuggestionTagOverview] = []
@@ -5703,7 +5704,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 if let refreshed = try? await Self.offMain({ try service.fetchSources() }) {
                     self.publishSourceAccessChanges(refreshed)
                 }
-                self.startCatalogReconcileRunnerIfNeeded()
+                self.startCatalogReconcileRunnerIfNeeded(presentsProgressImmediately: false)
             }
         }
         catalogSourceMonitoringTask = Task(priority: .utility) { [weak self] in
@@ -9976,7 +9977,8 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     private func startCatalogReconcileRunnerIfNeeded(
         allowInLibrarySlimming: Bool = false,
-        sourceIDs: Set<UUID>? = nil
+        sourceIDs: Set<UUID>? = nil,
+        presentsProgressImmediately: Bool = true
     ) {
         guard allowInLibrarySlimming || !isLibrarySlimmingWorkspaceActive else { return }
         catalogReconcileRunRequested = true
@@ -9992,10 +9994,11 @@ final class LibraryWorkspaceModel: ObservableObject {
         catalogReconcileRetryTask = nil
         catalogReconcileRetryScheduleID = nil
         isCatalogScanning = true
+        if presentsProgressImmediately { isCatalogScanProgressVisible = true }
         catalogReconcileTask = Task { [weak self] in
             guard let self else { return }
             let progressMonitor = Task { [weak self] in
-                await self?.monitorCatalogReconcileProgress()
+                await self?.monitorCatalogReconcileProgress(presentsProgressImmediately: presentsProgressImmediately)
             }
             repeat {
                 self.catalogReconcileRunRequested = false
@@ -10038,7 +10041,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             if self.catalogReconcileProgress != nil { self.catalogReconcileProgress = nil }
             self.catalogReconcileTask = nil
             if self.catalogReconcileRunRequested {
-                self.startCatalogReconcileRunnerIfNeeded()
+                self.startCatalogReconcileRunnerIfNeeded(presentsProgressImmediately: presentsProgressImmediately)
             } else {
                 if case .failed = self.phase {
                     // Preserve the visible scan failure instead of letting a
@@ -10047,6 +10050,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                     await self.reloadLoadedAssetWindow()
                 }
                 self.isCatalogScanning = false
+                // Refresh command availability even when a quick scan never showed progress.
+                self.isCatalogScanProgressVisible = false
                 if self.reportsLibrarySlimmingCatalogRefreshCompletion {
                     self.librarySlimmingStatusMessage = "照片来源已刷新"
                     self.reportsLibrarySlimmingCatalogRefreshCompletion = false
@@ -10105,7 +10110,12 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    private func monitorCatalogReconcileProgress() async {
+    private func monitorCatalogReconcileProgress(presentsProgressImmediately: Bool) async {
+        if !presentsProgressImmediately {
+            // A routine watcher update can finish in a frame or two. Publishing
+            // progress immediately makes the workspace lay out before results are ready.
+            do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+        }
         let service = service
         // Soft refresh for Photos *and* folder scans: keep retrying until the
         // first batch appears, then only occasionally append newer indexed
@@ -10127,6 +10137,8 @@ final class LibraryWorkspaceModel: ObservableObject {
             if let progress = try? await Self.offMain({
                 try service.fetchCatalogReconcileProgress()
             }) {
+                guard !Task.isCancelled else { return }
+                if !isCatalogScanProgressVisible { isCatalogScanProgressVisible = true }
                 if catalogReconcileProgress != progress { catalogReconcileProgress = progress }
                 hadCatalogProgress = true
                 lastProgressSourceID = progress.sourceID
@@ -16949,7 +16961,7 @@ struct LibraryWorkspaceView: View {
             )
         }
 
-        if model.isCatalogScanning, selection != .librarySlimming {
+        if model.isCatalogScanProgressVisible, selection != .librarySlimming {
             HStack(spacing: 6) {
                 if let progress = model.catalogReconcileProgress,
                    let total = progress.total,
