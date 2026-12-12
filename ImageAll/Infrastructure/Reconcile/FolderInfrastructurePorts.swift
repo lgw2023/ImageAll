@@ -212,12 +212,12 @@ struct FolderFileSystemEventFlags: OptionSet, Sendable {
 struct FolderFileSystemEventBatch: Sendable {
     let eventCount: Int
     let flags: FolderFileSystemEventFlags
-    let modifiedFilePaths: [String]?
+    let exactFilePaths: [String]?
 
-    init(eventCount: Int, flags: FolderFileSystemEventFlags, modifiedFilePaths: [String]? = nil) {
+    init(eventCount: Int, flags: FolderFileSystemEventFlags, exactFilePaths: [String]? = nil) {
         self.eventCount = eventCount
         self.flags = flags
-        self.modifiedFilePaths = modifiedFilePaths
+        self.exactFilePaths = exactFilePaths
     }
 }
 
@@ -244,14 +244,17 @@ struct FoundationFolderFileSystemEventStreamFactory: FolderFileSystemEventStream
         self.latency = latency
     }
 
-    static func allowsModifiedFileHint(_ rawFlags: FSEventStreamEventFlags) -> Bool {
-        let required = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
-        // A content write can carry an xattr change. The reader still checks
-        // the file's identity, visibility, alias status, and package status.
-        let allowed = required | FSEventStreamEventFlags(
-            kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemXattrMod
+    static func allowsExactFileHint(_ rawFlags: FSEventStreamEventFlags) -> Bool {
+        let file = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+        let changes = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
         )
-        return rawFlags & required == required && rawFlags & ~allowed == 0
+        // Coalesced file writes can carry inode or extended attribute changes.
+        // Rename, link, directory and stream-loss events still require traversal.
+        let allowed = file | changes | FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemXattrMod
+        )
+        return rawFlags & file != 0 && rawFlags & changes != 0 && rawFlags & ~allowed == 0
     }
 
     func start(
@@ -304,17 +307,17 @@ private let folderFileSystemEventCallback: FSEventStreamCallback = {
             aggregate.insert(.unmounted)
         }
     }
-    let modifiedFilePaths: [String]?
+    let exactFilePaths: [String]?
     if (1...FolderIncrementalReconcileTracker.pathLimit).contains(eventCount),
-       flags.isEmpty, eventFlags.allSatisfy(FoundationFolderFileSystemEventStreamFactory.allowsModifiedFileHint) {
+       flags.isEmpty, eventFlags.allSatisfy(FoundationFolderFileSystemEventStreamFactory.allowsExactFileHint) {
         let paths = UnsafeBufferPointer(
             start: eventPaths.assumingMemoryBound(to: Optional<UnsafePointer<CChar>>.self), count: eventCount
         )
-        modifiedFilePaths = paths.compactMap { $0.flatMap { String(validatingUTF8: $0) } }
+        exactFilePaths = paths.compactMap { $0.flatMap { String(validatingUTF8: $0) } }
     } else {
-        modifiedFilePaths = nil
+        exactFilePaths = nil
     }
-    callback(FolderFileSystemEventBatch(eventCount: eventCount, flags: flags, modifiedFilePaths: modifiedFilePaths))
+    callback(FolderFileSystemEventBatch(eventCount: eventCount, flags: flags, exactFilePaths: exactFilePaths))
 }
 
 private final class FoundationFolderFileSystemEventStream: FolderFileSystemEventStream, @unchecked Sendable {

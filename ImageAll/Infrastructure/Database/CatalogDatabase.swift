@@ -701,9 +701,8 @@ enum V040RetirePDFDocumentsMigration {
     }
 }
 
-/// A committed, media-bearing view of folder-source paths. Rebuilding happens
-/// in the same transaction that completes a scan, so interrupted scans retain
-/// the previous complete tree.
+/// A committed, media-bearing view of folder-source paths. The tree is updated
+/// in the transaction that completes the scan.
 enum SourceFolderIndex {
     static func rebuildAll(in db: Database) throws {
         if try db.tableExists("phone_library_source") {
@@ -735,11 +734,63 @@ enum SourceFolderIndex {
         }
     }
 
+    /// Updates the derived ancestors of files changed in an exact folder scan.
+    /// The caller owns the same transaction as the asset inserts and removals.
+    static func applyFileChanges(
+        in db: Database, sourceID: String, addedPaths: [String], removedPaths: [String]
+    ) throws {
+        for folder in ancestorFolders(of: addedPaths) {
+            let parent = parentPath(of: folder)
+            let prefixLength = parent.map { $0.utf8.count + 1 } ?? 0
+            let name = String(decoding: folder.utf8.dropFirst(prefixLength), as: UTF8.self)
+            try db.execute(
+                sql: """
+                INSERT OR IGNORE INTO source_folder (source_id, relative_path, parent_relative_path, name)
+                VALUES (?, ?, ?, ?)
+                """,
+                arguments: [sourceID, folder, parent, name]
+            )
+        }
+        for folder in ancestorFolders(of: removedPaths) {
+            // In binary path order, the byte after "/" is "0". This range
+            // selects descendants and can seek the current file locator index.
+            try db.execute(
+                sql: """
+                DELETE FROM source_folder WHERE source_id = ?1 AND relative_path = ?2
+                  AND NOT EXISTS (
+                      SELECT 1 FROM asset
+                      WHERE source_id = ?1 AND relative_path >= ?3 AND relative_path < ?4
+                        AND locator_kind = 'file' AND locator_state = 'current'
+                        AND availability NOT IN ('missing', 'recycled')
+                  )
+                """,
+                arguments: [sourceID, folder, folder + "/", folder + "0"]
+            )
+        }
+    }
+
+    private static func ancestorFolders(of paths: [String]) -> [String] {
+        var seen = Set<Data>()
+        var folders: [String] = []
+        for path in paths {
+            var parent = parentPath(of: path)
+            while let folder = parent, seen.insert(Data(folder.utf8)).inserted {
+                folders.append(folder)
+                parent = parentPath(of: folder)
+            }
+        }
+        return folders
+    }
+
+    private static func parentPath(of path: String) -> String? {
+        let bytes = path.utf8
+        guard let separator = bytes.lastIndex(of: 0x2F), separator != bytes.startIndex else { return nil }
+        return String(decoding: bytes[..<separator], as: UTF8.self)
+    }
+
     private static let folderParent = DatabaseFunction("imageall_folder_parent", argumentCount: 1, pure: true) { arguments in
-        guard let path = String.fromDatabaseValue(arguments[0]),
-              let separator = path.utf8.lastIndex(of: 0x2F)
-        else { return "" }
-        return String(decoding: path.utf8[..<separator], as: UTF8.self)
+        guard let path = String.fromDatabaseValue(arguments[0]) else { return "" }
+        return parentPath(of: path) ?? ""
     }
 
     private static func insertDistinctFolders(in db: Database, sourceID: String) throws {

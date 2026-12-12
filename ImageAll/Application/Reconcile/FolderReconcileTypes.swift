@@ -152,15 +152,19 @@ struct FolderCompleteGenerationInput: Sendable {
     struct Incremental: Sendable {
         let bookmark: Data
         let observations: [FolderReconcileAssetObservation]
+        let absentPaths: [String]
         /// The watcher accounted for changes through this revision.
         let knownCurrentDirtyEpoch: Int?
         /// A part of the original path list still needs processing.
         let hasUnprocessedStartedPaths: Bool
 
-        init(bookmark: Data, observations: [FolderReconcileAssetObservation], knownCurrentDirtyEpoch: Int? = nil,
-             hasUnprocessedStartedPaths: Bool = false) {
+        init(
+            bookmark: Data, observations: [FolderReconcileAssetObservation], absentPaths: [String] = [],
+            knownCurrentDirtyEpoch: Int? = nil, hasUnprocessedStartedPaths: Bool = false
+        ) {
             self.bookmark = bookmark
             self.observations = observations
+            self.absentPaths = absentPaths
             self.knownCurrentDirtyEpoch = knownCurrentDirtyEpoch
             self.hasUnprocessedStartedPaths = hasUnprocessedStartedPaths
         }

@@ -323,14 +323,14 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                         let result = try incrementalTracker.finishIncremental(
                             sourceID: sourceID, plan: plan, unstablePaths: read.unstablePaths
                         ) { epoch, deferredPaths, hasUnprocessedStartedPaths in
-                            let observations = deferredPaths.map { paths in
-                                read.observations.filter { observation in
-                                    !paths.contains { $0.utf8.elementsEqual(observation.relativePath.utf8) }
-                                }
-                            } ?? read.observations
+                            func canPublish(_ path: String) -> Bool {
+                                deferredPaths?.contains { $0.utf8.elementsEqual(path.utf8) } != true
+                            }
+                            let observations = read.observations.filter { canPublish($0.relativePath) }
+                            let absentPaths = read.absentPaths.filter(canPublish)
                             let checkpoint = FolderReconcileCheckpointV1(
                                 generation: begin.generation, startedDirtyEpoch: begin.startedDirtyEpoch,
-                                attempt: lease.attempts, enumeratedEntries: observations.count,
+                                attempt: lease.attempts, enumeratedEntries: observations.count + absentPaths.count,
                                 candidateFiles: observations.count, committedAssets: observations.count,
                                 unsupportedAssets: observations.count { $0.availability == .unsupported },
                                 unreadableAssets: observations.count { $0.availability == .unreadable }
@@ -339,7 +339,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                                 lease: lease, sourceID: sourceID, generation: begin.generation,
                                 startedDirtyEpoch: begin.startedDirtyEpoch, checkpoint: checkpoint,
                                 leaseDurationMs: context.leaseDurationMs,
-                                incremental: .init(bookmark: bookmark, observations: observations,
+                                incremental: .init(bookmark: bookmark, observations: observations, absentPaths: absentPaths,
                                                    knownCurrentDirtyEpoch: epoch,
                                                    hasUnprocessedStartedPaths: hasUnprocessedStartedPaths)
                             ))
@@ -591,7 +591,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
         plan: FolderIncrementalReconcileTracker.Plan, rootURL: URL, classifier: FolderMediaClassifier,
         retryUnstable: (([String]) -> Bool)?,
         atWorkBoundary: () throws -> Bool
-    ) throws -> (observations: [FolderReconcileAssetObservation], unstablePaths: [String])? {
+    ) throws -> (observations: [FolderReconcileAssetObservation], absentPaths: [String], unstablePaths: [String])? {
         let root = plan.session.root
         let workUnitLimit = 16
         let needsBoundaries = plan.paths.count > workUnitLimit
@@ -600,13 +600,15 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
             return try atWorkBoundary()
         }
         var observations: [FolderReconcileAssetObservation] = []
-        var identities: [FolderIncrementalFileIdentity] = []
+        var absentPaths: [String] = []
+        var identities: [FolderIncrementalPathIdentity] = []
         for (offset, path) in plan.paths.enumerated() {
             guard try canContinue(at: offset) else { return nil }
-            func read() -> (FolderReconcileAssetObservation, FolderIncrementalFileIdentity)? {
+            func read() -> (FolderReconcileAssetObservation?, FolderIncrementalPathIdentity)? {
                 guard let name = RelativePathRules.fileName(from: path),
                       !ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(name),
-                      let identity = FolderIncrementalFileIdentity(root: root, relativePath: path) else { return nil }
+                      let identity = FolderIncrementalPathIdentity(root: root, relativePath: path) else { return nil }
+                guard identity.isPresent else { return (nil, identity) }
                 let url = rootURL.appendingPathComponent(path)
                 let availability: AssetAvailability
                 let metadata: FolderMediaMetadata
@@ -620,14 +622,18 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                 return (makeObservation(relativePath: path, fileName: name, availability: availability, metadata: metadata), identity)
             }
 
-            let result: (FolderReconcileAssetObservation, FolderIncrementalFileIdentity)?
+            let result: (FolderReconcileAssetObservation?, FolderIncrementalPathIdentity)?
             if let interactiveIOGate {
                 result = interactiveIOGate.withBackgroundWork { autoreleasepool(invoking: read) }
             } else {
                 result = autoreleasepool(invoking: read)
             }
             guard let (observation, identity) = result else { return nil }
-            observations.append(observation)
+            if let observation {
+                observations.append(observation)
+            } else {
+                absentPaths.append(path)
+            }
             identities.append(identity)
         }
         guard FolderIncrementalRoot(rootURL) == root else { return nil }
@@ -635,7 +641,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
         for (offset, path) in plan.paths.enumerated() {
             guard try canContinue(at: plan.paths.count + offset) else { return nil }
             let matches = autoreleasepool {
-                FolderIncrementalFileIdentity(root: root, relativePath: path) == identities[offset]
+                FolderIncrementalPathIdentity(root: root, relativePath: path) == identities[offset]
             }
             if !matches { unstablePaths.append(path) }
         }
@@ -645,7 +651,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
             return try readIncrementalObservations(plan: plan, rootURL: rootURL, classifier: classifier,
                                                   retryUnstable: nil, atWorkBoundary: atWorkBoundary)
         }
-        return (observations, unstablePaths)
+        return (observations, absentPaths, unstablePaths)
     }
 
     private func requireProvenFingerprint(_ metadata: FolderMediaMetadata) throws {

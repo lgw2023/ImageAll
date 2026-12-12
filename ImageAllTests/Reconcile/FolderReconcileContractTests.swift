@@ -6,20 +6,117 @@ import XCTest
 @testable import ImageAll
 
 final class FolderReconcileContractTests: XCTestCase {
-    func testContentHintAllowsCoalescedExtendedAttributesOnlyOnAnOrdinaryFileEdit() {
+    func testFileHintsAllowExactChangesAndRefuseUncertainTopology() {
         let file = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
         let modified = FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified)
         let xattr = FSEventStreamEventFlags(kFSEventStreamEventFlagItemXattrMod)
         let contentWithXattr = file | modified | xattr
 
-        XCTAssertTrue(FoundationFolderFileSystemEventStreamFactory.allowsModifiedFileHint(contentWithXattr))
-        XCTAssertFalse(FoundationFolderFileSystemEventStreamFactory.allowsModifiedFileHint(file | xattr))
+        XCTAssertTrue(FoundationFolderFileSystemEventStreamFactory.allowsExactFileHint(contentWithXattr))
+        XCTAssertFalse(FoundationFolderFileSystemEventStreamFactory.allowsExactFileHint(file | xattr))
+        XCTAssertTrue(FoundationFolderFileSystemEventStreamFactory.allowsExactFileHint(
+            file | FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated)
+        ))
+        XCTAssertTrue(FoundationFolderFileSystemEventStreamFactory.allowsExactFileHint(
+            file | FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved)
+        ))
         for unsafeFlag in [kFSEventStreamEventFlagItemIsDir, kFSEventStreamEventFlagItemRenamed,
                            kFSEventStreamEventFlagItemIsHardlink, kFSEventStreamEventFlagKernelDropped] {
-            XCTAssertFalse(FoundationFolderFileSystemEventStreamFactory.allowsModifiedFileHint(
+            XCTAssertFalse(FoundationFolderFileSystemEventStreamFactory.allowsExactFileHint(
                 contentWithXattr | FSEventStreamEventFlags(unsafeFlag)
             ))
         }
+    }
+
+    func testExactFileAdditionsAndRemovalsUpdateFolderAncestorsAndPreserveMoveFallback() throws {
+        let fixture = FolderReconcileTestSupport.TempFixtureRoot()
+        defer { fixture.cleanup() }
+        let root = try fixture.makeRoot(label: "exact-file-topology")
+        guard let watchedRoot = FolderIncrementalRoot(root) else { throw XCTSkip("Local APFS required") }
+
+        let sourceID = UUID()
+        let bookmark = Data("topology-bookmark".utf8)
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        try FolderReconcileTestSupport.seedActiveFolderSource(
+            database: database, sourceID: sourceID, bookmark: bookmark
+        )
+        let queue = FolderReconcileTestSupport.makeQueue(database: database)
+        let clock = FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs)
+        let access = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: root])
+        let streams = TestFolderEventStreamFactory()
+        let tracker = FolderIncrementalReconcileTracker()
+        let monitor = FolderSourceMonitoringCoordinator(
+            repository: GRDBFolderSourceAuthorizationRepository(database: database), bookmarkPort: access,
+            rootValidator: FolderRootValidator(), dirtyTrigger: FolderSourceDirtyTrigger(database: database, clock: clock),
+            streamFactory: streams, clock: clock, incrementalTracker: tracker
+        )
+        let handler = FolderReconcileHandler(
+            rootAccess: FolderReconcileTestSupport.makeSourceAccess(database: database, bookmarkPort: access),
+            incrementalTracker: tracker
+        )
+        let execution = FolderReconcileTestSupport.makeCoordinator(queue: queue, handler: handler)
+        defer { monitor.stop() }
+
+        func runJob() throws -> FolderReconcileCheckpointV1 {
+            let result = try XCTUnwrap(execution.claimAndExecuteOnce(.init(owner: "exact-topology", leaseDurationMs: 60_000)))
+            XCTAssertEqual(result.snapshot.state, .completed)
+            XCTAssertTrue(try queue.isSourceReconcileClean(sourceID: sourceID))
+            return try FolderReconcileCheckpointCodec.decode(XCTUnwrap(result.snapshot.checkpoint).data)
+        }
+        func folders() throws -> [String] {
+            try database.pool.read { db in
+                try String.fetchAll(
+                    db, sql: "SELECT relative_path FROM source_folder WHERE source_id = ? ORDER BY relative_path",
+                    arguments: [sourceID.uuidString.lowercased()]
+                )
+            }
+        }
+        func rows() throws -> [FolderReconcileTestSupport.AssetRow] {
+            try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
+        }
+        func send(_ urls: [URL]) {
+            let canonical = urls.map { url in
+                watchedRoot.path + "/" + url.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
+            }
+            streams.send(.init(eventCount: canonical.count, flags: [], exactFilePaths: canonical))
+        }
+
+        let bytes = FolderReconcileTestSupport.minimalPNGData()
+        for path in ["retained/a.png", "retained/b.png", "gone/child/old.png", "gone0/stable.png"] {
+            _ = try fixture.writeFile(root: root, relativePath: path, contents: bytes)
+        }
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("new/child"), withIntermediateDirectories: true
+        )
+
+        try monitor.start {}
+        XCTAssertEqual(try runJob().candidateFiles, 4)
+        let old = try XCTUnwrap(rows().first { $0.relativePath == "gone/child/old.png" })
+        let gone = root.appendingPathComponent(old.relativePath)
+        try FileManager.default.removeItem(at: gone)
+        let added = root.appendingPathComponent("new/child/added.png")
+        try bytes.write(to: added)
+        send([gone, added])
+
+        let delta = try runJob()
+        XCTAssertEqual(delta.enumeratedEntries, 2)
+        XCTAssertEqual(delta.candidateFiles, 1)
+        XCTAssertEqual(try folders(), ["gone0", "new", "new/child", "retained"])
+        let removed = try XCTUnwrap(rows().first { $0.id == old.id })
+        XCTAssertEqual(removed.availability, AssetAvailability.missing.rawValue)
+        XCTAssertEqual(removed.lastSeenGeneration, old.lastSeenGeneration)
+        let inserted = try XCTUnwrap(rows().first { $0.relativePath == "new/child/added.png" })
+
+        // Even a pair of exact path hints must fall back when a live resource
+        // identifier belongs to another current asset path.
+        let moved = root.appendingPathComponent("retained/moved.png")
+        try FileManager.default.moveItem(at: added, to: moved)
+        send([added, moved])
+        XCTAssertEqual(try runJob().candidateFiles, 4)
+        XCTAssertEqual(try folders(), ["gone0", "retained"])
+        let movedRow = try XCTUnwrap(rows().first { $0.relativePath == "retained/moved.png" })
+        XCTAssertEqual(movedRow.id, inserted.id)
+        XCTAssertEqual(movedRow.availability, AssetAvailability.available.rawValue)
     }
 
     func testVolumeMountRestoresOfflineSourceAndStopRemovesRecoveryObserver() throws {
@@ -265,7 +362,7 @@ final class FolderReconcileContractTests: XCTestCase {
             try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
         }
         func sendEdits(_ urls: [URL]) {
-            streams.send(.init(eventCount: urls.count, flags: [], modifiedFilePaths: urls.map(\.path)))
+            streams.send(.init(eventCount: urls.count, flags: [], exactFilePaths: urls.map(\.path)))
         }
 
         let burstSize = benchmark.flatMap { mode in
@@ -723,7 +820,7 @@ final class FolderReconcileContractTests: XCTestCase {
             try handle.write(contentsOf: Data([byte]))
         }
         func sendEdit(_ file: URL) {
-            streams.send(.init(eventCount: 1, flags: [], modifiedFilePaths: [file.path]))
+            streams.send(.init(eventCount: 1, flags: [], exactFilePaths: [file.path]))
         }
         func assets() throws -> [FolderReconcileTestSupport.AssetRow] {
             try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
@@ -1255,7 +1352,7 @@ private struct MeasuredFolderEventStreamFactory: FolderFileSystemEventStreamFact
         onEventBatch: @escaping @Sendable (FolderFileSystemEventBatch) -> Void
     ) throws -> any FolderFileSystemEventStream {
         try FoundationFolderFileSystemEventStreamFactory().start(rootURL: rootURL) { batch in
-            let hints = batch.modifiedFilePaths?.count ?? 0
+            let hints = batch.exactFilePaths?.count ?? 0
             print("FOLDER_WATCH_BATCH count=\(batch.eventCount) hints=\(hints) flags=\(batch.flags.rawValue)")
             onEventBatch(batch)
         }

@@ -129,7 +129,7 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
                 let preceding = plans.removeValue(forKey: sourceID)
                 let followUp = followUps.removeValue(forKey: sourceID)
                 guard let session = sessions[sourceID], session.id == sessionID,
-                      batch.flags.isEmpty, let eventPaths = batch.modifiedFilePaths,
+                      batch.flags.isEmpty, let eventPaths = batch.exactFilePaths,
                       eventPaths.count == batch.eventCount,
                       !eventPaths.isEmpty, eventPaths.count <= Self.pathLimit
                 else { return true }
@@ -290,9 +290,9 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
     }
 }
 
-/// Refuse paths that the ordinary enumerator would skip and check the
-/// physical leaf before and after metadata decoding.
-struct FolderIncrementalFileIdentity: Equatable {
+/// The watcher hints at paths. A second read proves that the leaf and
+/// its directory chain did not change while its catalog facts were read.
+struct FolderIncrementalPathIdentity: Equatable {
     private struct Entry: Equatable {
         let inode: ino_t
         let size: off_t
@@ -301,6 +301,7 @@ struct FolderIncrementalFileIdentity: Equatable {
     }
 
     private let entries: [Entry]
+    let isPresent: Bool
 
     init?(root: FolderIncrementalRoot, relativePath: String) {
         guard case .success = RelativePathRules.validate(relativePath) else { return nil }
@@ -311,14 +312,24 @@ struct FolderIncrementalFileIdentity: Equatable {
         for (index, part) in parts.enumerated() {
             let leaf = index == parts.count - 1
             url.appendPathComponent(String(part), isDirectory: !leaf)
-            guard lstat(url.path, &info) == 0, info.st_dev == root.device,
+            if lstat(url.path, &info) != 0 {
+                // Only the last component may be absent, with all its
+                // parents still readable on the watched filesystem.
+                guard leaf, errno == ENOENT else { return nil }
+                self.entries = entries
+                isPresent = false
+                return
+            }
+            guard info.st_dev == root.device,
                   info.st_mode & S_IFMT == (leaf ? S_IFREG : S_IFDIR), !leaf || info.st_nlink == 1,
-                  let values = try? url.resourceValues(forKeys: [.isAliasFileKey, .isPackageKey, .isHiddenKey]),
-                  values.isAliasFile != true, values.isPackage != true, values.isHidden != true
+                  let values = try? url.resourceValues(forKeys: [.isAliasFileKey, .isPackageKey, .isHiddenKey, .nameKey]),
+                  values.isAliasFile != true, values.isPackage != true, values.isHidden != true,
+                  let name = values.name, name.utf8.elementsEqual(part.utf8)
             else { return nil }
             entries.append(Entry(inode: info.st_ino, size: info.st_size,
                                  changeSeconds: info.st_ctimespec.tv_sec, changeNanos: info.st_ctimespec.tv_nsec))
         }
         self.entries = entries
+        isPresent = true
     }
 }

@@ -468,48 +468,114 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         let generation: Int = source["scan_generation"]
         let dirtyEpoch: Int = source["dirty_epoch"]
         let observations = incremental.observations
-        let count = observations.count
+        let absentPaths = incremental.absentPaths
+        let observationCount = observations.count
+        let pathCount = observationCount + absentPaths.count
         let expectedDirtyEpoch = incremental.knownCurrentDirtyEpoch ?? input.startedDirtyEpoch
         guard input.lease.attempts == 1, bookmark == incremental.bookmark,
               generation == input.generation, dirtyEpoch == expectedDirtyEpoch,
               expectedDirtyEpoch >= input.startedDirtyEpoch,
-              count <= FolderIncrementalReconcileTracker.pathLimit,
-              count > 0 || expectedDirtyEpoch > input.startedDirtyEpoch,
-              input.checkpoint.committedAssets == count,
-              input.checkpoint.candidateFiles == count,
-              input.checkpoint.enumeratedEntries == count,
-              Set(observations.map { Data($0.relativePath.utf8) }).count == count
+              pathCount <= FolderIncrementalReconcileTracker.pathLimit,
+              pathCount > 0 || expectedDirtyEpoch > input.startedDirtyEpoch,
+              input.checkpoint.committedAssets == observationCount,
+              input.checkpoint.candidateFiles == observationCount,
+              input.checkpoint.enumeratedEntries == pathCount,
+              Set(observations.map { Data($0.relativePath.utf8) } + absentPaths.map { Data($0.utf8) }).count == pathCount
         else { throw FolderReconcileRepositoryError.incrementalUnavailable }
 
-        try withObservationCacheBudget(db, observationCount: count) {
-            // A sparse transaction can update an existing tree member, but cannot
-            // add, remove, resurrect or relocate one.
+        try withObservationCacheBudget(db, observationCount: pathCount) {
             let indexedStates: Set<String> = ["available", "unsupported", "unreadable"]
-            let statements = count > 1 ? ObservationWriteStatements(db: db) : nil
+            let statements = observationCount > 1 ? ObservationWriteStatements(db: db) : nil
+            var addedPaths: [String] = []
+            var removedPaths: [String] = []
             for observation in observations {
                 try validateObservation(observation)
                 guard indexedStates.contains(observation.availability.rawValue),
-                      let resourceID = observation.resourceID,
-                      let existing = try fetchCurrentAsset(
-                          db: db, sourceID: input.sourceID, relativePath: observation.relativePath, statements: statements
-                      ),
-                      indexedStates.contains(existing.availability),
-                      existing.resourceID == resourceID,
-                      let lastSeen = existing.lastSeenGeneration, lastSeen < generation,
-                      existing.contentRevision < Int.max,
-                      case .retain = resolveSamePathIdentity(existing: existing, observation: observation)
+                      let resourceID = observation.resourceID
                 else { throw FolderReconcileRepositoryError.incrementalUnavailable }
 
-                try updateRetainedAsset(
-                    db: db, assetID: existing.assetID, observation: observation, generation: generation,
-                    contentRevision: existing.contentRevision + 1,
-                    refreshLocation: fingerprintChanged(existing: existing, observation: observation),
-                    nowMs: nowMs, invalidateDigest: true,
-                    updateFileName: existing.fileName?.utf8.elementsEqual(observation.fileName.utf8) != true,
-                    statements: statements
-                )
+                if let existing = try fetchCurrentAsset(
+                    db: db, sourceID: input.sourceID, relativePath: observation.relativePath, statements: statements
+                ) {
+                    guard indexedStates.contains(existing.availability),
+                          existing.resourceID == resourceID,
+                          let lastSeen = existing.lastSeenGeneration, lastSeen < generation,
+                          existing.contentRevision < Int.max,
+                          case .retain = resolveSamePathIdentity(existing: existing, observation: observation)
+                    else { throw FolderReconcileRepositoryError.incrementalUnavailable }
+
+                    try updateRetainedAsset(
+                        db: db, assetID: existing.assetID, observation: observation, generation: generation,
+                        contentRevision: existing.contentRevision + 1,
+                        refreshLocation: fingerprintChanged(existing: existing, observation: observation),
+                        nowMs: nowMs, invalidateDigest: true,
+                        updateFileName: existing.fileName?.utf8.elementsEqual(observation.fileName.utf8) != true,
+                        statements: statements
+                    )
+                } else {
+                    try insertExactNewAsset(
+                        db: db, sourceID: input.sourceID, observation: observation, resourceID: resourceID,
+                        generation: generation, nowMs: nowMs
+                    )
+                    addedPaths.append(observation.relativePath)
+                }
             }
+
+            let sourceID = input.sourceID.uuidString.lowercased()
+            for path in absentPaths {
+                guard case .success = RelativePathRules.validate(path) else {
+                    throw FolderReconcileRepositoryError.incrementalUnavailable
+                }
+                if try markExactMissingAsset(db: db, sourceID: sourceID, path: path, nowMs: nowMs) {
+                    removedPaths.append(path)
+                }
+            }
+            try SourceFolderIndex.applyFileChanges(
+                in: db, sourceID: sourceID, addedPaths: addedPaths, removedPaths: removedPaths
+            )
         }
+    }
+
+    private func insertExactNewAsset(
+        db: Database, sourceID: UUID, observation: FolderReconcileAssetObservation,
+        resourceID: Data, generation: Int, nowMs: Int64
+    ) throws {
+        let sourceKey = sourceID.uuidString.lowercased()
+        // The same physical file under another current path could be a move.
+        // Leave identity resolution to the existing whole-source traversal.
+        guard try Bool.fetchOne(db, sql: """
+            SELECT EXISTS (
+                SELECT 1 FROM file_fingerprint f
+                JOIN asset a ON a.id = f.asset_id
+                WHERE f.resource_id = ? AND a.source_id = ?
+                  AND a.locator_kind = 'file' AND a.locator_state = 'current'
+            )
+            """, arguments: [resourceID, sourceKey]) == false
+        else { throw FolderReconcileRepositoryError.incrementalUnavailable }
+
+        try insertNewAsset(db: db, sourceID: sourceKey, observation: observation,
+                           generation: generation, nowMs: nowMs)
+    }
+
+    private func markExactMissingAsset(
+        db: Database, sourceID: String, path: String, nowMs: Int64
+    ) throws -> Bool {
+        // Match the whole-source missing update, restricted to the verified path.
+        try db.execute(
+            sql: """
+            UPDATE asset SET availability = 'missing', record_updated_at_ms = ?
+            WHERE source_id = ? AND relative_path = ?
+              AND locator_kind = 'file' AND locator_state = 'current'
+              AND availability NOT IN ('recycled', 'missing')
+              AND NOT EXISTS (
+                  SELECT 1 FROM recycle_entry r
+                  WHERE r.asset_id = asset.id
+                    AND r.state IN ('pending', 'recycled', 'restoring', 'purging')
+              )
+            """,
+            arguments: [nowMs, sourceID, path]
+        )
+        return db.changesCount > 0
     }
 
     private func withObservationCacheBudget(
