@@ -238,6 +238,32 @@ final class PortableCatalogExportTests: XCTestCase {
         }
     }
 
+    func testExportsLegacyScalarValuesWithTheOriginalConversions() throws {
+        let databaseURL = try makeTempDatabaseURL()
+        let exportParent = databaseURL.deletingLastPathComponent().appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: true)
+        let database = try CatalogDatabase.open(at: databaseURL)
+        try insertPortableFacts(into: database)
+        try database.pool.write { db in
+            try db.execute(sql: """
+                UPDATE source SET display_name = CAST(X'616C62756D0068696464656E' AS TEXT) WHERE kind = 'folder';
+                UPDATE asset SET file_modified_at_ms = 9223372036854775807 WHERE locator_kind = 'file';
+                UPDATE asset SET photos_local_identifier = CAST(X'61FF62' AS TEXT) WHERE locator_kind = 'photos';
+                """)
+        }
+
+        let result = try PortableCatalogExporter(database: database).export(
+            .init(parentDirectoryURL: exportParent, bundleName: "ImageAll-Export-Legacy-Scalars",
+                createdAtMs: 1, appVersion: "test")
+        )
+
+        let sources = try jsonLines(at: result.bundleURL.appendingPathComponent("sources.jsonl"))
+        XCTAssertEqual(sources[0]["display_name"] as? String, "album")
+        let assets = try jsonLines(at: result.bundleURL.appendingPathComponent("assets.jsonl"))
+        XCTAssertEqual(assets[0]["file_modified_at_ms"] as? Int64, Int64.max)
+        XCTAssertEqual(assets[1]["photos_local_identifier"] as? String, "a\u{fffd}b")
+    }
+
     func testScaleExportConfigurationAcceptsOnlySupportedCounts() throws {
         XCTAssertEqual(try CatalogQueryTestSupport.scaleExportAssetCount(environmentValue: nil), 100_000)
         XCTAssertEqual(try CatalogQueryTestSupport.scaleExportAssetCount(environmentValue: "100000"), 100_000)
