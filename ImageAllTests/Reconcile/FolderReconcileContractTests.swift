@@ -584,17 +584,32 @@ final class FolderReconcileContractTests: XCTestCase {
     }
 
     func testInFlightFolderEditRetainsFullRecoveryForUncertainHints() throws {
-        try assertInFlightFolderEdit(.samePath)
+        try assertInFlightFolderEdit(.alternateSpelling)
         try assertInFlightFolderEdit(.lostEvents)
+    }
+
+    func testInFlightFolderEditDefersAnExactRepeatedPathUntilTheSuccessor() throws {
+        try assertInFlightFolderEdit(.samePath)
+        try assertInFlightFolderEdit(.samePathWithOther)
     }
 
     func testInFlightFolderEditPublishesNothingOnCancellationOrSuccessorWriteFailure() throws {
         try assertInFlightFolderEdit(.cancelled)
         try assertInFlightFolderEdit(.successorWriteFailed)
+        try assertInFlightFolderEdit(.samePathSuccessorWriteFailed)
     }
 
     private enum InFlightFolderEdit {
-        case disjoint, watcherStopped, samePath, lostEvents, cancelled, successorWriteFailed
+        case disjoint, watcherStopped, samePath, samePathWithOther, alternateSpelling, lostEvents, cancelled
+        case successorWriteFailed, samePathSuccessorWriteFailed
+
+        var repeatsExactPath: Bool {
+            self == .samePath || self == .samePathWithOther || self == .samePathSuccessorWriteFailed
+        }
+
+        var failsSuccessorWrite: Bool {
+            self == .successorWriteFailed || self == .samePathSuccessorWriteFailed
+        }
     }
 
     private func assertInFlightFolderEdit(_ laterEvent: InFlightFolderEdit) throws {
@@ -608,7 +623,7 @@ final class FolderReconcileContractTests: XCTestCase {
         _ = try fixture.writeFile(root: root, relativePath: "c.png", contents: png)
 
         let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
-        if laterEvent == .successorWriteFailed { try FolderReconcileTestFaults.install(on: database) }
+        if laterEvent.failsSuccessorWrite { try FolderReconcileTestFaults.install(on: database) }
         let sourceID = UUID()
         let bookmark = Data("in-flight-bookmark".utf8)
         try FolderReconcileTestSupport.seedActiveFolderSource(database: database, sourceID: sourceID, bookmark: bookmark)
@@ -653,12 +668,19 @@ final class FolderReconcileContractTests: XCTestCase {
         let original = try assets()
         try append(1, to: first)
         sendEdit(first)
+        if laterEvent == .samePathWithOther {
+            try append(2, to: second)
+            sendEdit(second)
+        }
         let pendingJobID = try database.pool.read { db in
             try XCTUnwrap(UUID.fetchOne(db, sql: "SELECT id FROM job WHERE state = 'pending'"))
         }
         reader.onNextSnapshot(of: first) {
-            if laterEvent == .samePath {
+            if laterEvent.repeatsExactPath {
+                try append(3, to: first)
                 sendEdit(first)
+            } else if laterEvent == .alternateSpelling {
+                sendEdit(root.appendingPathComponent("A.png"))
             } else {
                 try append(2, to: second)
                 if laterEvent == .lostEvents {
@@ -669,7 +691,7 @@ final class FolderReconcileContractTests: XCTestCase {
             }
             if laterEvent == .cancelled {
                 _ = try queue.applyStateCommand(.init(jobID: pendingJobID, operation: .cancel))
-            } else if laterEvent == .successorWriteFailed {
+            } else if laterEvent.failsSuccessorWrite {
                 try FolderReconcileTestFaults.setMode(.failFinalSuccessor, database: database)
             }
         }
@@ -686,7 +708,7 @@ final class FolderReconcileContractTests: XCTestCase {
             XCTAssertTrue(try queue.isSourceReconcileClean(sourceID: sourceID))
             XCTAssertEqual(try assets().map(\.contentRevision), [2, 2, 1])
             return
-        } else if laterEvent == .successorWriteFailed {
+        } else if laterEvent.failsSuccessorWrite {
             XCTAssertThrowsError(try execution.claimAndExecuteOnce(claim)) { error in
                 XCTAssertTrue(String(describing: error).contains("reconcile_fail_final_successor"))
             }
@@ -700,30 +722,44 @@ final class FolderReconcileContractTests: XCTestCase {
             ))
         }
 
-        let usesVerifiedFollowUp = laterEvent == .disjoint || laterEvent == .watcherStopped
         let completedFirst = try runJob()
-        XCTAssertEqual(completedFirst.progress.completed, usesVerifiedFollowUp ? 1 : 3)
-        XCTAssertEqual(completedFirst.startedDirtyEpoch, 1)
+        XCTAssertEqual(completedFirst.startedDirtyEpoch, laterEvent == .samePathWithOther ? 2 : 1)
         XCTAssertFalse(try queue.isSourceReconcileClean(sourceID: sourceID))
-        if usesVerifiedFollowUp {
+        switch laterEvent {
+        case .disjoint, .watcherStopped:
+            XCTAssertEqual(completedFirst.progress.completed, 1)
             let intermediate = try assets()
             XCTAssertEqual(intermediate.map(\.contentRevision), [2, 1, 1])
             XCTAssertEqual(intermediate[1], original[1])
             XCTAssertEqual(intermediate[2], original[2])
+        case .samePath:
+            XCTAssertEqual(completedFirst.progress.completed, 0)
+            XCTAssertEqual(try assets(), original)
+        case .samePathWithOther:
+            XCTAssertEqual(completedFirst.progress.completed, 1)
+            let intermediate = try assets()
+            XCTAssertEqual(intermediate.map(\.contentRevision), [1, 2, 1])
+            XCTAssertEqual(intermediate[0], original[0])
+            XCTAssertEqual(intermediate[2], original[2])
+        default:
+            XCTAssertEqual(completedFirst.progress.completed, 3)
         }
 
         if laterEvent == .watcherStopped { monitor.stop() }
         let completedSuccessor = try runJob()
-        XCTAssertEqual(completedSuccessor.progress.completed, laterEvent == .disjoint ? 1 : 3)
-        XCTAssertEqual(completedSuccessor.startedDirtyEpoch, 2)
+        let hasSparseSuccessor = laterEvent == .disjoint || laterEvent == .samePath || laterEvent == .samePathWithOther
+        XCTAssertEqual(completedSuccessor.progress.completed, hasSparseSuccessor ? 1 : 3)
+        XCTAssertEqual(completedSuccessor.startedDirtyEpoch, laterEvent == .samePathWithOther ? 3 : 2)
         XCTAssertTrue(try queue.isSourceReconcileClean(sourceID: sourceID))
         XCTAssertNil(try execution.claimAndExecuteOnce(claim))
         let final = try assets()
         XCTAssertEqual(final.map(\.id), original.map(\.id))
         XCTAssertEqual(final.map(\.availability), original.map(\.availability))
-        let sizes: [Int64?] = [Int64(png.count + 1), Int64(png.count + (laterEvent == .samePath ? 0 : 1)), Int64(png.count)]
+        let editedSecond = laterEvent != .alternateSpelling && (!laterEvent.repeatsExactPath || laterEvent == .samePathWithOther)
+        let sizes: [Int64?] = [Int64(png.count + (laterEvent.repeatsExactPath ? 2 : 1)),
+                               Int64(png.count + (editedSecond ? 1 : 0)), Int64(png.count)]
         XCTAssertEqual(final.map(\.sizeBytes), sizes)
-        XCTAssertEqual(final.map(\.contentRevision), laterEvent == .samePath ? [2, 1, 1] : [2, 2, 1])
+        XCTAssertEqual(final.map(\.contentRevision), editedSecond ? [2, 2, 1] : [2, 1, 1])
     }
 
     func testFSEventAutomaticallyReconcilesSyntheticFolderChange() throws {
