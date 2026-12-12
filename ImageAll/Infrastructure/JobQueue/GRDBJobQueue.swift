@@ -305,6 +305,13 @@ struct GRDBJobQueue: JobQueue, Sendable {
         try commitLeaseProtectedBatch(input: input) { _ in }
     }
 
+    func controlRequest(forLease lease: JobLeaseToken) throws -> JobControlRequest {
+        try database.pool.read { db in
+            let row = try validatedLeaseRow(db: db, lease: lease)
+            return try JobPersistenceMapping.controlRequest(from: row["control_request"])
+        }
+    }
+
     func hasBlockingReconcileWork(nowMs: Int64) throws -> Bool {
         try database.pool.read { db in
             try Bool.fetchOne(
@@ -724,10 +731,14 @@ private extension GRDBJobQueue {
     }
 
     func validateLease(db: Database, lease: JobLeaseToken) throws {
+        _ = try validatedLeaseRow(db: db, lease: lease)
+    }
+
+    private func validatedLeaseRow(db: Database, lease: JobLeaseToken) throws -> Row {
         guard let row = try Row.fetchOne(
             db,
             sql: """
-            SELECT state, lease_owner, attempts, lease_expires_at_ms FROM job WHERE id = ?
+            SELECT state, lease_owner, attempts, lease_expires_at_ms, control_request FROM job WHERE id = ?
             """,
             arguments: [lease.jobID.uuidString.lowercased()]
         ) else {
@@ -751,6 +762,7 @@ private extension GRDBJobQueue {
         guard let leaseExpiresAtMs, nowMs < leaseExpiresAtMs else {
             throw JobQueueError.expiredLease(lease.jobID)
         }
+        return row
     }
 
     func resolveSafeBoundaryOutcome(

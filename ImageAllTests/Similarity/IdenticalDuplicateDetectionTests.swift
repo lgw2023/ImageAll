@@ -1155,7 +1155,9 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
                 ]
                 XCTAssertEqual(clusters.filter { $0.memberAssetIDs.contains { ids.prefix(8).contains($0) } }, expected)
                 if runs == 1 {
-                    XCTAssertEqual(clusters, expected)
+                    let crossChunkPair = IdenticalDuplicateCluster(kind: .perceptualDuplicate,
+                        memberAssetIDs: [ids[258], ids[259]], representativeAssetID: ids[258], score: 0)
+                    XCTAssertEqual(clusters, expected + [crossChunkPair])
                 } else {
                     let lines: [String] = clusters.map { cluster in
                         let members = cluster.memberAssetIDs.map(\.uuidString).joined(separator: ",")
@@ -1173,7 +1175,9 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         let ids = (1...count).map { UUID(uuidString: String(format: "00000000-0000-4000-8000-%012llx", Int64($0)))! }
         let distanceEight = [0, 1, 13, 14, 26, 27, 39, 52].reduce(UInt64(0)) { $0 | 1 << $1 }
         let disjointEight = distanceEight << 2
+        let crossChunkHash: UInt64 = 0x537b_59bc_e547_ec06
         let signature = Data(repeating: 20, count: 768)
+        let similarSignature = Data(repeating: 21, count: 768)
         let unrelatedSignature = Data(repeating: 255, count: 768)
         try FolderReconcileTestSupport.seedActiveFolderSource(database: env.database, sourceID: env.sourceID, bookmark: env.bookmark)
         var generator: UInt64 = 90501
@@ -1199,12 +1203,18 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
                     generator ^= generator >> 7
                     generator ^= generator << 17
                     let randomHash = skewed && i.isMultiple(of: 3) ? generator & 0x0fff_ffff : generator
-                    let keyHash = i < 8 ? [0, distanceEight, disjointEight, 0, 0, 0, 0, distanceEight][i] : randomHash
+                    // Two exact originals and one stale row are excluded, so this pair
+                    // occupies loaded positions 255 and 256 across a signature chunk boundary.
+                    let isCrossChunkPair = i == 258 || i == 259
+                    let keyHash = i < 8 ? [0, distanceEight, disjointEight, 0, 0, 0, 0, distanceEight][i]
+                        : (isCrossChunkPair ? crossChunkHash : randomHash)
                     let knownOriginal = i == 3 || i == 4
+                    let verification = i == 5 ? unrelatedSignature : (i == 259 ? similarSignature : signature)
+                    let width = isCrossChunkPair ? 7000 : (i == 6 ? 3510 : (i >= 8 ? 2000 : 1200))
                     try fingerprint.execute(arguments: [key, IdenticalDuplicatePolicy.perceptualAlgoVersion,
                         PerceptualImageHash.encodeHash(keyHash), Data(repeating: 84, count: 32),
                         knownOriginal ? AssetContentDigestOrigin.verifiedOriginalBytes.rawValue : AssetContentDigestOrigin.visualDerivative.rawValue,
-                        i == 5 ? unrelatedSignature : signature, i == 6 ? 3510 : (i >= 8 ? 2000 : 1200)])
+                        verification, width])
                 }
             }
         }
@@ -1717,6 +1727,56 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         }, ids.map { $0.uuidString.lowercased() })
     }
 
+    func testSeedAnalysisResumesVectorPreparationAndSkipsUnusedSceneReads() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let completion = env.makeCompletionService()
+        let identicalBytes = try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: 1, uti: .png))
+        var ids: [UUID] = []
+        for index in 0..<40 {
+            let bytes = index < 2 ? identicalBytes
+                : try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: UInt8(index), uti: .png))
+            let asset = try env.seedAsset(relativePath: "asset-\(index).png", contents: bytes, mediaType: "public.png")
+            _ = try completion.completeAsset(assetID: asset.assetID)
+            ids.append(asset.assetID)
+        }
+        let duplicateIDs = Set(ids.prefix(2))
+        let seed = try XCTUnwrap(ids.first)
+        let ordered = ids.sorted()
+        let clock = FixedJobClock(nowMs: JobTestSupport.baseTimeMs)
+        let queue = JobTestSupport.makeQueue(database: env.database)
+        let featureLoader = RecordingAnalysisFeatureLoader()
+        let embeddingLoader = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: completion,
+            featureLoader: featureLoader, embeddingLoader: embeddingLoader)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database, queue: queue,
+            fingerprintCompletion: completion, featureLoader: featureLoader, embeddingLoader: embeddingLoader,
+            scanner: scanner, clock: clock)
+        let enqueued = try analysis.enqueue(mode: .seeds, assetIDs: ids, seedAssetIDs: [seed])
+        featureLoader.setCallback { count in
+            if count == 17 { _ = try analysis.pause(jobID: enqueued.jobID) }
+        }
+        defer { featureLoader.setCallback(nil) }
+
+        try analysis.runPending()
+        let paused = try analysis.snapshot(jobID: enqueued.jobID)
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertEqual(paused.progress.completed, ids.count + 32)
+        XCTAssertEqual(featureLoader.reads, Array(ordered.prefix(32)))
+        XCTAssertNil(paused.result)
+
+        _ = try analysis.resume(jobID: enqueued.jobID)
+        try analysis.runPending()
+        let finished = try analysis.snapshot(jobID: enqueued.jobID)
+        let result = try XCTUnwrap(finished.result)
+        XCTAssertEqual(finished.state, .completed)
+        XCTAssertEqual(result.clusters.map(\.kind), [.byteIdentical])
+        XCTAssertEqual(Set(try XCTUnwrap(result.clusters.first).memberAssetIDs), duplicateIDs)
+        XCTAssertTrue(result.pendingAnalysisAssetIDs.isEmpty)
+        XCTAssertEqual(featureLoader.reads, ordered)
+    }
+
     func testLibraryAnalysisJobPausesResumesAndPersistsAutomaticCompletion() throws {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
@@ -2141,6 +2201,27 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         let finished = try analysis.snapshot(jobID: enqueued.jobID)
         XCTAssertEqual(finished.state, .completed)
         XCTAssertEqual(finished.progress.completed, finished.progress.total)
+    }
+}
+
+private final class RecordingAnalysisFeatureLoader: SlimmingFeatureVectorLoading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var assetIDs: [UUID] = []
+    private var callback: (@Sendable (Int) throws -> Void)?
+
+    var reads: [UUID] { lock.withLock { assetIDs } }
+
+    func setCallback(_ callback: (@Sendable (Int) throws -> Void)?) {
+        lock.withLock { self.callback = callback }
+    }
+
+    func featureVector(assetID: UUID) throws -> [Float]? {
+        let (count, callback) = lock.withLock {
+            assetIDs.append(assetID)
+            return (assetIDs.count, self.callback)
+        }
+        try callback?(count)
+        return nil
     }
 }
 

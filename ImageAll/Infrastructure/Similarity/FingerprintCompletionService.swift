@@ -100,14 +100,17 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
             var completed = Set<UUID>()
             for offset in stride(from: 0, to: assetIDs.count, by: batchSize) {
                 let keys = assetIDs[offset..<min(offset + batchSize, assetIDs.count)].map { $0.uuidString.lowercased() }
-                let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ",")
+                let values = Array(repeating: "(?)", count: keys.count).joined(separator: ",")
+                // Drive the join with the requested IDs. The digest-origin index
+                // can otherwise make each batch visit the entire fingerprint table.
                 let rows = try Row.fetchCursor(db, sql: """
+                    WITH requested(id) AS (VALUES \(values))
                     SELECT a.id, a.locator_kind
-                    FROM asset a
-                    JOIN source s ON s.id = a.source_id
-                    JOIN asset_similarity_fingerprint p ON p.asset_id = a.id
-                    WHERE a.id IN (\(placeholders))
-                      AND a.locator_state = 'current' AND a.availability = 'available'
+                    FROM requested r
+                    CROSS JOIN asset a ON a.id = r.id
+                    CROSS JOIN asset_similarity_fingerprint p ON p.asset_id = a.id
+                    CROSS JOIN source s ON s.id = a.source_id
+                    WHERE a.locator_state = 'current' AND a.availability = 'available'
                       AND p.content_revision = a.content_revision
                       AND p.algo_version = CASE a.media_kind WHEN 'video' THEN ? ELSE ? END
                       AND \(SimilarityFingerprintSQL.completedCondition)
