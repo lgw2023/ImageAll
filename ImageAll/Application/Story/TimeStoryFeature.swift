@@ -1538,6 +1538,8 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
         writer.startSession(atSourceTime: .zero)
         let pixelBufferPool = adaptor.pixelBufferPool
         let frameCount = timeline.totalFrames
+        var stillFrame: (segmentID: UUID, buffer: CVPixelBuffer)?
+        var previousVideo: StoryVideoFrames?
         do {
             for frame in 0 ..< frameCount {
                 try Task.checkCancellation()
@@ -1546,17 +1548,35 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
                     try await Task.sleep(for: .milliseconds(2))
                 }
                 guard let state = timeline.state(atFrame: frame) else { throw TimeStoryError.renderingFailed("时间轴为空") }
-                var videoImages: [UUID: CGImage] = [:]
-                for segment in [state.current, state.next].compactMap({ $0 }) {
-                    if let shotID = segment.shotID, let video = videos[shotID] {
-                        videoImages[shotID] = try video.image(localFrame: max(0, frame - segment.startFrame))
-                    }
+                let currentVideo = state.current.shotID.flatMap { videos[$0] }
+                if previousVideo !== currentVideo {
+                    previousVideo?.finish()
+                    previousVideo = currentVideo
                 }
-                guard let buffer = Self.makePixelBuffer(
-                    state: state, images: images, typography: typography,
-                    videoImages: videoImages, pool: pixelBufferPool
-                ) else {
-                    throw TimeStoryError.renderingFailed("无法绘制第 \(frame + 1) 帧")
+                let buffer: CVPixelBuffer
+                if let stillFrame, stillFrame.segmentID == state.current.id, state.next == nil {
+                    buffer = stillFrame.buffer
+                } else {
+                    stillFrame = nil
+                    var videoImages: [UUID: CGImage] = [:]
+                    for segment in [state.current, state.next].compactMap({ $0 }) {
+                        if let shotID = segment.shotID, let video = videos[shotID] {
+                            videoImages[shotID] = try await video.image(localFrame: max(0, frame - segment.startFrame))
+                        }
+                    }
+                    guard let rendered = Self.makePixelBuffer(
+                        state: state, images: images, typography: typography,
+                        videoImages: videoImages, pool: pixelBufferPool
+                    ) else {
+                        throw TimeStoryError.renderingFailed("无法绘制第 \(frame + 1) 帧")
+                    }
+                    buffer = rendered
+                    let isStill = state.current.kind != .photo
+                        || (state.current.presentationMode != .fullFrameWithBackground && videoImages.isEmpty)
+                    if state.next == nil, isStill {
+                        // Reuse the unchanged surface with each frame's own timestamp.
+                        stillFrame = (state.current.id, buffer)
+                    }
                 }
                 let time = CMTime(value: CMTimeValue(frame), timescale: TimeStoryConstants.framesPerSecond)
                 guard adaptor.append(buffer, withPresentationTime: time) else {
@@ -1569,6 +1589,8 @@ struct AVFoundationTimeStoryRenderer: TimeStoryRendering, Sendable {
                     ))
                 }
             }
+            stillFrame = nil
+            previousVideo?.finish()
             input.markAsFinished()
             await withCheckedContinuation { continuation in
                 writer.finishWriting { continuation.resume() }
@@ -1938,24 +1960,55 @@ private extension JSONDecoder {
     }
 }
 
-/// At most the two currently composited frames are retained by the rendering loop.
 private final class StoryVideoFrames {
-    let generator: AVAssetImageGenerator
-    let range: TimeStoryVideoClip.FrameRange
+    private let asset: AVAsset
+    private let range: TimeStoryVideoClip.FrameRange
+    private var activeGenerator: AVAssetImageGenerator?
+    private var buffered: [Int64: CGImage] = [:]
+
     init(asset: AVAsset, range: TimeStoryVideoClip.FrameRange) {
+        self.asset = asset
         self.range = range
-        generator = AVAssetImageGenerator(asset: asset)
+    }
+
+    private func generator() -> AVAssetImageGenerator {
+        if let activeGenerator { return activeGenerator }
+        let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: TimeStoryConstants.outputWidth, height: TimeStoryConstants.outputHeight)
         // Decode the requested source time; unlimited tolerance can repeat an old keyframe.
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
+        activeGenerator = generator
+        return generator
     }
-    func image(localFrame: Int) throws -> CGImage {
+
+    func image(localFrame: Int) async throws -> CGImage {
         try Task.checkCancellation()
         let sourceFrame = range.startFrame + min(Int64(localFrame), range.frameCount - 1)
-        let image = try generator.copyCGImage(at: CMTime(value: sourceFrame, timescale: 30), actualTime: nil)
+        if let image = buffered.removeValue(forKey: sourceFrame) { return image }
+
+        buffered.removeAll(keepingCapacity: true)
+        let generator = generator()
+        let end = sourceFrame + min(4, range.endFrame - sourceFrame)
+        let times = (sourceFrame..<end).map { CMTime(value: $0, timescale: TimeStoryConstants.framesPerSecond) }
+        for await result in generator.images(for: times) {
+            try Task.checkCancellation()
+            if case let .success(requestedTime, image, _) = result {
+                let frame = requestedTime.convertScale(TimeStoryConstants.framesPerSecond, method: .default).value
+                buffered[frame] = image
+            }
+        }
+        try Task.checkCancellation()
+        if let image = buffered.removeValue(forKey: sourceFrame) { return image }
+        // Retry the needed frame with the original single-frame path if a batch could not provide it.
+        let image = try generator.copyCGImage(at: times[0], actualTime: nil)
         try Task.checkCancellation()
         return image
+    }
+
+    func finish() {
+        buffered.removeAll()
+        activeGenerator = nil
     }
 }
