@@ -192,21 +192,28 @@ final class SourceSimilarityIndexTests: XCTestCase {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
         let bytes = try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: 19, uti: .jpeg))
-        let ids = try (0..<70).map { index in
+        let ids = try (0..<104).map { index in
             try env.seedAsset(relativePath: "paging-\(index).jpg", contents: bytes).assetID
         }.sorted()
         let database = env.database
         let externalWriter = try DatabaseQueue(path: env.root.appendingPathComponent("catalog.sqlite").path)
         let firstID = ids[0].uuidString.lowercased()
+        let revisedID = ids[33].uuidString.lowercased()
         let loader = RecordingAnalysisFeatureLoader(vectors: Dictionary(
             uniqueKeysWithValues: ids.map { ($0, [1, 2, 3, 4]) }
         ))
         loader.setCallback { visits in
             if visits == 17 {
                 try database.pool.write { db in
-                    try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?", arguments: [firstID])
+                    try db.execute(sql: """
+                        UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?
+                        """, arguments: [revisedID])
                 }
             } else if visits == 49 {
+                try database.pool.write { db in
+                    try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?", arguments: [firstID])
+                }
+            } else if visits == 81 {
                 try externalWriter.write { db in
                     try db.execute(sql: "UPDATE asset SET availability = 'available' WHERE id = ?", arguments: [firstID])
                 }
@@ -218,12 +225,18 @@ final class SourceSimilarityIndexTests: XCTestCase {
         let jobID = try service.enqueueBuild(sourceID: env.sourceID)
         try service.runPending()
 
-        // Each change shifts the position of the previous page's last asset.
-        let expected = Array(ids[0..<32]) + ids[33...64] + ids[64...]
+        // Only the availability changes shift the position of the previous page's last asset.
+        let expected = Array(ids[0..<64]) + ids[65...96] + ids[96...]
         XCTAssertEqual(Array(loader.reads.prefix(expected.count)), expected)
         XCTAssertEqual(try queue.fetchJob(id: jobID).state, .completed)
-        XCTAssertEqual(try service.status(sourceID: env.sourceID)?.indexedCount, 69)
+        XCTAssertEqual(try service.status(sourceID: env.sourceID)?.indexedCount, 103)
         XCTAssertEqual(try service.status(sourceID: env.sourceID)?.pendingCount, 1)
+        let indexedRevision = try database.pool.read { db in
+            try Int.fetchOne(db, sql: """
+                SELECT content_revision FROM source_similarity_bucket_member WHERE asset_id = ?
+                """, arguments: [revisedID])
+        }
+        XCTAssertEqual(indexedRevision, 2)
     }
 
     func testCandidateAssetIDsRestrictsToNeighborBucketAndExcludesFarVector() throws {

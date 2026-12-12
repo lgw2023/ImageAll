@@ -780,6 +780,10 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
     }
 
     private final class AssetPager: TransactionObserver {
+        private static let pageColumns: Set<String> = [
+            "id", "source_id", "media_kind", "locator_state", "availability",
+        ]
+
         private struct Revision: Equatable {
             let assets: UInt64
             let otherConnections: Int64
@@ -848,7 +852,13 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         }
 
         func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
-            eventKind.tableName == "asset"
+            guard eventKind.tableName == "asset" else { return false }
+            // Only membership and order can move the anchor. Each page still
+            // reads the current content revisions from its own snapshot.
+            if case let .update(_, columns) = eventKind {
+                return columns.isEmpty || !columns.isDisjoint(with: Self.pageColumns)
+            }
+            return true
         }
 
         func databaseDidChange() {
