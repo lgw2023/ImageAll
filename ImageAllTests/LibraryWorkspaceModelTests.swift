@@ -1545,6 +1545,9 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await waitForCatalogScanToFinish(model)
         XCTAssertEqual(service.reconcileRunCount, 1)
 
+        var sourcePublications = 0
+        let sourceSubscription = model.$sources.dropFirst().sink { _ in sourcePublications += 1 }
+        defer { sourceSubscription.cancel() }
         service.triggerFolderMonitoringChange()
 
         for _ in 0 ..< 10_000 where service.reconcileRunCount < 2 {
@@ -1553,6 +1556,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await waitForCatalogScanToFinish(model)
         XCTAssertEqual(service.reconcileRunCount, 2)
         XCTAssertEqual(model.items.map(\.assetID), [asset.assetID])
+        XCTAssertEqual(sourcePublications, 0)
     }
 
     func testLibrarySlimmingSuppressesAutomaticMonitoringUntilManualRefresh() async {

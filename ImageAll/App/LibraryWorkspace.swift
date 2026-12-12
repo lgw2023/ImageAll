@@ -7372,6 +7372,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     private func publishSourceAccessChanges(_ refreshed: [LibrarySourceSummary]) {
+        guard refreshed != sources else { return }
         let inaccessibleIDs = Set(sources.filter { $0.state != .active }.map(\.id))
         let restoredIDs = Set(refreshed.filter {
             $0.state == .active && inaccessibleIDs.contains($0.id)
@@ -9933,9 +9934,9 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func refreshFolderNavigation() async {
         sourceFolderCacheRevision &+= 1
-        sourceFolderBranches = [:]
+        if !sourceFolderBranches.isEmpty { sourceFolderBranches = [:] }
         sourceFolderSearchRequestIDs = [:]
-        sourceFolderSearchStates = [:]
+        if !sourceFolderSearchStates.isEmpty { sourceFolderSearchStates = [:] }
         await reconcileSelectedFolderAfterRefresh()
     }
 
@@ -10005,7 +10006,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                         try service.runPendingReconcileJobs(sourceIDs: sourceIDs)
                         try service.runPendingPhotosReconcileJobs(sourceIDs: sourceIDs)
                     }
-                    if let refreshed = try? await Self.offMain({ try service.fetchSources() }) {
+                    if let refreshed = try? await Self.offMain({ try service.fetchSources() }),
+                       self.sources != refreshed {
                         self.sources = refreshed
                     }
                     await self.refreshFolderNavigation()
@@ -10033,7 +10035,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             } while self.catalogReconcileRunRequested
             progressMonitor.cancel()
             await progressMonitor.value
-            self.catalogReconcileProgress = nil
+            if self.catalogReconcileProgress != nil { self.catalogReconcileProgress = nil }
             self.catalogReconcileTask = nil
             if self.catalogReconcileRunRequested {
                 self.startCatalogReconcileRunnerIfNeeded()
@@ -10125,7 +10127,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             if let progress = try? await Self.offMain({
                 try service.fetchCatalogReconcileProgress()
             }) {
-                catalogReconcileProgress = progress
+                if catalogReconcileProgress != progress { catalogReconcileProgress = progress }
                 hadCatalogProgress = true
                 lastProgressSourceID = progress.sourceID
                 if isViewingCatalogProgressScope(progress), progress.completed > 0 {
@@ -10308,13 +10310,16 @@ final class LibraryWorkspaceModel: ObservableObject {
             items = visibleItems
             nextCursor = page.nextCursor
             let hadSelection = !selectedAssetIDs.isEmpty
-            let visibleIDs = Set(visibleItems.map(\.assetID))
-            selectedAssetIDs.formIntersection(visibleIDs)
+            if hadSelection {
+                let visibleIDs = Set(visibleItems.map(\.assetID))
+                let retainedSelection = selectedAssetIDs.intersection(visibleIDs)
+                if selectedAssetIDs != retainedSelection { selectedAssetIDs = retainedSelection }
+            }
             resetCloudPreviewIfSelectionChanged()
             if selectedAssetIDs.isEmpty {
-                isSinglePhotoPresented = false
-                inspectorDetail = nil
-                inspectorTags = []
+                if isSinglePhotoPresented { isSinglePhotoPresented = false }
+                if inspectorDetail != nil { inspectorDetail = nil }
+                if !inspectorTags.isEmpty { inspectorTags = [] }
                 if hadSelection {
                     notice = .selectionHiddenByFilter
                 }
@@ -10324,7 +10329,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             {
                 _ = await refreshInspector()
             }
-            phase = .content
+            if phase != .content { phase = .content }
         } catch {
             guard assetPageRequestID == requestID else { return }
             phase = .failed(.catalogFailed)
