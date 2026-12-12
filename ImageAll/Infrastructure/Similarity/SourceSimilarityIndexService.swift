@@ -657,6 +657,9 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
             }
             var current = state!
             let progressTotal = current.totalAssetCount + 1
+            // The persisted planes are fixed for this build. A resumed lease
+            // starts here with an empty cache and reloads them from the catalog.
+            var cachedPlanes: [[Float]]?
 
             while true {
                 if try queue.controlRequest(forLease: lease) != .none {
@@ -675,11 +678,11 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                         limit: SourceSimilarityIndexJobFactory.vectorBatchSize
                     )
                     if batch.isEmpty {
+                        cachedPlanes = nil
                         current.phase = .clustering
                         current.nextOffset = 0
                         continue
                     }
-                    var cachedPlanes: [[Float]]?
                     var indexedMembers: [(member: Member, bucketKey: UInt64)] = []
                     for member in batch {
                         guard let vector = try? featureLoader.featureVector(assetID: member.assetID) else {
@@ -688,11 +691,11 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                         if current.dimension == nil {
                             current.dimension = vector.count
                             try persistPlanes(
+                                lease: lease,
                                 sourceID: sourceID,
                                 mediaKind: mediaKind,
                                 dimension: vector.count
                             )
-                            cachedPlanes = nil
                         }
                         guard vector.count == current.dimension else { continue }
                         if cachedPlanes == nil {
@@ -808,7 +811,12 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         }
     }
 
-    private func persistPlanes(sourceID: UUID, mediaKind: MediaKind, dimension: Int) throws {
+    private func persistPlanes(
+        lease: JobLeaseToken,
+        sourceID: UUID,
+        mediaKind: MediaKind,
+        dimension: Int
+    ) throws {
         guard let row = try database.pool.read({ db in
             try SourceSimilarityIndexService.fetchRow(
                 db,
@@ -821,7 +829,7 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         let seed = "\(row.policyVersion)|bits=\(row.lshBitCount)|dim=\(dimension)"
         let planes = FeaturePrintLSH.generatePlanes(seed: seed, bitCount: row.lshBitCount, dimension: dimension)
         let json = try JSONEncoder().encode(planes)
-        try database.pool.write { db in
+        try queue.runLeaseProtectedTransaction(lease: lease) { db in
             try db.execute(
                 sql: """
                 UPDATE source_similarity_index SET lsh_planes_json = ?, updated_at_ms = ?
