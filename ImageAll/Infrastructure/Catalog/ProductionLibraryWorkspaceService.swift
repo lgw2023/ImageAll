@@ -216,11 +216,16 @@ extension WorldMapMediaScope {
 struct GRDBWorldMapCatalogRepository: Sendable {
     let database: CatalogDatabase
     private let totalsCache = CatalogReadSnapshotCache<MediaTotals>()
+    private static let sparseViewportLimit = 128
+    private static let viewportLatitudeLimit = 256
+    private static let denseViewportDivisor = 4
 
     private struct MediaTotals: Sendable {
         let scope: WorldMapMediaScope
         let eligible: Int
         let located: Int
+        let hasSmallAssetScan: Bool
+        let denseJoinThreshold: Int?
 
         func snapshot(clusters: [WorldMapCatalogCluster]) -> WorldMapCatalogSnapshot {
             WorldMapCatalogSnapshot(
@@ -268,7 +273,43 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                       AND location.longitude IS NOT NULL
                     """
                 ) ?? 0
-                return MediaTotals(scope: scope, eligible: eligible, located: located)
+                let hasSmallAssetScan: Bool
+                if eligible <= Self.sparseViewportLimit, located > 0 {
+                    hasSmallAssetScan = try Bool.fetchOne(reader, sql: """
+                        SELECT NOT EXISTS (
+                            SELECT 1 FROM asset WHERE \(Self.availableMediaWhereSQL(scope: scope))
+                            LIMIT 1 OFFSET ?
+                        )
+                        """, arguments: [Self.sparseViewportLimit]) ?? false
+                } else {
+                    hasSmallAssetScan = false
+                }
+                // Without coordinate statistics SQLite already favors the asset
+                // index on dense queries. Probe for an alternative only when
+                // the active catalog could actually fill a dense viewport.
+                let quarterOfScope = eligible / Self.denseViewportDivisor
+                let denseJoinThreshold: Int?
+                if eligible >= 2_048, located >= quarterOfScope,
+                   try reader.tableExists("sqlite_stat1"),
+                   try Bool.fetchOne(reader, sql: """
+                       SELECT EXISTS (
+                           SELECT 1 FROM sqlite_stat1
+                           WHERE tbl = 'asset_location' AND idx = 'asset_location_coordinate_idx'
+                       )
+                       """) == true {
+                    // The asset loop also visits available assets that the
+                    // recycle filter rejects. Bound their number before
+                    // choosing the more expensive proof or ordering the join.
+                    let blockedEntries = try Int.fetchOne(reader, sql: """
+                        SELECT COUNT(*) FROM (\(Self.blockedAssetIDsSQL))
+                        """) ?? 0
+                    let threshold = (eligible + blockedEntries) / Self.denseViewportDivisor
+                    denseJoinThreshold = located >= threshold ? threshold : nil
+                } else {
+                    denseJoinThreshold = nil
+                }
+                return MediaTotals(scope: scope, eligible: eligible, located: located,
+                                   hasSmallAssetScan: hasSmallAssetScan, denseJoinThreshold: denseJoinThreshold)
             }
             guard totals.located > 0 else {
                 return totals.snapshot(clusters: [])
@@ -280,14 +321,17 @@ struct GRDBWorldMapCatalogRepository: Sendable {
             ])
             let spatialWhereSQL = Self.spatialWhereSQL(bounds: normalized.bounds, arguments: &arguments)
             var candidatesSQL = ""
+            var locationJoin = totals.hasSmallAssetScan ? "CROSS JOIN" : "JOIN"
             if let bounds = normalized.bounds {
                 if totals.eligible >= 2_048 {
-                    switch try Self.viewportCoverage(bounds, eligibleCount: totals.eligible, db: db) {
+                    switch try Self.viewportCoverage(bounds, totals: totals, db: db) {
                     case .empty:
                         return totals.snapshot(clusters: [])
                     case let .sparse(sql, bindings):
                         candidatesSQL = "AND asset.id IN (\(sql))"
                         arguments += bindings
+                    case .dense:
+                        locationJoin = "CROSS JOIN"
                     case .unrestricted:
                         break
                     }
@@ -311,7 +355,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                         CAST((location.latitude + 90.0) / ? AS INTEGER)
                             AS latitude_bucket
                     FROM asset
-                    JOIN asset_location AS location ON location.asset_id = asset.id
+                    \(locationJoin) asset_location AS location ON location.asset_id = asset.id
                     LEFT JOIN place ON place.id = location.place_id
                     WHERE \(eligibility)
                       AND location.latitude IS NOT NULL
@@ -505,6 +549,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
     private enum ViewportCoverage {
         case empty
         case sparse(sql: String, bindings: StatementArguments)
+        case dense
         case unrestricted
     }
 
@@ -527,7 +572,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
             )
             FROM latitude_prefix
             WHERE latitude_prefix.latitude IS NOT NULL
-            LIMIT 257
+            LIMIT \(viewportLatitudeLimit + 1)
         )
         """
 
@@ -540,14 +585,14 @@ struct GRDBWorldMapCatalogRepository: Sendable {
             AND location.longitude BETWEEN longitude_ranges.west AND longitude_ranges.east
         """
 
-    /// Classifies a viewport as empty or sparse only when both probes finish
-    /// below their limits. The aggregate reads any sparse candidates in SQL.
+    /// Empty and sparse results need a complete probe. A dense result only
+    /// needs enough confirmed coordinates to justify walking the asset scope.
     private static func viewportCoverage(
         _ bounds: NormalizedWorldMapCatalogQuery.Bounds,
-        eligibleCount: Int,
+        totals: MediaTotals,
         db: Database
     ) throws -> ViewportCoverage {
-        let candidateLimit = 129
+        let candidateLimit = sparseViewportLimit + 1
         let longitudeRangesSQL: String
         var prefixBindings: StatementArguments = [bounds.south, bounds.north, bounds.north]
         if bounds.coversEveryLongitude {
@@ -562,20 +607,19 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         let prefixSQL = """
             \(viewportLatitudePrefixSQL), longitude_ranges(west, east) AS (VALUES \(longitudeRangesSQL))
             """
-        // Read through the prefix once. At the match limit the prefix can stop
-        // early. Below that limit only the NULL latitude certifies exhaustion.
-        if let count = try Int.fetchOne(db, sql: """
+        let prefixMatchLimit = totals.denseJoinThreshold ?? candidateLimit
+        guard let prefix = try Row.fetchOne(db, sql: """
             \(prefixSQL)
-            SELECT CASE
-                WHEN COUNT(asset_id) >= \(candidateLimit) OR COUNT(latitude) < COUNT(*)
-                THEN COUNT(asset_id)
-            END
+            SELECT COUNT(asset_id) AS matches, COUNT(latitude) < COUNT(*) AS exhausted
             FROM (
                 SELECT latitude_prefix.latitude, location.asset_id \(viewportLongitudeLookupSQL)
                 WHERE latitude_prefix.latitude IS NULL OR location.asset_id IS NOT NULL
-                LIMIT \(candidateLimit)
+                LIMIT \(prefixMatchLimit)
             )
-            """, arguments: prefixBindings) {
+            """, arguments: prefixBindings) else { return .unrestricted }
+        let count: Int = prefix["matches"]
+        if let denseLimit = totals.denseJoinThreshold, count >= denseLimit { return .dense }
+        if prefix["exhausted"] as Bool {
             if count == 0 { return .empty }
             guard count < candidateLimit else { return .unrestricted }
             return .sparse(sql: """
@@ -584,7 +628,15 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 """, bindings: prefixBindings)
         }
 
-        let latitudeLimit = min(eligibleCount, 200_000) + 1
+        let latitudeLimit = min(totals.eligible, 200_000) + 1
+        // Spend the larger probe budget only after the prefix has already
+        // found a substantial sample. This still requires the full lower
+        // bound of matching coordinates before changing the join order.
+        let denseLimit = totals.denseJoinThreshold.flatMap { threshold in
+            count >= viewportLatitudeLimit / denseViewportDivisor && threshold <= latitudeLimit ? threshold : nil
+        }
+        if count >= candidateLimit, denseLimit == nil { return .unrestricted }
+
         let coordinateIndexSQL = "FROM asset_location AS location INDEXED BY asset_location_coordinate_idx"
         let latitudeScanSQL = """
             \(coordinateIndexSQL)
@@ -592,22 +644,24 @@ struct GRDBWorldMapCatalogRepository: Sendable {
             """
         var arguments: StatementArguments = [bounds.south, bounds.north, latitudeLimit]
         let longitudeSQL = Self.longitudeWhereSQL(bounds: bounds, arguments: &arguments)
-        arguments += [candidateLimit]
-        guard let count = try Int.fetchOne(db, sql: """
+        arguments += [denseLimit ?? candidateLimit]
+        guard let scannedMatches = try Int.fetchOne(db, sql: """
             SELECT COUNT(*) FROM (
                 SELECT 1
                 FROM (SELECT longitude \(latitudeScanSQL) LIMIT ?) AS location
                 WHERE 1 = 1 \(longitudeSQL)
                 LIMIT ?
             )
-            """, arguments: arguments), count < candidateLimit else { return .unrestricted }
+            """, arguments: arguments) else { return .unrestricted }
+        if let denseLimit, scannedMatches >= denseLimit { return .dense }
+        if scannedMatches >= candidateLimit { return .unrestricted }
 
         // An empty or small match set can still have unvisited coordinates.
         let reachedLatitudeLimit = try Bool.fetchOne(db, sql: """
             SELECT EXISTS (SELECT 1 \(latitudeScanSQL) LIMIT 1 OFFSET ?)
             """, arguments: [bounds.south, bounds.north, latitudeLimit - 1]) ?? true
         if reachedLatitudeLimit { return .unrestricted }
-        if count == 0 { return .empty }
+        if scannedMatches == 0 { return .empty }
         var bindings = StatementArguments()
         let spatialSQL = spatialWhereSQL(bounds: bounds, arguments: &bindings)
         return .sparse(sql: """
@@ -688,19 +742,25 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         }
     }
 
-    private static func eligibleMediaWhereSQL(scope: WorldMapMediaScope) -> String {
+    private static func availableMediaWhereSQL(scope: WorldMapMediaScope) -> String {
         """
         asset.locator_state = 'current'
         AND asset.availability = 'available'
         AND \(scope.assetPredicateSQL)
-        AND asset.id NOT IN (
-            SELECT recycle.asset_id
-            FROM recycle_entry AS recycle
-            WHERE recycle.asset_id IS NOT NULL
-              AND recycle.state IN (
-                  'pending', 'recycled', 'restoring', 'purging', 'purged'
-              )
-        )
+        """
+    }
+
+    private static let blockedAssetIDsSQL = """
+        SELECT recycle.asset_id
+        FROM recycle_entry AS recycle
+        WHERE recycle.asset_id IS NOT NULL
+          AND recycle.state IN ('pending', 'recycled', 'restoring', 'purging', 'purged')
+        """
+
+    private static func eligibleMediaWhereSQL(scope: WorldMapMediaScope) -> String {
+        """
+        \(availableMediaWhereSQL(scope: scope))
+        AND asset.id NOT IN (\(blockedAssetIDsSQL))
         """
     }
 }

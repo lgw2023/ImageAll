@@ -17126,6 +17126,50 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         XCTAssertEqual(Set(wrapped.clusters.map(\.longitude)), [-180, 180])
     }
 
+    func testAnalyzedDenseAndSmallMediaScopesKeepViewportResultsExact() throws {
+        let url = try makeTempDatabaseURL()
+        let database = try CatalogDatabase.open(at: url)
+        let sourceID = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            for index in 0..<2_100 {
+                let assetID = UUID()
+                let id = assetID.uuidString.lowercased()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: index)
+                if index < 12 {
+                    try db.execute(sql: "UPDATE asset SET media_kind = 'video' WHERE id = ?", arguments: [id])
+                }
+                let longitude = index < 1_024 ? (index.isMultiple(of: 2) ? -179.8 : 179.8) : 40.0
+                try Self.seedLocation(db, assetID: assetID, latitude: 3 + Double(index % 16) / 20,
+                                      longitude: longitude, sourceKind: "embeddedGPS")
+                if index == 0 || index == 12 {
+                    try db.execute(sql: """
+                        INSERT INTO recycle_entry (
+                            id, asset_id, source_kind, trashed_at_ms, purge_after_ms,
+                            state, created_at_ms, updated_at_ms
+                        ) VALUES (?, ?, 'file', 1, 2, ?, 1, 1)
+                        """, arguments: [UUID().uuidString.lowercased(), id, index == 0 ? "recycled" : "restored"])
+                }
+            }
+        }
+
+        let bounds = WorldMapCatalogBounds(west: 178, south: 2, east: 182, north: 6)
+        let all = WorldMapCatalogQuery(bounds: bounds, mediaScope: .all)
+        let videos = WorldMapCatalogQuery(bounds: bounds, mediaScope: .videos)
+        let before = GRDBWorldMapCatalogRepository(database: database)
+        let expectedAll = try before.fetchSnapshot(query: all)
+        let expectedVideos = try before.fetchSnapshot(query: videos)
+        XCTAssertEqual(expectedAll.eligiblePhotoCount, 2_099)
+        XCTAssertEqual(expectedAll.clusters.reduce(0) { $0 + $1.photoCount }, 1_023)
+        XCTAssertEqual(expectedVideos.clusters.reduce(0) { $0 + $1.photoCount }, 11)
+
+        try database.pool.write { db in try db.execute(sql: "ANALYZE") }
+        let analyzed = try CatalogDatabase.openWithoutMigration(at: url, readonly: true)
+        let after = GRDBWorldMapCatalogRepository(database: analyzed)
+        XCTAssertEqual(try after.fetchSnapshot(query: all), expectedAll)
+        XCTAssertEqual(try after.fetchSnapshot(query: videos), expectedVideos)
+    }
+
     private static func seedSource(_ db: Database, id: UUID) throws {
         try db.execute(
             sql: """
