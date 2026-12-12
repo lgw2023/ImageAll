@@ -152,7 +152,7 @@ struct NoPortableExportFaultInjector: PortableExportFaultInjecting {
 
 struct PortableCatalogExporter: Sendable {
     static let currentFormatVersion = 3
-    fileprivate static let bufferSize = 65_536
+    private static let bufferSize = 65_536
 
     let database: CatalogDatabase
 
@@ -190,7 +190,7 @@ struct PortableCatalogExporter: Sendable {
             }
 
             let specs = PortableExportFileSpec.all.sorted { $0.filename < $1.filename }
-            var writtenCounts: [String: Int] = [:]
+            var manifestFiles: [PortableExportManifestFile] = []
             var appliedMigrations: [String] = []
             do {
                 try database.pool.read { db in
@@ -201,7 +201,7 @@ struct PortableCatalogExporter: Sendable {
                         } catch {
                             throw PortableCatalogExportError.writeFailed
                         }
-                        writtenCounts[spec.filename] = try write(spec, from: db, to: tempURL)
+                        manifestFiles.append(try write(spec, from: db, to: tempURL))
                     }
                 }
             } catch let error as PortableCatalogExportError {
@@ -210,17 +210,8 @@ struct PortableCatalogExporter: Sendable {
                 throw PortableCatalogExportError.databaseReadFailed
             }
 
-            var manifestFiles: [PortableExportManifestFile] = []
-            for spec in specs {
-                guard let expectedCount = writtenCounts[spec.filename] else {
-                    throw PortableCatalogExportError.validationFailed
-                }
-                let descriptor = try PortableExportFileValidator.validate(
-                    tempURL.appendingPathComponent(spec.filename),
-                    filename: spec.filename,
-                    expectedRecordCount: expectedCount
-                )
-                manifestFiles.append(descriptor)
+            for file in manifestFiles {
+                try validateWrittenFile(file, in: tempURL)
             }
 
             let manifest = PortableExportManifest(
@@ -311,7 +302,7 @@ private extension PortableCatalogExporter {
         }
     }
 
-    func write(_ spec: PortableExportFileSpec, from db: Database, to directoryURL: URL) throws -> Int {
+    func write(_ spec: PortableExportFileSpec, from db: Database, to directoryURL: URL) throws -> PortableExportManifestFile {
         let fileURL = directoryURL.appendingPathComponent(spec.filename)
         guard FileManager.default.createFile(atPath: fileURL.path, contents: nil) else {
             throw PortableCatalogExportError.writeFailed
@@ -324,36 +315,50 @@ private extension PortableCatalogExporter {
             throw PortableCatalogExportError.writeFailed
         }
 
-        var count = 0
+        var recordCount = 0
+        var byteCount: Int64 = 0
+        var hasher = SHA256()
+        func emit(_ data: Data) throws {
+            guard byteCount <= Int64.max - Int64(data.count) else {
+                throw PortableCatalogExportError.validationFailed
+            }
+            try autoreleasepool { try handle.write(contentsOf: data) }
+            hasher.update(data: data)
+            byteCount += Int64(data.count)
+        }
+
         do {
             var buffer = Data(capacity: Self.bufferSize)
             let lineBreak = Data([0x0a])
             let cursor = try Row.fetchCursor(db, sql: spec.sql)
             while let row = try cursor.next() {
-                let object = try spec.jsonObject(from: row)
-                guard JSONSerialization.isValidJSONObject(object) else {
-                    throw PortableCatalogExportError.validationFailed
+                let data = try autoreleasepool {
+                    let object = try spec.jsonObject(from: row)
+                    guard JSONSerialization.isValidJSONObject(object) else {
+                        throw PortableCatalogExportError.validationFailed
+                    }
+                    return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
                 }
-                let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
                 if data.count >= Self.bufferSize - buffer.count, !buffer.isEmpty {
-                    try handle.write(contentsOf: buffer)
+                    try emit(buffer)
                     buffer.removeAll(keepingCapacity: true)
                 }
                 if data.count >= Self.bufferSize {
-                    try handle.write(contentsOf: data)
-                    try handle.write(contentsOf: lineBreak)
+                    try emit(data)
+                    try emit(lineBreak)
                 } else {
                     buffer.append(data)
                     buffer.append(0x0a)
                 }
-                count += 1
+                recordCount += 1
             }
             if !buffer.isEmpty {
-                try handle.write(contentsOf: buffer)
+                try emit(buffer)
             }
             try handle.synchronize()
             try handle.close()
-            return count
+            return PortableExportManifestFile(filename: spec.filename, recordCount: recordCount,
+                byteCount: byteCount, sha256: hasher.finalize().map { String(format: "%02x", $0) }.joined())
         } catch let error as PortableCatalogExportError {
             try? handle.close()
             throw error
@@ -362,78 +367,25 @@ private extension PortableCatalogExporter {
             throw PortableCatalogExportError.writeFailed
         }
     }
+
+    func validateWrittenFile(_ file: PortableExportManifestFile, in directoryURL: URL) throws {
+        let url = directoryURL.appendingPathComponent(file.filename)
+        // The encoder supplies one JSON object per record. A second read proves the
+        // complete file, including every delimiter, matches the bytes we emitted.
+        do {
+            guard try CatalogSnapshotHashing.fileSize(of: url) == file.byteCount,
+                  try CatalogSnapshotHashing.sha256Hex(of: url) == file.sha256 else {
+                throw PortableCatalogExportError.validationFailed
+            }
+        } catch {
+            throw PortableCatalogExportError.validationFailed
+        }
+    }
 }
 
 enum PortableExportHashing {
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-private enum PortableExportFileValidator {
-    static func validate(
-        _ url: URL,
-        filename: String,
-        expectedRecordCount: Int
-    ) throws -> PortableExportManifestFile {
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: url)
-        } catch {
-            throw PortableCatalogExportError.validationFailed
-        }
-
-        var hasher = SHA256()
-        var buffer = Data()
-        var byteCount: Int64 = 0
-        var recordCount = 0
-        do {
-            while true {
-                let chunk = try handle.read(upToCount: PortableCatalogExporter.bufferSize) ?? Data()
-                if chunk.isEmpty { break }
-                guard byteCount <= Int64.max - Int64(chunk.count) else {
-                    throw PortableCatalogExportError.validationFailed
-                }
-                byteCount += Int64(chunk.count)
-                hasher.update(data: chunk)
-                var lineStart = buffer.startIndex
-                var searchStart = buffer.endIndex
-                buffer.append(chunk)
-
-                while let newline = buffer[searchStart...].firstIndex(of: 0x0a) {
-                    let line = buffer[lineStart..<newline]
-                    guard !line.isEmpty,
-                          (try JSONSerialization.jsonObject(with: line)) is [String: Any]
-                    else {
-                        throw PortableCatalogExportError.validationFailed
-                    }
-                    recordCount += 1
-                    lineStart = buffer.index(after: newline)
-                    searchStart = lineStart
-                }
-                if lineStart != buffer.startIndex {
-                    buffer.removeSubrange(..<lineStart)
-                }
-            }
-            try handle.close()
-        } catch let error as PortableCatalogExportError {
-            try? handle.close()
-            throw error
-        } catch {
-            try? handle.close()
-            throw PortableCatalogExportError.validationFailed
-        }
-
-        guard buffer.isEmpty, recordCount == expectedRecordCount else {
-            throw PortableCatalogExportError.validationFailed
-        }
-        let sha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        return PortableExportManifestFile(
-            filename: filename,
-            recordCount: recordCount,
-            byteCount: byteCount,
-            sha256: sha256
-        )
     }
 }
 

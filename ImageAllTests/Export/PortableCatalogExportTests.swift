@@ -428,6 +428,39 @@ final class PortableCatalogExportTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: exportParent.path), [])
     }
 
+    func testRejectsAValidJSONLineChangedAfterWriting() throws {
+        struct ChangeWrittenFile: PortableExportFaultInjecting {
+            let exportParent: URL
+
+            func beforeWritingFile(filename: String) throws {
+                guard filename == "decisions.jsonl" else { return }
+                let directories = try FileManager.default.contentsOfDirectory(at: exportParent, includingPropertiesForKeys: nil)
+                let directory = try XCTUnwrap(directories.first)
+                let file = directory.appendingPathComponent("assets.jsonl")
+                var bytes = try Data(contentsOf: file)
+                let range = try XCTUnwrap(bytes.range(of: Data("photo.jpg".utf8)))
+                bytes.replaceSubrange(range, with: "other.jpg".utf8)
+                try bytes.write(to: file)
+            }
+
+            func beforePublication() throws {}
+        }
+
+        let databaseURL = try makeTempDatabaseURL()
+        let exportParent = databaseURL.deletingLastPathComponent().appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: true)
+        let database = try CatalogDatabase.open(at: databaseURL)
+        try insertPortableFacts(into: database)
+
+        XCTAssertThrowsError(try PortableCatalogExporter(database: database).export(
+            .init(parentDirectoryURL: exportParent, bundleName: "ImageAll-Export-Changed", createdAtMs: 1, appVersion: "test"),
+            faultInjector: ChangeWrittenFile(exportParent: exportParent)
+        )) { error in
+            XCTAssertEqual(error as? PortableCatalogExportError, .validationFailed)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: exportParent.path), [])
+    }
+
     private func jsonLines(at url: URL) throws -> [[String: Any]] {
         let data = try Data(contentsOf: url)
         return try data.split(separator: 0x0a).map { line in
