@@ -15662,6 +15662,57 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         XCTAssertEqual(nextSession.snapshot(for: .global), snapshot)
     }
 
+    func testWorldMapReusesRevisitedViewsOnlyWithinTheSameCatalogVersion() throws {
+        let url = try makeTempDatabaseURL()
+        let database = try CatalogDatabase.open(at: url)
+        let cacheRoot = url.deletingLastPathComponent()
+        let sourceID = UUID()
+        let assetID = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: 0)
+            try Self.seedLocation(db, assetID: assetID, latitude: 3, longitude: 179, sourceKind: "embeddedGPS")
+        }
+
+        let cache = WorldMapSnapshotCache(cachesDirectory: cacheRoot)
+        let repo = GRDBWorldMapCatalogRepository(database: database, snapshotCache: cache)
+        let viewport = WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 177, south: 2, east: 180, north: 6)
+        )
+        let aggregates = CatalogSQLStatementCounter()
+        try database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event, statement.sql.hasPrefix("WITH bucketed") {
+                    aggregates.increment()
+                }
+            }
+        }
+        defer { try? database.pool.read { $0.trace(options: []) } }
+
+        let global = try repo.fetchSnapshot(query: .global)
+        let initial = try repo.fetchSnapshot(query: viewport)
+        XCTAssertEqual(initial.clusters.first?.longitude, 179)
+        XCTAssertEqual(try repo.fetchSnapshot(query: .global), global)
+        XCTAssertEqual(try repo.fetchSnapshot(query: viewport), initial)
+        XCTAssertEqual(aggregates.value, 2)
+
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset_location SET longitude = 178.5 WHERE asset_id = ?",
+                           arguments: [assetID.uuidString.lowercased()])
+        }
+        let changed = try repo.fetchSnapshot(query: viewport)
+        XCTAssertEqual(changed.clusters.first?.longitude, 178.5)
+        XCTAssertEqual(changed.locatedPhotoCount, 1)
+        XCTAssertEqual(try repo.fetchSnapshot(query: viewport), changed)
+        XCTAssertEqual(aggregates.value, 3)
+
+        let reopenedCache = WorldMapSnapshotCache(cachesDirectory: cacheRoot)
+        XCTAssertEqual(reopenedCache.snapshot(for: .global), global)
+        let reopened = GRDBWorldMapCatalogRepository(database: database, snapshotCache: reopenedCache)
+        XCTAssertEqual(try reopened.fetchSnapshot(query: .global).clusters.first?.longitude, 178.5)
+        XCTAssertEqual(aggregates.value, 4)
+    }
+
     func testWorldMapSnapshotCacheIgnoresCorruptPersistentPayload() throws {
         let cachesDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("imageall-world-map-cache-\(UUID().uuidString)", isDirectory: true)

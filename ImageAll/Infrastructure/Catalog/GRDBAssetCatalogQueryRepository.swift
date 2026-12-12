@@ -1939,6 +1939,13 @@ final class CatalogReadSnapshotCache<Value: Sendable>: @unchecked Sendable {
         }
     }
 
+    /// Reuses a version already read on this connection in this transaction.
+    func fetch(from db: Database, version: Int64?, matching: (Value) -> Bool, load: (Database) throws -> Value) throws -> Value {
+        try lock.withLock {
+            try fetchLocked(from: db, version: version, matching: matching, load: load)
+        }
+    }
+
     fileprivate func fetch(
         from pool: DatabasePool,
         checking writerVersion: GalleryOverviewWriterVersion,
@@ -1977,13 +1984,17 @@ final class CatalogReadSnapshotCache<Value: Sendable>: @unchecked Sendable {
         }
     }
 
-    private static func readVersion(on db: Database) throws -> Int64? {
+    static func readVersion(on db: Database) throws -> Int64? {
         guard db.configuration.readonly, db.isInsideTransaction else { return nil }
         return try Int64.fetchOne(db, sql: "PRAGMA main.data_version")
     }
 
     private func fetchLocked(from db: Database, matching: (Value) -> Bool, load: (Database) throws -> Value) throws -> Value {
-        guard let version = try Self.readVersion(on: db) else {
+        try fetchLocked(from: db, version: Self.readVersion(on: db), matching: matching, load: load)
+    }
+
+    private func fetchLocked(from db: Database, version: Int64?, matching: (Value) -> Bool, load: (Database) throws -> Value) throws -> Value {
+        guard let version else {
             reader = nil
             cached = nil
             confirmedWriterVersion = nil

@@ -25,13 +25,32 @@ final class WorldMapSnapshotCache: @unchecked Sendable {
         let snapshot: WorldMapCatalogSnapshot
     }
 
+    fileprivate final class ReadVersion: @unchecked Sendable {
+        private weak var reader: Database?
+        private let version: Int64
+
+        init(reader: Database, version: Int64) {
+            self.reader = reader
+            self.version = version
+        }
+
+        func matches(reader: Database, version: Int64) -> Bool {
+            self.reader === reader && self.version == version
+        }
+    }
+
+    private struct Entry {
+        let snapshot: WorldMapCatalogSnapshot
+        let readVersion: ReadVersion?
+    }
+
     private static let schemaVersion = 1
     private static let maximumMemoryEntryCount = 12
     private static let maximumPersistentByteCount = 4 * 1_024 * 1_024
 
     private let lock = NSLock()
     private let fileURL: URL
-    private var snapshots: [WorldMapCatalogQuery: WorldMapCatalogSnapshot]
+    private var snapshots: [WorldMapCatalogQuery: Entry]
     private var recency: [WorldMapCatalogQuery]
 
     init(cachesDirectory: URL) {
@@ -40,7 +59,7 @@ final class WorldMapSnapshotCache: @unchecked Sendable {
             .appendingPathComponent("v1", isDirectory: true)
             .appendingPathComponent("global-snapshot.json", isDirectory: false)
         if let snapshot = Self.loadGlobalSnapshot(from: fileURL) {
-            snapshots = [.global: snapshot]
+            snapshots = [.global: Entry(snapshot: snapshot, readVersion: nil)]
             recency = [.global]
         } else {
             snapshots = [:]
@@ -50,19 +69,36 @@ final class WorldMapSnapshotCache: @unchecked Sendable {
 
     func snapshot(for query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot? {
         lock.withLock {
-            guard let snapshot = snapshots[query] else { return nil }
+            guard let entry = snapshots[query] else { return nil }
             touch(query)
-            return snapshot
+            return entry.snapshot
+        }
+    }
+
+    fileprivate func currentSnapshot(for query: WorldMapCatalogQuery, reader: Database, version: Int64) -> WorldMapCatalogSnapshot? {
+        lock.withLock {
+            guard let entry = snapshots[query], entry.readVersion?.matches(reader: reader, version: version) == true
+            else { return nil }
+            touch(query)
+            return entry.snapshot
         }
     }
 
     func store(_ snapshot: WorldMapCatalogSnapshot, for query: WorldMapCatalogQuery) {
+        store(snapshot, for: query, readVersion: nil)
+    }
+
+    fileprivate func store(_ snapshot: WorldMapCatalogSnapshot, for query: WorldMapCatalogQuery, readVersion: ReadVersion?) {
         guard Self.isValid(snapshot) else { return }
         lock.withLock {
-            snapshots[query] = snapshot
+            snapshots[query] = Entry(snapshot: snapshot, readVersion: readVersion)
             touch(query)
             trimMemoryEntriesIfNeeded()
         }
+        persistGlobalSnapshot(snapshot, for: query)
+    }
+
+    fileprivate func persistGlobalSnapshot(_ snapshot: WorldMapCatalogSnapshot, for query: WorldMapCatalogQuery) {
         guard query == .global else { return }
         Self.persist(snapshot, to: fileURL)
     }
@@ -215,6 +251,7 @@ extension WorldMapMediaScope {
 
 struct GRDBWorldMapCatalogRepository: Sendable {
     let database: CatalogDatabase
+    private let snapshotCache: WorldMapSnapshotCache?
     private let totalsCache = CatalogReadSnapshotCache<MediaTotals>()
     private static let sparseViewportLimit = 128
     private static let viewportLatitudeLimit = 256
@@ -237,23 +274,58 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         }
     }
 
+    private enum ReadResult: Sendable {
+        case cached(WorldMapCatalogSnapshot)
+        case fetched(WorldMapCatalogSnapshot, WorldMapSnapshotCache.ReadVersion?)
+    }
+
+    init(database: CatalogDatabase, snapshotCache: WorldMapSnapshotCache? = nil) {
+        self.database = database
+        self.snapshotCache = snapshotCache
+    }
+
+    func cachedSnapshot(query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot? {
+        snapshotCache?.snapshot(for: query)
+    }
+
     func fetchSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
-        try database.pool.read(snapshotReader(query: query))
+        let result = try database.pool.read(snapshotReader(query: query))
+        return publish(result, for: query)
     }
 
     func loadSnapshot(query: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
         try Task.checkCancellation()
-        return try await database.pool.read(snapshotReader(query: query))
+        let result = try await database.pool.read(snapshotReader(query: query))
+        try Task.checkCancellation()
+        return publish(result, for: query)
+    }
+
+    private func publish(_ result: ReadResult, for query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot {
+        switch result {
+        case let .cached(snapshot):
+            snapshotCache?.persistGlobalSnapshot(snapshot, for: query)
+            return snapshot
+        case let .fetched(snapshot, readVersion):
+            snapshotCache?.store(snapshot, for: query, readVersion: readVersion)
+            return snapshot
+        }
     }
 
     private func snapshotReader(
         query: WorldMapCatalogQuery
-    ) throws -> @Sendable (Database) throws -> WorldMapCatalogSnapshot {
+    ) throws -> @Sendable (Database) throws -> ReadResult {
         let normalized = try NormalizedWorldMapCatalogQuery(query)
         let scope = query.effectiveMediaScope
         let eligibility = Self.eligibleMediaWhereSQL(scope: scope)
         return { db in
-            let totals = try totalsCache.fetch(from: db, matching: { $0.scope == scope }) { reader in
+            let version = try CatalogReadSnapshotCache<MediaTotals>.readVersion(on: db)
+            if let version, let snapshot = snapshotCache?.currentSnapshot(for: query, reader: db, version: version) {
+                return .cached(snapshot)
+            }
+            let readVersion = version.flatMap { version in
+                snapshotCache.map { _ in WorldMapSnapshotCache.ReadVersion(reader: db, version: version) }
+            }
+            let totals = try totalsCache.fetch(from: db, version: version, matching: { $0.scope == scope }) { reader in
                 let eligible = try Int.fetchOne(
                     reader,
                     sql: """
@@ -312,7 +384,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                                    hasSmallAssetScan: hasSmallAssetScan, denseJoinThreshold: denseJoinThreshold)
             }
             guard totals.located > 0 else {
-                return totals.snapshot(clusters: [])
+                return .fetched(totals.snapshot(clusters: []), readVersion)
             }
 
             var arguments = StatementArguments([
@@ -326,7 +398,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 if totals.eligible >= 2_048 {
                     switch try Self.viewportCoverage(bounds, totals: totals, db: db) {
                     case .empty:
-                        return totals.snapshot(clusters: [])
+                        return .fetched(totals.snapshot(clusters: []), readVersion)
                     case let .sparse(sql, bindings):
                         candidatesSQL = "AND asset.id IN (\(sql))"
                         arguments += bindings
@@ -336,7 +408,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                         break
                     }
                 } else if try !Self.viewportMayContainLocations(bounds, db: db) {
-                    return totals.snapshot(clusters: [])
+                    return .fetched(totals.snapshot(clusters: []), readVersion)
                 }
             }
             arguments += [normalized.maximumClusters]
@@ -415,7 +487,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                     )
                 ))
             }
-            return totals.snapshot(clusters: clusters)
+            return .fetched(totals.snapshot(clusters: clusters), readVersion)
         }
     }
 
@@ -2464,7 +2536,6 @@ struct ProductionLibraryWorkspaceService:
     let portableExportSourceIsolation: PortableExportSourceIsolationValidator
     let portableExporter: PortableCatalogExporter
     let worldMapCatalog: GRDBWorldMapCatalogRepository
-    let worldMapSnapshotCache: WorldMapSnapshotCache
     let appVersion: String
     let clock: any JobClock
 
@@ -2613,22 +2684,17 @@ struct ProductionLibraryWorkspaceService:
     func cachedWorldMapSnapshot(
         query request: WorldMapCatalogQuery
     ) -> WorldMapCatalogSnapshot? {
-        worldMapSnapshotCache.snapshot(for: request)
+        worldMapCatalog.cachedSnapshot(query: request)
     }
 
     func fetchWorldMapSnapshot(
         query request: WorldMapCatalogQuery
     ) throws -> WorldMapCatalogSnapshot {
-        let snapshot = try worldMapCatalog.fetchSnapshot(query: request)
-        worldMapSnapshotCache.store(snapshot, for: request)
-        return snapshot
+        try worldMapCatalog.fetchSnapshot(query: request)
     }
 
     func loadWorldMapSnapshot(query request: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
-        let snapshot = try await worldMapCatalog.loadSnapshot(query: request)
-        try Task.checkCancellation()
-        worldMapSnapshotCache.store(snapshot, for: request)
-        return snapshot
+        try await worldMapCatalog.loadSnapshot(query: request)
     }
 
     func fetchWorldMapSelection(

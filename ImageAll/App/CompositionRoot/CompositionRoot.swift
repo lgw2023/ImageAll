@@ -418,9 +418,9 @@ struct CompositionRoot {
                 relationshipChecker: FoundationFolderRootRelationshipChecker()
             ),
             portableExporter: PortableCatalogExporter(database: runtime.database),
-            worldMapCatalog: GRDBWorldMapCatalogRepository(database: runtime.database),
-            worldMapSnapshotCache: WorldMapSnapshotCache(
-                cachesDirectory: runtime.paths.cachesDirectory
+            worldMapCatalog: GRDBWorldMapCatalogRepository(
+                database: runtime.database,
+                snapshotCache: WorldMapSnapshotCache(cachesDirectory: runtime.paths.cachesDirectory)
             ),
             appVersion: BundleAppVersionProvider().currentVersion(),
             clock: clock
