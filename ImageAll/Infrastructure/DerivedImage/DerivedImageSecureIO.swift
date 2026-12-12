@@ -103,7 +103,9 @@ enum DerivedImageSecureIO {
         }
         var data = Data()
         data.reserveCapacity(capacity)
-        var buffer = [UInt8](repeating: 0, count: 65_536)
+        // Small cache records need less scratch space than full media reads.
+        let bufferSize = min(max(capacity, 4_096), 65_536)
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
         while true {
             let readCount = buffer.withUnsafeMutableBytes { raw in
                 read(fd, raw.baseAddress, raw.count)
