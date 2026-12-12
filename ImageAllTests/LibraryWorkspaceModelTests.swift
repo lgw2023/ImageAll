@@ -17103,6 +17103,27 @@ final class WorldMapCatalogS1Tests: XCTestCase {
                 """)
         }
         XCTAssertEqual(try repository.fetchSnapshot(query: visibleQuery), visible)
+
+        // A complete prefix can cross the antimeridian and retain both
+        // inclusive endpoints after more than 64 distinct latitudes.
+        try database.pool.write { db in
+            for index in 0..<96 {
+                let assetID = UUID()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: 4_096 + index)
+                try Self.seedLocation(db, assetID: assetID, latitude: 1 + Double(index) / 100, longitude: 20,
+                                      sourceKind: "embeddedGPS")
+            }
+            for (index, longitude) in [-180.0, 180.0].enumerated() {
+                let assetID = UUID()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: 4_192 + index)
+                try Self.seedLocation(db, assetID: assetID, latitude: 2, longitude: longitude, sourceKind: "embeddedGPS")
+            }
+        }
+        let wrapped = try repository.fetchSnapshot(query: WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 179.98, south: 1, east: 180.02, north: 2)
+        ))
+        XCTAssertEqual(wrapped.clusters.reduce(0) { $0 + $1.photoCount }, 2)
+        XCTAssertEqual(Set(wrapped.clusters.map(\.longitude)), [-180, 180])
     }
 
     private static func seedSource(_ db: Database, id: UUID) throws {

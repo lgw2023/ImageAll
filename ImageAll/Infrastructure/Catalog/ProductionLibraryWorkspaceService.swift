@@ -527,16 +527,17 @@ struct GRDBWorldMapCatalogRepository: Sendable {
             )
             FROM latitude_prefix
             WHERE latitude_prefix.latitude IS NOT NULL
-            LIMIT 65
+            LIMIT 257
         )
         """
 
     private static let viewportLongitudeLookupSQL = """
         FROM latitude_prefix
-        CROSS JOIN asset_location AS location INDEXED BY asset_location_coordinate_idx
+        CROSS JOIN longitude_ranges
+        LEFT JOIN asset_location AS location INDEXED BY asset_location_coordinate_idx
             ON location.latitude = latitude_prefix.latitude
-        WHERE location.latitude IS NOT NULL AND location.longitude IS NOT NULL
-          AND location.longitude BETWEEN ? AND ?
+            AND location.latitude IS NOT NULL AND location.longitude IS NOT NULL
+            AND location.longitude BETWEEN longitude_ranges.west AND longitude_ranges.east
         """
 
     /// Classifies a viewport as empty or sparse only when both probes finish
@@ -547,20 +548,40 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         db: Database
     ) throws -> ViewportCoverage {
         let candidateLimit = 129
-        if !bounds.crossesAntimeridian, !bounds.coversEveryLongitude {
-            let bindings: StatementArguments = [bounds.south, bounds.north, bounds.north, bounds.west, bounds.east]
-            if let count = try Int.fetchOne(db, sql: """
-                \(viewportLatitudePrefixSQL)
-                SELECT CASE WHEN EXISTS (SELECT 1 FROM latitude_prefix WHERE latitude IS NULL) THEN (
-                    SELECT COUNT(*) FROM (SELECT 1 \(viewportLongitudeLookupSQL) LIMIT \(candidateLimit))
-                ) END
-                """, arguments: bindings) {
-                if count == 0 { return .empty }
-                guard count < candidateLimit else { return .unrestricted }
-                return .sparse(sql: """
-                    \(viewportLatitudePrefixSQL) SELECT location.asset_id \(viewportLongitudeLookupSQL)
-                    """, bindings: bindings)
-            }
+        let longitudeRangesSQL: String
+        var prefixBindings: StatementArguments = [bounds.south, bounds.north, bounds.north]
+        if bounds.coversEveryLongitude {
+            longitudeRangesSQL = "(-180.0, 180.0)"
+        } else if bounds.crossesAntimeridian {
+            longitudeRangesSQL = "(?, 180.0), (-180.0, ?)"
+            prefixBindings += [bounds.west, bounds.east]
+        } else {
+            longitudeRangesSQL = "(?, ?)"
+            prefixBindings += [bounds.west, bounds.east]
+        }
+        let prefixSQL = """
+            \(viewportLatitudePrefixSQL), longitude_ranges(west, east) AS (VALUES \(longitudeRangesSQL))
+            """
+        // Read through the prefix once. At the match limit the prefix can stop
+        // early. Below that limit only the NULL latitude certifies exhaustion.
+        if let count = try Int.fetchOne(db, sql: """
+            \(prefixSQL)
+            SELECT CASE
+                WHEN COUNT(asset_id) >= \(candidateLimit) OR COUNT(latitude) < COUNT(*)
+                THEN COUNT(asset_id)
+            END
+            FROM (
+                SELECT latitude_prefix.latitude, location.asset_id \(viewportLongitudeLookupSQL)
+                WHERE latitude_prefix.latitude IS NULL OR location.asset_id IS NOT NULL
+                LIMIT \(candidateLimit)
+            )
+            """, arguments: prefixBindings) {
+            if count == 0 { return .empty }
+            guard count < candidateLimit else { return .unrestricted }
+            return .sparse(sql: """
+                \(prefixSQL) SELECT location.asset_id \(viewportLongitudeLookupSQL)
+                WHERE location.asset_id IS NOT NULL
+                """, bindings: prefixBindings)
         }
 
         let latitudeLimit = min(eligibleCount, 200_000) + 1
