@@ -151,6 +151,15 @@ struct FolderCompleteGenerationInput: Sendable {
     struct Incremental: Sendable {
         let bookmark: Data
         let observations: [FolderReconcileAssetObservation]
+        /// The tracker accounted for this later revision separately. Only the
+        /// observations in this job's original revision are published here.
+        let knownLaterDirtyEpoch: Int?
+
+        init(bookmark: Data, observations: [FolderReconcileAssetObservation], knownLaterDirtyEpoch: Int? = nil) {
+            self.bookmark = bookmark
+            self.observations = observations
+            self.knownLaterDirtyEpoch = knownLaterDirtyEpoch
+        }
     }
 
     let lease: JobLeaseToken

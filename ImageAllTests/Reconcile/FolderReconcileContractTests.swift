@@ -578,6 +578,154 @@ final class FolderReconcileContractTests: XCTestCase {
         monitor.stop()
     }
 
+    func testInFlightFolderEditHandsDisjointPathsToTheDurableSuccessor() throws {
+        try assertInFlightFolderEdit(.disjoint)
+        try assertInFlightFolderEdit(.watcherStopped)
+    }
+
+    func testInFlightFolderEditRetainsFullRecoveryForUncertainHints() throws {
+        try assertInFlightFolderEdit(.samePath)
+        try assertInFlightFolderEdit(.lostEvents)
+    }
+
+    func testInFlightFolderEditPublishesNothingOnCancellationOrSuccessorWriteFailure() throws {
+        try assertInFlightFolderEdit(.cancelled)
+        try assertInFlightFolderEdit(.successorWriteFailed)
+    }
+
+    private enum InFlightFolderEdit {
+        case disjoint, watcherStopped, samePath, lostEvents, cancelled, successorWriteFailed
+    }
+
+    private func assertInFlightFolderEdit(_ laterEvent: InFlightFolderEdit) throws {
+        let fixture = FolderReconcileTestSupport.TempFixtureRoot()
+        defer { fixture.cleanup() }
+        let root = try fixture.makeRoot(label: "in-flight-folder-edit")
+        try XCTSkipUnless(FolderIncrementalRoot(root) != nil)
+        let png = FolderReconcileTestSupport.minimalPNGData()
+        let first = try fixture.writeFile(root: root, relativePath: "a.png", contents: png)
+        let second = try fixture.writeFile(root: root, relativePath: "b.png", contents: png)
+        _ = try fixture.writeFile(root: root, relativePath: "c.png", contents: png)
+
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        if laterEvent == .successorWriteFailed { try FolderReconcileTestFaults.install(on: database) }
+        let sourceID = UUID()
+        let bookmark = Data("in-flight-bookmark".utf8)
+        try FolderReconcileTestSupport.seedActiveFolderSource(database: database, sourceID: sourceID, bookmark: bookmark)
+        let bookmarkPort = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: root])
+        let queue = FolderReconcileTestSupport.makeQueue(database: database)
+        let tracker = FolderIncrementalReconcileTracker()
+        let streams = TestFolderEventStreamFactory()
+        let monitor = FolderSourceMonitoringCoordinator(
+            repository: GRDBFolderSourceAuthorizationRepository(database: database),
+            bookmarkPort: bookmarkPort, rootValidator: FolderRootValidator(),
+            dirtyTrigger: FolderSourceDirtyTrigger(database: database, clock: FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs)),
+            streamFactory: streams, incrementalTracker: tracker
+        )
+        defer { monitor.stop() }
+        let reader = HookedFolderResourceReader()
+        let handler = FolderReconcileHandler(
+            rootAccess: FolderReconcileTestSupport.makeSourceAccess(database: database, bookmarkPort: bookmarkPort),
+            fileResourceReader: reader, incrementalTracker: tracker
+        )
+        let execution = FolderReconcileTestSupport.makeCoordinator(queue: queue, handler: handler)
+        let claim = ClaimNextInput(owner: "in-flight-folder-edit", leaseDurationMs: FolderReconcileTestSupport.leaseDurationMs)
+        func runJob() throws -> JobRecordSnapshot {
+            let result = try XCTUnwrap(try execution.claimAndExecuteOnce(claim))
+            XCTAssertEqual(result.snapshot.state, .completed)
+            return result.snapshot
+        }
+        func append(_ byte: UInt8, to file: URL) throws {
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data([byte]))
+        }
+        func sendEdit(_ file: URL) {
+            streams.send(.init(eventCount: 1, flags: [], modifiedFilePaths: [file.path]))
+        }
+        func assets() throws -> [FolderReconcileTestSupport.AssetRow] {
+            try FolderReconcileTestSupport.fetchAssetRows(database: database, sourceID: sourceID)
+        }
+
+        try monitor.start(onChange: {})
+        XCTAssertEqual(try runJob().progress.completed, 3)
+        let original = try assets()
+        try append(1, to: first)
+        sendEdit(first)
+        let pendingJobID = try database.pool.read { db in
+            try XCTUnwrap(UUID.fetchOne(db, sql: "SELECT id FROM job WHERE state = 'pending'"))
+        }
+        reader.onNextSnapshot(of: first) {
+            if laterEvent == .samePath {
+                sendEdit(first)
+            } else {
+                try append(2, to: second)
+                if laterEvent == .lostEvents {
+                    streams.send(.init(eventCount: 1, flags: .mustScanSubdirectories))
+                } else {
+                    sendEdit(second)
+                }
+            }
+            if laterEvent == .cancelled {
+                _ = try queue.applyStateCommand(.init(jobID: pendingJobID, operation: .cancel))
+            } else if laterEvent == .successorWriteFailed {
+                try FolderReconcileTestFaults.setMode(.failFinalSuccessor, database: database)
+            }
+        }
+
+        if laterEvent == .cancelled {
+            let cancelled = try XCTUnwrap(try execution.claimAndExecuteOnce(claim))
+            XCTAssertEqual(cancelled.snapshot.state, .cancelled)
+            XCTAssertFalse(try queue.isSourceReconcileClean(sourceID: sourceID))
+            XCTAssertEqual(try assets(), original)
+            XCTAssertNil(try execution.claimAndExecuteOnce(claim))
+
+            sendEdit(second)
+            XCTAssertEqual(try runJob().progress.completed, 3)
+            XCTAssertTrue(try queue.isSourceReconcileClean(sourceID: sourceID))
+            XCTAssertEqual(try assets().map(\.contentRevision), [2, 2, 1])
+            return
+        } else if laterEvent == .successorWriteFailed {
+            XCTAssertThrowsError(try execution.claimAndExecuteOnce(claim)) { error in
+                XCTAssertTrue(String(describing: error).contains("reconcile_fail_final_successor"))
+            }
+            XCTAssertEqual(try queue.fetchJob(id: pendingJobID).state, .running)
+            XCTAssertFalse(try queue.isSourceReconcileClean(sourceID: sourceID))
+            XCTAssertEqual(try assets(), original)
+            try FolderReconcileTestFaults.setMode(.none, database: database)
+            try queue.recoverInterruptedRunningJobs()
+            _ = try queue.applyStateCommand(.init(
+                jobID: pendingJobID, operation: .resume(notBeforeMs: FolderReconcileTestSupport.baseTimeMs)
+            ))
+        }
+
+        let usesVerifiedFollowUp = laterEvent == .disjoint || laterEvent == .watcherStopped
+        let completedFirst = try runJob()
+        XCTAssertEqual(completedFirst.progress.completed, usesVerifiedFollowUp ? 1 : 3)
+        XCTAssertEqual(completedFirst.startedDirtyEpoch, 1)
+        XCTAssertFalse(try queue.isSourceReconcileClean(sourceID: sourceID))
+        if usesVerifiedFollowUp {
+            let intermediate = try assets()
+            XCTAssertEqual(intermediate.map(\.contentRevision), [2, 1, 1])
+            XCTAssertEqual(intermediate[1], original[1])
+            XCTAssertEqual(intermediate[2], original[2])
+        }
+
+        if laterEvent == .watcherStopped { monitor.stop() }
+        let completedSuccessor = try runJob()
+        XCTAssertEqual(completedSuccessor.progress.completed, laterEvent == .disjoint ? 1 : 3)
+        XCTAssertEqual(completedSuccessor.startedDirtyEpoch, 2)
+        XCTAssertTrue(try queue.isSourceReconcileClean(sourceID: sourceID))
+        XCTAssertNil(try execution.claimAndExecuteOnce(claim))
+        let final = try assets()
+        XCTAssertEqual(final.map(\.id), original.map(\.id))
+        XCTAssertEqual(final.map(\.availability), original.map(\.availability))
+        let sizes: [Int64?] = [Int64(png.count + 1), Int64(png.count + (laterEvent == .samePath ? 0 : 1)), Int64(png.count)]
+        XCTAssertEqual(final.map(\.sizeBytes), sizes)
+        XCTAssertEqual(final.map(\.contentRevision), laterEvent == .samePath ? [2, 1, 1] : [2, 2, 1])
+    }
+
     func testFSEventAutomaticallyReconcilesSyntheticFolderChange() throws {
         let fixture = FolderReconcileTestSupport.TempFixtureRoot()
         defer { fixture.cleanup() }
@@ -1080,6 +1228,30 @@ private final class TestFolderEventStream: FolderFileSystemEventStream, @uncheck
         }
         if shouldStop { onStop() }
     }
+}
+
+private final class HookedFolderResourceReader: FolderFileResourceReading, @unchecked Sendable {
+    private let base = FoundationFolderFileResourceReader()
+    private let lock = NSLock()
+    private var hook: (path: String, action: () throws -> Void)?
+
+    func onNextSnapshot(of file: URL, perform action: @escaping () throws -> Void) {
+        lock.withLock { hook = (file.path, action) }
+    }
+
+    func snapshot(for url: URL) -> FolderFileResourceSnapshot {
+        let action = lock.withLock { () -> (() throws -> Void)? in
+            guard hook?.path == url.path else { return nil }
+            defer { hook = nil }
+            return hook?.action
+        }
+        if let action { XCTAssertNoThrow(try action()) }
+        return base.snapshot(for: url)
+    }
+
+    func fileSizeBytes(for url: URL) -> Int64? { base.fileSizeBytes(for: url) }
+    func modifiedAtNs(for url: URL) -> Int64? { base.modifiedAtNs(for: url) }
+    func resourceIdentifier(for url: URL) -> Data? { base.resourceIdentifier(for: url) }
 }
 
 private final class LockedFailure: @unchecked Sendable {

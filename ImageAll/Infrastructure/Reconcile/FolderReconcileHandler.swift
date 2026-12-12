@@ -324,12 +324,13 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                         unreadableAssets: observations.count { $0.availability == .unreadable }
                     )
                     do {
-                        let result = try incrementalTracker.finishIncremental(sourceID: sourceID, plan: plan) {
+                        let result = try incrementalTracker.finishIncremental(sourceID: sourceID, plan: plan) { knownLaterDirtyEpoch in
                             try context.reconcileBatch.completeGeneration(.init(
                                 lease: lease, sourceID: sourceID, generation: begin.generation,
                                 startedDirtyEpoch: begin.startedDirtyEpoch, checkpoint: checkpoint,
                                 leaseDurationMs: context.leaseDurationMs,
-                                incremental: .init(bookmark: bookmark, observations: observations)
+                                incremental: .init(bookmark: bookmark, observations: observations,
+                                                   knownLaterDirtyEpoch: knownLaterDirtyEpoch)
                             ))
                         }
                         if let result {

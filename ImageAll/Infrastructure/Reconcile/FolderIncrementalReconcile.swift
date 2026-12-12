@@ -63,10 +63,18 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
         let dirtyEpoch: Int
     }
 
+    private struct FollowUp {
+        let dirtyEpoch: Int
+        // An oversized wave still leaves the in-flight paths valid, but its
+        // successor needs a full scan once the bounded path list is exhausted.
+        let paths: [String]?
+    }
+
     private let lock = NSLock()
     private var sessions: [UUID: Session] = [:]
     private var coverage: [UUID: Coverage] = [:]
     private var plans: [UUID: Plan] = [:]
+    private var followUps: [UUID: FollowUp] = [:]
 
     func start(sourceID: UUID, session: Session?) {
         lock.withLock {
@@ -82,6 +90,7 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
             }
             coverage.removeAll()
             plans.removeAll()
+            followUps.removeAll()
         }
     }
 
@@ -97,7 +106,7 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
             guard sessions[sourceID] == session,
                   result.jobSnapshot.state == .completed, result.successorJobID == nil
             else { return }
-            plans.removeValue(forKey: sourceID)
+            clear(sourceID)
             coverage[sourceID] = Coverage(generation: result.checkpoint.generation, dirtyEpoch: result.checkpoint.startedDirtyEpoch)
         }
     }
@@ -114,15 +123,24 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
                 }
                 let baseline = coverage.removeValue(forKey: sourceID)
                 let preceding = plans.removeValue(forKey: sourceID)
+                let followUp = followUps.removeValue(forKey: sourceID)
                 guard let session = sessions[sourceID], session.id == sessionID,
                       batch.flags.isEmpty, let eventPaths = batch.modifiedFilePaths,
                       eventPaths.count == batch.eventCount,
                       !eventPaths.isEmpty, eventPaths.count <= Self.pathLimit
                 else { return true }
 
+                if let preceding, revision.insertedJobID == nil, revision.generation > 0,
+                   preceding.generationBeforeScan == revision.generation - 1,
+                   (followUp?.dirtyEpoch ?? preceding.dirtyEpoch) == revision.previousEpoch {
+                    recordFollowUp(sourceID: sourceID, inFlight: preceding,
+                                   previous: followUp, eventPaths: eventPaths, dirtyEpoch: revision.dirtyEpoch)
+                    return true
+                }
+
                 let jobID: UUID
                 var paths: [String]
-                if let preceding, revision.insertedJobID == nil,
+                if let preceding, followUp == nil, revision.insertedJobID == nil,
                    preceding.dirtyEpoch == revision.previousEpoch,
                    preceding.generationBeforeScan == revision.generation {
                     jobID = preceding.jobID
@@ -151,6 +169,29 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
         }
     }
 
+    private func recordFollowUp(
+        sourceID: UUID, inFlight: Plan, previous: FollowUp?, eventPaths: [String], dirtyEpoch: Int
+    ) {
+        var paths: [String]? = previous == nil ? [] : previous?.paths
+        for eventPath in eventPaths {
+            guard let path = inFlight.session.root.relativePath(for: eventPath),
+                  !inFlight.paths.contains(where: {
+                      $0.compare(path, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame
+                  })
+            else { return }
+
+            if paths?.contains(where: { $0.utf8.elementsEqual(path.utf8) }) == false {
+                if paths?.count == Self.pathLimit {
+                    paths = nil
+                } else {
+                    paths?.append(path)
+                }
+            }
+        }
+        plans[sourceID] = inFlight
+        followUps[sourceID] = FollowUp(dirtyEpoch: dirtyEpoch, paths: paths)
+    }
+
     func plan(sourceID: UUID, session: Session?, jobID: UUID, begin: FolderBeginGenerationResult) -> Plan? {
         lock.withLock {
             guard let plan = plans[sourceID], plan.session == session, plan.jobID == jobID,
@@ -161,13 +202,20 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
     }
 
     func finishIncremental(
-        sourceID: UUID, plan: Plan, commit: () throws -> FolderCompleteGenerationResult
+        sourceID: UUID, plan: Plan, commit: (Int?) throws -> FolderCompleteGenerationResult
     ) throws -> FolderCompleteGenerationResult? {
         try lock.withLock {
             guard plans[sourceID] == plan else { return nil }
+            let followUp = followUps[sourceID]
             clear(sourceID)
-            let result = try commit()
-            if result.jobSnapshot.state == .completed, result.successorJobID == nil {
+            let result = try commit(followUp?.dirtyEpoch)
+            guard result.jobSnapshot.state == .completed else { return result }
+            if let successor = result.successorJobID {
+                if let followUp, let paths = followUp.paths {
+                    plans[sourceID] = Plan(jobID: successor, session: plan.session,
+                        generationBeforeScan: result.checkpoint.generation, dirtyEpoch: followUp.dirtyEpoch, paths: paths)
+                }
+            } else if followUp == nil {
                 coverage[sourceID] = Coverage(generation: result.checkpoint.generation, dirtyEpoch: result.checkpoint.startedDirtyEpoch)
             }
             return result
@@ -184,6 +232,7 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
     private func clear(_ sourceID: UUID) {
         coverage.removeValue(forKey: sourceID)
         plans.removeValue(forKey: sourceID)
+        followUps.removeValue(forKey: sourceID)
     }
 }
 

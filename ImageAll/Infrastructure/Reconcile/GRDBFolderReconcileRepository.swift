@@ -458,8 +458,10 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         let dirtyEpoch: Int = source["dirty_epoch"]
         let observations = incremental.observations
         let count = observations.count
+        let expectedDirtyEpoch = incremental.knownLaterDirtyEpoch ?? input.startedDirtyEpoch
         guard input.lease.attempts == 1, bookmark == incremental.bookmark,
-              generation == input.generation, dirtyEpoch == input.startedDirtyEpoch,
+              generation == input.generation, dirtyEpoch == expectedDirtyEpoch,
+              expectedDirtyEpoch >= input.startedDirtyEpoch,
               (1...FolderIncrementalReconcileTracker.pathLimit).contains(count),
               input.checkpoint.committedAssets == count,
               input.checkpoint.candidateFiles == count,
