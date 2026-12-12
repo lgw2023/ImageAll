@@ -1298,12 +1298,13 @@ private struct LibraryThumbnailLoadScheduler: Sendable {
 private actor LibraryThumbnailLoadInFlightCoordinator {
     private struct Key: Hashable, Sendable {
         let assetID: UUID
+        let contentRevision: Int?
         let epoch: Int
     }
 
     private struct Waiter {
         let id: UUID
-        let continuation: CheckedContinuation<Data, Error>
+        let continuation: CheckedContinuation<LibraryImagePayload, Error>
     }
 
     private struct Entry {
@@ -1316,10 +1317,11 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
 
     func run(
         assetID: UUID,
+        contentRevision: Int?,
         epoch: Int,
-        operation: @Sendable @escaping () async throws -> Data
-    ) async throws -> Data {
-        let key = Key(assetID: assetID, epoch: epoch)
+        operation: @Sendable @escaping () async throws -> LibraryImagePayload
+    ) async throws -> LibraryImagePayload {
+        let key = Key(assetID: assetID, contentRevision: contentRevision, epoch: epoch)
         try Task.checkCancellation()
         let waiterID = UUID()
         return try await withTaskCancellationHandler {
@@ -1342,7 +1344,7 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
     private func register(
         waiter: Waiter,
         key: Key,
-        operation: @Sendable @escaping () async throws -> Data
+        operation: @Sendable @escaping () async throws -> LibraryImagePayload
     ) {
         if entries[key] != nil {
             entries[key]?.waiters.append(waiter)
@@ -1374,7 +1376,7 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
         }
     }
 
-    private func finish(key: Key, entryID: UUID, result: Result<Data, Error>) {
+    private func finish(key: Key, entryID: UUID, result: Result<LibraryImagePayload, Error>) {
         guard entries[key]?.id == entryID,
               let entry = entries.removeValue(forKey: key)
         else { return }
@@ -1388,6 +1390,11 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
 /// Generation-stamped records keep both reads and writes O(1) in the common
 /// path while avoiding `removeAll` and `removeFirst` work during scrolling.
 struct LibraryThumbnailMemoryCache {
+    private struct Entry {
+        let payload: LibraryImagePayload
+        let version: Int
+    }
+
     private struct OrderRecord {
         let assetID: UUID
         let generation: UInt64
@@ -1396,8 +1403,7 @@ struct LibraryThumbnailMemoryCache {
     private let capacity: Int
     private let byteCapacity: Int
     private(set) var totalBytes = 0
-    private var dataByAssetID: [UUID: Data] = [:]
-    private var versionsByAssetID: [UUID: Int] = [:]
+    private var entries: [UUID: Entry] = [:]
     private var latestGenerationByAssetID: [UUID: UInt64] = [:]
     private var order: [OrderRecord] = []
     private var orderHead = 0
@@ -1407,29 +1413,41 @@ struct LibraryThumbnailMemoryCache {
         precondition(capacity > 0 && byteCapacity > 0)
         self.capacity = capacity
         self.byteCapacity = byteCapacity
-        dataByAssetID.reserveCapacity(capacity)
-        versionsByAssetID.reserveCapacity(capacity)
+        entries.reserveCapacity(capacity)
         latestGenerationByAssetID.reserveCapacity(capacity)
         order.reserveCapacity(capacity)
     }
 
-    var count: Int { dataByAssetID.count }
+    var count: Int { entries.count }
 
-    mutating func data(for assetID: UUID) -> Data? {
-        guard let data = dataByAssetID[assetID] else { return nil }
+    mutating func data(for assetID: UUID, contentRevision: Int? = nil) -> Data? {
+        guard let entry = entries[assetID],
+              contentRevision == nil || entry.payload.contentRevision == contentRevision
+        else { return nil }
         recordAccess(for: assetID)
         compactOrderIfNeeded()
-        return data
+        return entry.payload.data
     }
 
     func version(for assetID: UUID) -> Int {
-        versionsByAssetID[assetID, default: 0]
+        entries[assetID]?.version ?? 0
+    }
+
+    func containsNewerRevision(assetID: UUID, than contentRevision: Int?) -> Bool {
+        guard let cachedRevision = entries[assetID]?.payload.contentRevision else { return false }
+        return contentRevision.map { cachedRevision > $0 } ?? true
     }
 
     @discardableResult
-    mutating func store(_ data: Data, for assetID: UUID) -> Bool {
-        guard !data.isEmpty else { return false }
-        if dataByAssetID[assetID] == data { return false }
+    mutating func store(_ data: Data, for assetID: UUID, contentRevision: Int? = nil) -> Bool {
+        guard !data.isEmpty, !containsNewerRevision(assetID: assetID, than: contentRevision) else { return false }
+        let previous = entries[assetID]
+        if let previous,
+           previous.payload.contentRevision == contentRevision,
+           previous.payload.data == data
+        {
+            return false
+        }
 
         // Oversized values remain usable by the caller, but must not retain an
         // obsolete cached version or evict every other thumbnail.
@@ -1438,11 +1456,13 @@ struct LibraryThumbnailMemoryCache {
             compactOrderIfNeeded()
             return removed
         }
-        totalBytes -= dataByAssetID[assetID]?.count ?? 0
+        totalBytes -= previous?.payload.data.count ?? 0
         totalBytes += data.count
         nextGeneration &+= 1
-        dataByAssetID[assetID] = data
-        versionsByAssetID[assetID, default: 0] &+= 1
+        entries[assetID] = Entry(
+            payload: LibraryImagePayload(data: data, contentRevision: contentRevision),
+            version: (previous?.version ?? 0) &+ 1
+        )
         latestGenerationByAssetID[assetID] = nextGeneration
         order.append(OrderRecord(assetID: assetID, generation: nextGeneration))
 
@@ -1453,8 +1473,7 @@ struct LibraryThumbnailMemoryCache {
 
     mutating func removeAll() {
         totalBytes = 0
-        dataByAssetID.removeAll(keepingCapacity: true)
-        versionsByAssetID.removeAll(keepingCapacity: true)
+        entries.removeAll(keepingCapacity: true)
         latestGenerationByAssetID.removeAll(keepingCapacity: true)
         order.removeAll(keepingCapacity: true)
         orderHead = 0
@@ -1467,7 +1486,7 @@ struct LibraryThumbnailMemoryCache {
     }
 
     private mutating func evictIfNeeded() {
-        while dataByAssetID.count > capacity || totalBytes > byteCapacity, orderHead < order.count {
+        while entries.count > capacity || totalBytes > byteCapacity, orderHead < order.count {
             let candidate = order[orderHead]
             orderHead += 1
             guard latestGenerationByAssetID[candidate.assetID] == candidate.generation else {
@@ -1479,15 +1498,14 @@ struct LibraryThumbnailMemoryCache {
 
     @discardableResult
     private mutating func removeValue(for assetID: UUID) -> Bool {
-        let removed = dataByAssetID.removeValue(forKey: assetID)
-        totalBytes -= removed?.count ?? 0
-        versionsByAssetID.removeValue(forKey: assetID)
+        let removed = entries.removeValue(forKey: assetID)
+        totalBytes -= removed?.payload.data.count ?? 0
         latestGenerationByAssetID.removeValue(forKey: assetID)
         return removed != nil
     }
 
     private mutating func compactOrderIfNeeded() {
-        let liveCount = max(dataByAssetID.count, 1)
+        let liveCount = max(entries.count, 1)
         let maximumRecords = max(capacity * 2, liveCount * 4)
         guard orderHead > capacity || order.count > maximumRecords else { return }
         order = order[orderHead...].filter { record in
@@ -1516,6 +1534,7 @@ final class LibraryDecodedThumbnailCache {
 
     func image(
         assetID: UUID,
+        contentRevision: Int?,
         cacheVersion: Int,
         aspectMode: LibraryThumbnailAspectMode,
         originalAspectGeneration: Int
@@ -1523,6 +1542,7 @@ final class LibraryDecodedThumbnailCache {
         cache.object(
             forKey: key(
                 assetID: assetID,
+                contentRevision: contentRevision,
                 cacheVersion: cacheVersion,
                 aspectMode: aspectMode,
                 originalAspectGeneration: originalAspectGeneration
@@ -1533,6 +1553,7 @@ final class LibraryDecodedThumbnailCache {
     func store(
         _ image: NSImage,
         assetID: UUID,
+        contentRevision: Int?,
         cacheVersion: Int,
         aspectMode: LibraryThumbnailAspectMode,
         originalAspectGeneration: Int
@@ -1546,6 +1567,7 @@ final class LibraryDecodedThumbnailCache {
             image,
             forKey: key(
                 assetID: assetID,
+                contentRevision: contentRevision,
                 cacheVersion: cacheVersion,
                 aspectMode: aspectMode,
                 originalAspectGeneration: originalAspectGeneration
@@ -1560,11 +1582,13 @@ final class LibraryDecodedThumbnailCache {
 
     private func key(
         assetID: UUID,
+        contentRevision: Int?,
         cacheVersion: Int,
         aspectMode: LibraryThumbnailAspectMode,
         originalAspectGeneration: Int
     ) -> NSString {
-        let rawKey = "\(assetID.uuidString.lowercased())|\(cacheVersion)"
+        let revision = contentRevision.map(String.init) ?? ""
+        let rawKey = "\(assetID.uuidString.lowercased())|\(revision)|\(cacheVersion)"
             + "|\(aspectMode.rawValue)|\(originalAspectGeneration)"
         return rawKey as NSString
     }
@@ -5889,8 +5913,8 @@ final class LibraryWorkspaceModel: ObservableObject {
             if Task.isCancelled { return }
             guard idlePrewarmIsCurrentGeneration(generation) else { return }
             let assetID = item.assetID
-            if cachedThumbnailData(for: assetID) == nil {
-                await warmGridThumbnailForIdlePrewarm(assetID: assetID, generation: generation)
+            if cachedThumbnailData(for: assetID, contentRevision: item.contentRevision) == nil {
+                await warmGridThumbnailForIdlePrewarm(item: item, generation: generation)
                 guard idlePrewarmIsCurrentGeneration(generation), !Task.isCancelled else { return }
             }
             await warmFeaturePrintForIdlePrewarm(assetID: assetID, generation: generation)
@@ -5943,15 +5967,19 @@ final class LibraryWorkspaceModel: ObservableObject {
         idleThumbnailPrewarmController?.currentPrewarmGeneration == generation
     }
 
-    private func warmGridThumbnailForIdlePrewarm(assetID: UUID, generation: Int) async {
-        guard cachedThumbnailData(for: assetID) == nil else { return }
+    private func warmGridThumbnailForIdlePrewarm(item: AssetGridItemProjection, generation: Int) async {
         guard idlePrewarmIsCurrentGeneration(generation) else { return }
         let service = service
         do {
             try Task.checkCancellation()
-            let data = try await service.loadThumbnail(assetID: assetID)
-            guard idlePrewarmIsCurrentGeneration(generation) else { return }
-            rememberThumbnailData(data, for: assetID)
+            let payload = try await service.loadThumbnailPayload(
+                assetID: item.assetID,
+                contentRevision: item.contentRevision
+            )
+            guard idlePrewarmIsCurrentGeneration(generation), !Task.isCancelled,
+                  payload.contentRevision == item.contentRevision
+            else { return }
+            rememberThumbnailData(payload.data, for: item.assetID, contentRevision: payload.contentRevision)
         } catch is CancellationError {
             return
         } catch {
@@ -6385,15 +6413,14 @@ final class LibraryWorkspaceModel: ObservableObject {
             guard sourceThumbnailPrewarmGeneration == generation, !Task.isCancelled else { return nil }
             do {
                 try Task.checkCancellation()
-                let data = switch kind {
+                switch kind {
                 case .square:
-                    try await service.loadThumbnail(assetID: assetID)
+                    let payload = try await service.loadThumbnailPayload(assetID: assetID, contentRevision: nil)
+                    guard sourceThumbnailPrewarmGeneration == generation, !Task.isCancelled else { return nil }
+                    rememberThumbnailData(payload.data, for: assetID, contentRevision: payload.contentRevision)
                 case .originalAspect:
-                    try await service.prewarmOriginalAspectThumbnail(assetID: assetID)
-                }
-                guard sourceThumbnailPrewarmGeneration == generation else { return nil }
-                if kind == .square {
-                    rememberThumbnailData(data, for: assetID)
+                    _ = try await service.prewarmOriginalAspectThumbnail(assetID: assetID)
+                    guard sourceThumbnailPrewarmGeneration == generation, !Task.isCancelled else { return nil }
                 }
                 warmed += 1
             } catch is CancellationError {
@@ -7357,19 +7384,15 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    func thumbnailData(assetID: UUID) async -> Data? {
-        if let cached = cachedThumbnailData(for: assetID) {
-            return cached
-        }
-        if case let .loaded(data) = await loadThumbnailResult(assetID: assetID) {
-            rememberThumbnailData(data, for: assetID)
+    func thumbnailData(assetID: UUID, contentRevision: Int? = nil) async -> Data? {
+        if case let .loaded(data) = await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision) {
             return data
         }
         return nil
     }
 
-    func cachedThumbnailData(for assetID: UUID) -> Data? {
-        thumbnailMemoryCache.data(for: assetID)
+    func cachedThumbnailData(for assetID: UUID, contentRevision: Int? = nil) -> Data? {
+        thumbnailMemoryCache.data(for: assetID, contentRevision: contentRevision)
     }
 
     func thumbnailCacheVersion(for assetID: UUID) -> Int {
@@ -7378,10 +7401,12 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func cachedThumbnailImage(
         for assetID: UUID,
+        contentRevision: Int,
         aspectMode: LibraryThumbnailAspectMode
     ) -> NSImage? {
         decodedThumbnailCache.image(
             assetID: assetID,
+            contentRevision: contentRevision,
             cacheVersion: thumbnailCacheVersion(for: assetID),
             aspectMode: aspectMode,
             originalAspectGeneration: aspectMode == .original
@@ -7393,11 +7418,13 @@ final class LibraryWorkspaceModel: ObservableObject {
     func rememberThumbnailImage(
         _ image: NSImage,
         for assetID: UUID,
+        contentRevision: Int,
         aspectMode: LibraryThumbnailAspectMode
     ) {
         decodedThumbnailCache.store(
             image,
             assetID: assetID,
+            contentRevision: contentRevision,
             cacheVersion: thumbnailCacheVersion(for: assetID),
             aspectMode: aspectMode,
             originalAspectGeneration: aspectMode == .original
@@ -7406,43 +7433,53 @@ final class LibraryWorkspaceModel: ObservableObject {
         )
     }
 
-    func rememberThumbnailData(_ data: Data, for assetID: UUID) {
-        thumbnailMemoryCache.store(data, for: assetID)
+    func rememberThumbnailData(_ data: Data, for assetID: UUID, contentRevision: Int? = nil) {
+        thumbnailMemoryCache.store(data, for: assetID, contentRevision: contentRevision)
     }
 
-    func loadThumbnailResult(assetID: UUID) async -> AssetThumbnailLoadResult {
-        await loadThumbnailResult(assetID: assetID, recordsSystemicFailure: true)
+    func loadThumbnailResult(assetID: UUID, contentRevision: Int? = nil) async -> AssetThumbnailLoadResult {
+        await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision, recordsSystemicFailure: true)
     }
 
     private func loadThumbnailResult(
         assetID: UUID,
+        contentRevision: Int? = nil,
         recordsSystemicFailure: Bool
     ) async -> AssetThumbnailLoadResult {
-        if let cached = cachedThumbnailData(for: assetID) {
+        if let cached = cachedThumbnailData(for: assetID, contentRevision: contentRevision) {
             return .loaded(cached)
         }
         let service = service
         let loadEpoch = thumbnailLoadEpoch
         let loadGate = thumbnailLoadGate
         do {
-            let data = try await thumbnailLoadInFlight.run(
+            let payload = try await thumbnailLoadInFlight.run(
                 assetID: assetID,
+                contentRevision: contentRevision,
                 epoch: loadEpoch
             ) {
                 try await loadGate.withPermit {
                     try Task.checkCancellation()
-                    return try await service.loadThumbnail(assetID: assetID)
+                    return try await service.loadThumbnailPayload(assetID: assetID, contentRevision: contentRevision)
                 }
             }
-            guard loadEpoch == thumbnailLoadEpoch else {
-                return .cancelled
-            }
-            rememberThumbnailData(data, for: assetID)
+            guard !Task.isCancelled,
+                  loadEpoch == thumbnailLoadEpoch,
+                  contentRevision == nil || payload.contentRevision == contentRevision,
+                  !thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: payload.contentRevision)
+            else { return .cancelled }
+            rememberThumbnailData(payload.data, for: assetID, contentRevision: payload.contentRevision)
             if recordsSystemicFailure {
                 noteThumbnailLoadSucceeded(assetID: assetID)
             }
-            return .loaded(data)
+            return .loaded(payload.data)
+        } catch where Task.isCancelled || loadEpoch != thumbnailLoadEpoch
+            || thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: contentRevision)
+        {
+            return .cancelled
         } catch is CancellationError {
+            return .cancelled
+        } catch DerivedImageError.derivedSourceChanged where contentRevision != nil {
             return .cancelled
         } catch PhotosLibraryError.cloudOnly {
             return .cloudOnly
@@ -7558,27 +7595,40 @@ final class LibraryWorkspaceModel: ObservableObject {
         isRecoveringThumbnails = false
     }
 
-    private func loadOriginalAspectThumbnailResult(assetID: UUID) async -> AssetThumbnailLoadResult {
+    private func loadOriginalAspectThumbnailResult(
+        assetID: UUID,
+        contentRevision: Int?
+    ) async -> AssetThumbnailLoadResult {
         let service = service
         let loadEpoch = thumbnailLoadEpoch
         do {
-            let data = try await thumbnailLoadGate.withPermit { () -> Data? in
+            let payload = try await thumbnailLoadGate.withPermit {
                 try Task.checkCancellation()
-                return try await service.loadOriginalAspectThumbnailIfCached(assetID: assetID)
+                return try await service.loadOriginalAspectThumbnailPayloadIfCached(
+                    assetID: assetID,
+                    contentRevision: contentRevision
+                )
             }
-            guard loadEpoch == thumbnailLoadEpoch else {
-                return .cancelled
+            guard !Task.isCancelled, loadEpoch == thumbnailLoadEpoch else { return .cancelled }
+            if let payload {
+                guard contentRevision == nil || payload.contentRevision == contentRevision,
+                      !thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: payload.contentRevision)
+                else { return .cancelled }
+                return .loaded(payload.data)
             }
-            if let data {
-                return .loaded(data)
-            }
+        } catch where Task.isCancelled || loadEpoch != thumbnailLoadEpoch
+            || thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: contentRevision)
+        {
+            return .cancelled
         } catch is CancellationError {
+            return .cancelled
+        } catch DerivedImageError.derivedSourceChanged where contentRevision != nil {
             return .cancelled
         } catch {
             // The original-aspect cache is auxiliary. Any miss or read failure
             // keeps the primary square thumbnail available.
         }
-        return await loadThumbnailResult(assetID: assetID)
+        return await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision)
     }
 
     /// Retries transient thumbnail failures while the requesting SwiftUI task remains active.
@@ -7596,11 +7646,12 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func loadThumbnailResultWithRetry(
         assetID: UUID,
+        contentRevision: Int? = nil,
         aspectMode: LibraryThumbnailAspectMode,
         maxAttempts: Int = 8
     ) async -> AssetThumbnailLoadResult {
         if aspectMode == .square,
-           let cached = cachedThumbnailData(for: assetID)
+           let cached = cachedThumbnailData(for: assetID, contentRevision: contentRevision)
         {
             return .loaded(cached)
         }
@@ -7612,9 +7663,9 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             let result: AssetThumbnailLoadResult = switch aspectMode {
             case .square:
-                await loadThumbnailResult(assetID: assetID)
+                await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision)
             case .original:
-                await loadOriginalAspectThumbnailResult(assetID: assetID)
+                await loadOriginalAspectThumbnailResult(assetID: assetID, contentRevision: contentRevision)
             }
             switch result {
             case .loaded, .cloudOnly, .unavailable, .cancelled:
@@ -7681,25 +7732,24 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    func warmGridThumbnail(for assetID: UUID) async {
-        guard cachedThumbnailData(for: assetID) == nil else { return }
-        if case let .loaded(data) = await loadThumbnailResultWithRetry(assetID: assetID) {
-            rememberThumbnailData(data, for: assetID)
-        }
+    func warmGridThumbnail(for assetID: UUID, contentRevision: Int? = nil) async {
+        _ = await loadThumbnailResultWithRetry(assetID: assetID, contentRevision: contentRevision, aspectMode: .square)
     }
 
-    func previewData(assetID: UUID) async -> Data? {
+    func previewData(assetID: UUID, contentRevision: Int? = nil) async -> Data? {
         do {
-            let data = try await service.loadPreview(assetID: assetID)
+            let payload = try await service.loadPreviewPayload(assetID: assetID, contentRevision: contentRevision)
+            guard !Task.isCancelled, contentRevision == nil || contentRevision == payload.contentRevision
+            else { return nil }
             if primarySelectedAssetID == assetID,
                cloudPreviewState.assetID == assetID
             {
                 cloudPreviewState = .hidden
             }
             Task { [weak self] in
-                await self?.warmGridThumbnail(for: assetID)
+                await self?.warmGridThumbnail(for: assetID, contentRevision: payload.contentRevision)
             }
-            return data
+            return payload.data
         } catch PhotosLibraryError.cloudOnly {
             if primarySelectedAssetID == assetID {
                 cloudPreviewState = .available(assetID: assetID)
@@ -18373,18 +18423,20 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
         let aspectMode = state.aspectMode
         if let cachedImage = model.cachedThumbnailImage(
             for: item.assetID,
+            contentRevision: item.contentRevision,
             aspectMode: aspectMode
         ) {
             image = cachedImage
             return
         }
         if aspectMode == .square,
-           let cached = model.cachedThumbnailData(for: item.assetID),
+           let cached = model.cachedThumbnailData(for: item.assetID, contentRevision: item.contentRevision),
            let cachedImage = LibraryGridThumbnailImageFactory.image(from: cached)
         {
             model.rememberThumbnailImage(
                 cachedImage,
                 for: item.assetID,
+                contentRevision: item.contentRevision,
                 aspectMode: aspectMode
             )
             image = cachedImage
@@ -18395,17 +18447,16 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
         while !Task.isCancelled {
             switch await model.loadThumbnailResultWithRetry(
                 assetID: item.assetID,
+                contentRevision: item.contentRevision,
                 aspectMode: aspectMode
             ) {
             case let .loaded(data):
                 guard !Task.isCancelled else { return }
                 if let decoded = LibraryGridThumbnailImageFactory.image(from: data) {
-                    if aspectMode == .square {
-                        model.rememberThumbnailData(data, for: item.assetID)
-                    }
                     model.rememberThumbnailImage(
                         decoded,
                         for: item.assetID,
+                        contentRevision: item.contentRevision,
                         aspectMode: aspectMode
                     )
                     image = decoded
@@ -18447,6 +18498,8 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
     private var thumbnailLoadID: AssetThumbnailLoadID {
         return AssetThumbnailLoadID(
             assetID: item.assetID,
+            contentRevision: item.contentRevision,
+            availability: item.availability,
             usesDownloadedCloudPreview: state.usesDownloadedCloudPreview,
             cacheVersion: state.cacheVersion,
             aspectMode: state.aspectMode,
@@ -18546,6 +18599,8 @@ enum VideoDurationText {
 
 private struct AssetThumbnailLoadID: Hashable {
     let assetID: UUID
+    let contentRevision: Int
+    let availability: AssetAvailability
     let usesDownloadedCloudPreview: Bool
     let cacheVersion: Int
     let aspectMode: LibraryThumbnailAspectMode

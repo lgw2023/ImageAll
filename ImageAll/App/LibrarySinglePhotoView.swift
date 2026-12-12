@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
 
+struct LibraryImageTaskID: Hashable {
+    let assetID: UUID
+    let contentRevision: Int
+    var availability: AssetAvailability? = nil
+}
+
 struct SinglePhotoReviewView: View {
     let item: ReviewQueueItemProjection
     @ObservedObject var model: LibraryWorkspaceModel
@@ -38,10 +44,14 @@ struct SinglePhotoReviewView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("singlePhotoView")
         .accessibilityLabel(item.fileName ?? model.selectedMediaKind.displayName)
-        .task(id: item.assetID) {
+        .task(id: LibraryImageTaskID(
+            assetID: item.assetID,
+            contentRevision: item.contentRevision,
+            availability: item.availability
+        )) {
             image = nil
             guard model.selectedMediaKind == .image, item.availability == .available,
-                  let data = await model.previewData(assetID: item.assetID)
+                  let data = await model.previewData(assetID: item.assetID, contentRevision: item.contentRevision)
             else { return }
             guard !Task.isCancelled else { return }
             image = NSImage(data: data)
@@ -81,10 +91,14 @@ struct SinglePhotoView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("singlePhotoView")
         .accessibilityLabel(item.fileName ?? item.mediaKind.displayName)
-        .task(id: item.assetID) {
+        .task(id: LibraryImageTaskID(
+            assetID: item.assetID,
+            contentRevision: item.contentRevision,
+            availability: item.availability
+        )) {
             image = nil
             guard item.mediaKind == .image, item.availability == .available,
-                  let data = await model.previewData(assetID: item.assetID)
+                  let data = await model.previewData(assetID: item.assetID, contentRevision: item.contentRevision)
             else {
                 return
             }

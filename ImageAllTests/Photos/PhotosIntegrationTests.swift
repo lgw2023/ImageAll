@@ -2971,7 +2971,7 @@ final class PhotosIntegrationTests: XCTestCase {
     }
 
     func testCancelledInFlightGenerationCannotFinishAReplacementRequest() async throws {
-        let coordinator = LibraryAssetImageInFlightCoordinator()
+        let coordinator = LibraryAssetImageInFlightCoordinator<Data>()
         let probe = RestartableInFlightProbe()
         let assetID = UUID()
         let oldPayload = Data("old".utf8)

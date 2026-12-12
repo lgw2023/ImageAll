@@ -1671,10 +1671,13 @@ private struct WorldMapPhotoThumbnail: View {
                 .strokeBorder(Color.white.opacity(0.72))
         }
         .contentShape(RoundedRectangle(cornerRadius: 11))
-        .task(id: asset.assetID) {
-            defer { loadFinished = true }
-            guard let data = await model.thumbnailData(assetID: asset.assetID) else { return }
-            image = NSImage(data: data)
+        .task(id: LibraryImageTaskID(assetID: asset.assetID, contentRevision: asset.contentRevision)) {
+            image = nil
+            loadFinished = false
+            let data = await model.thumbnailData(assetID: asset.assetID, contentRevision: asset.contentRevision)
+            guard !Task.isCancelled else { return }
+            loadFinished = true
+            image = data.flatMap(NSImage.init(data:))
         }
     }
 }
@@ -1739,12 +1742,17 @@ private struct WorldMapPhotoPreview: View {
             }
         }
         .frame(minWidth: 720, minHeight: 520)
-        .task(id: asset.assetID) {
+        .task(id: LibraryImageTaskID(assetID: asset.assetID, contentRevision: asset.contentRevision)) {
+            image = nil
+            loadFinished = false
             await model.ensureFavoriteStatesLoaded(assetIDs: [asset.assetID])
-            defer { loadFinished = true }
-            guard asset.mediaKind == .image,
-                  let data = await model.previewData(assetID: asset.assetID) else { return }
-            image = NSImage(data: data)
+            guard !Task.isCancelled else { return }
+            if asset.mediaKind == .image {
+                let data = await model.previewData(assetID: asset.assetID, contentRevision: asset.contentRevision)
+                guard !Task.isCancelled else { return }
+                image = data.flatMap(NSImage.init(data:))
+            }
+            loadFinished = true
         }
     }
 }

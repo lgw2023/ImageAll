@@ -948,6 +948,21 @@ extension DerivedImageContractTests {
         XCTAssertEqual(row?["pixel_width"] as Int?, 512)
         XCTAssertEqual(row?["pixel_height"] as Int?, 512)
         XCTAssertEqual(row?["source_kind"] as String?, SourceKind.photos.rawValue)
+
+        XCTAssertEqual(try service.loadPhotoThumbnail(assetID: env.assetID, contentRevision: 1), stored)
+        try await env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = 2 WHERE id = ?",
+                           arguments: [env.assetID.uuidString.lowercased()])
+        }
+        XCTAssertNil(try service.loadPhotoThumbnail(assetID: env.assetID, contentRevision: 1))
+        do {
+            _ = try await service.storePhotoThumbnail(
+                assetID: env.assetID, sourceBytes: sourceBytes, contentRevision: 1
+            )
+            XCTFail("the earlier PhotoKit response must not publish for revision 2")
+        } catch DerivedImageError.derivedSourceChanged {
+            XCTAssertNil(try service.loadPhotoThumbnail(assetID: env.assetID, contentRevision: 2))
+        }
     }
 
     func testRecycledPhotosThumbnailSurvivesCatalogRevisionAdvance() async throws {

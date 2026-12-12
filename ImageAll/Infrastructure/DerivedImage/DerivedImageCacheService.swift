@@ -678,20 +678,33 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
     }
 
     func loadDownloadedPreview(assetID: UUID) throws -> Data? {
-        try loadCachedPhotoImage(assetID: assetID, variant: .preview)
+        try loadDownloadedPreview(assetID: assetID, contentRevision: nil)
+    }
+
+    func loadDownloadedPreview(assetID: UUID, contentRevision: Int?) throws -> Data? {
+        try loadCachedPhotoImage(assetID: assetID, variant: .preview, contentRevision: contentRevision)
     }
 
     func loadPhotoThumbnail(assetID: UUID) throws -> Data? {
-        try loadCachedPhotoImage(assetID: assetID, variant: .gridRegular)
+        try loadPhotoThumbnail(assetID: assetID, contentRevision: nil)
+    }
+
+    func loadPhotoThumbnail(assetID: UUID, contentRevision: Int?) throws -> Data? {
+        try loadCachedPhotoImage(assetID: assetID, variant: .gridRegular, contentRevision: contentRevision)
     }
 
     func loadPhotoOriginalAspectThumbnail(assetID: UUID) throws -> Data? {
-        try loadCachedPhotoImage(assetID: assetID, variant: .gridOriginal)
+        try loadPhotoOriginalAspectThumbnail(assetID: assetID, contentRevision: nil)
+    }
+
+    func loadPhotoOriginalAspectThumbnail(assetID: UUID, contentRevision: Int?) throws -> Data? {
+        try loadCachedPhotoImage(assetID: assetID, variant: .gridOriginal, contentRevision: contentRevision)
     }
 
     private func loadCachedPhotoImage(
         assetID: UUID,
-        variant: DerivedImageVariant
+        variant: DerivedImageVariant,
+        contentRevision: Int?
     ) throws -> Data? {
         operationGate.beginSynchronousAccess()
         defer { operationGate.endAccess() }
@@ -704,16 +717,16 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
                 return nil
             }
             var entry = snapshot.entry
-            if entry == nil {
+            if entry == nil, contentRevision == nil {
                 entry = try repository.fetchLatestRecycledPhotosEntry(
                     assetID: assetID,
                     representationVersion: DerivedImageRepresentationVersion.production,
                     variant: variant
                 )
             }
-            guard let entry else {
-                return nil
-            }
+            guard let entry,
+                  contentRevision == nil || entry.contentRevision == contentRevision
+            else { return nil }
             let session = try store.ensureLayout()
             defer { session.closeHandles() }
             switch try validateHit(entry: entry, session: session) {
@@ -738,27 +751,54 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
     }
 
     func storeDownloadedPreview(assetID: UUID, sourceBytes: Data) async throws -> Data {
+        try await storeDownloadedPreview(assetID: assetID, sourceBytes: sourceBytes, contentRevision: nil)
+    }
+
+    func storeDownloadedPreview(
+        assetID: UUID,
+        sourceBytes: Data,
+        contentRevision: Int?
+    ) async throws -> Data {
         try await storePhotoImage(
             assetID: assetID,
             sourceBytes: sourceBytes,
+            contentRevision: contentRevision,
             variant: .preview,
             usesDownloadedPreviewQuota: true
         )
     }
 
     func storePhotoThumbnail(assetID: UUID, sourceBytes: Data) async throws -> Data {
+        try await storePhotoThumbnail(assetID: assetID, sourceBytes: sourceBytes, contentRevision: nil)
+    }
+
+    func storePhotoThumbnail(
+        assetID: UUID,
+        sourceBytes: Data,
+        contentRevision: Int?
+    ) async throws -> Data {
         try await storePhotoImage(
             assetID: assetID,
             sourceBytes: sourceBytes,
+            contentRevision: contentRevision,
             variant: .gridRegular,
             usesDownloadedPreviewQuota: false
         )
     }
 
     func storePhotoOriginalAspectThumbnail(assetID: UUID, sourceBytes: Data) async throws -> Data {
+        try await storePhotoOriginalAspectThumbnail(assetID: assetID, sourceBytes: sourceBytes, contentRevision: nil)
+    }
+
+    func storePhotoOriginalAspectThumbnail(
+        assetID: UUID,
+        sourceBytes: Data,
+        contentRevision: Int?
+    ) async throws -> Data {
         try await storePhotoImage(
             assetID: assetID,
             sourceBytes: sourceBytes,
+            contentRevision: contentRevision,
             variant: .gridOriginal,
             usesDownloadedPreviewQuota: false
         )
@@ -767,6 +807,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
     private func storePhotoImage(
         assetID: UUID,
         sourceBytes: Data,
+        contentRevision: Int?,
         variant: DerivedImageVariant,
         usesDownloadedPreviewQuota: Bool
     ) async throws -> Data {
@@ -780,6 +821,9 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             }
             guard lookup.isEligibleForDownloadedPreview else {
                 throw DerivedImageError.derivedAssetIneligible
+            }
+            if let contentRevision, lookup.contentRevision != contentRevision {
+                throw DerivedImageError.derivedSourceChanged
             }
             return try await storePhotoImageInternal(
                 sourceBytes: sourceBytes,

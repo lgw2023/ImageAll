@@ -72,6 +72,7 @@ final class IdleThumbnailPrewarmTests: XCTestCase {
         cache.store(
             image,
             assetID: assetID,
+            contentRevision: 3,
             cacheVersion: 3,
             aspectMode: .square,
             originalAspectGeneration: 0
@@ -80,6 +81,7 @@ final class IdleThumbnailPrewarmTests: XCTestCase {
         XCTAssertTrue(
             cache.image(
                 assetID: assetID,
+                contentRevision: 3,
                 cacheVersion: 3,
                 aspectMode: .square,
                 originalAspectGeneration: 0
@@ -88,6 +90,7 @@ final class IdleThumbnailPrewarmTests: XCTestCase {
         XCTAssertNil(
             cache.image(
                 assetID: assetID,
+                contentRevision: 3,
                 cacheVersion: 4,
                 aspectMode: .square,
                 originalAspectGeneration: 0
@@ -96,15 +99,25 @@ final class IdleThumbnailPrewarmTests: XCTestCase {
         XCTAssertNil(
             cache.image(
                 assetID: assetID,
+                contentRevision: 3,
                 cacheVersion: 3,
                 aspectMode: .original,
+                originalAspectGeneration: 0
+            )
+        )
+        XCTAssertNil(
+            cache.image(
+                assetID: assetID,
+                contentRevision: 4,
+                cacheVersion: 3,
+                aspectMode: .square,
                 originalAspectGeneration: 0
             )
         )
         XCTAssertEqual(storage.totalCostLimit, 64 * 1_024 * 1_024)
         XCTAssertEqual(storage.lastCost, 64 * 64 * 4)
         cache.removeAll()
-        XCTAssertNil(cache.image(assetID: assetID, cacheVersion: 3, aspectMode: .square, originalAspectGeneration: 0))
+        XCTAssertNil(cache.image(assetID: assetID, contentRevision: 3, cacheVersion: 3, aspectMode: .square, originalAspectGeneration: 0))
     }
 
     func testThumbnailMemoryCacheKeepsRecentlyReadEntry() {

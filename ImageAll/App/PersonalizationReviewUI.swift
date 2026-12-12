@@ -2621,6 +2621,8 @@ private extension ReviewQueueSuggestionOrigin {
 
 private struct ReviewThumbnailLoadID: Hashable {
     let assetID: UUID
+    let contentRevision: Int
+    let availability: AssetAvailability
     let cacheVersion: Int
     let aspectMode: LibraryThumbnailAspectMode
     let originalAspectCacheGeneration: Int
@@ -2754,6 +2756,8 @@ private struct ReviewThumbnailView: View, @MainActor Equatable {
         .onHover { isHovered = $0 }
         .task(id: ReviewThumbnailLoadID(
             assetID: item.assetID,
+            contentRevision: item.contentRevision,
+            availability: item.availability,
             cacheVersion: state.cacheVersion,
             aspectMode: state.aspectMode,
             originalAspectCacheGeneration: state.originalAspectGeneration,
@@ -2773,18 +2777,20 @@ private struct ReviewThumbnailView: View, @MainActor Equatable {
         let aspectMode = state.aspectMode
         if let cachedImage = model.cachedThumbnailImage(
             for: item.assetID,
+            contentRevision: item.contentRevision,
             aspectMode: aspectMode
         ) {
             image = cachedImage
             return
         }
         if aspectMode == .square,
-           let cached = model.cachedThumbnailData(for: item.assetID),
+           let cached = model.cachedThumbnailData(for: item.assetID, contentRevision: item.contentRevision),
            let cachedImage = LibraryGridThumbnailImageFactory.image(from: cached)
         {
             model.rememberThumbnailImage(
                 cachedImage,
                 for: item.assetID,
+                contentRevision: item.contentRevision,
                 aspectMode: aspectMode
             )
             image = cachedImage
@@ -2795,17 +2801,16 @@ private struct ReviewThumbnailView: View, @MainActor Equatable {
         while !Task.isCancelled {
             switch await model.loadThumbnailResultWithRetry(
                 assetID: item.assetID,
+                contentRevision: item.contentRevision,
                 aspectMode: aspectMode
             ) {
             case let .loaded(data):
                 guard !Task.isCancelled else { return }
                 if let decoded = LibraryGridThumbnailImageFactory.image(from: data) {
-                    if aspectMode == .square {
-                        model.rememberThumbnailData(data, for: item.assetID)
-                    }
                     model.rememberThumbnailImage(
                         decoded,
                         for: item.assetID,
+                        contentRevision: item.contentRevision,
                         aspectMode: aspectMode
                     )
                     image = decoded

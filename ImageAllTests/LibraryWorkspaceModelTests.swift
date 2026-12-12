@@ -2506,6 +2506,52 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(service.restoreDefaultSourceAuthorizationsCallCount, 1)
     }
 
+    func testThumbnailLoadRetainsNewRevisionWhenOlderRequestReturnsLast() async {
+        let sourceID = UUID()
+        let asset = Self.makeAsset(sourceID: sourceID)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset],
+            startsConnected: true
+        )
+        let (oldLoad, releaseOldLoad) = AsyncStream<Void>.makeStream()
+        service.thumbnailLoadOverride = { call in
+            if call == 1 {
+                for await _ in oldLoad { break }
+                return Data([1])
+            }
+            return Data([2])
+        }
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        let oldRequest = Task {
+            await model.loadThumbnailResult(assetID: asset.assetID, contentRevision: 1)
+        }
+        func waitForLoadCount(_ count: Int) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while service.thumbnailLoadCallCount < count {
+                if ContinuousClock.now >= deadline { return false }
+                await Task.yield()
+            }
+            return true
+        }
+
+        let startedOldLoad = await waitForLoadCount(1)
+        XCTAssertTrue(startedOldLoad)
+        let newRequest = Task {
+            await model.loadThumbnailResultWithRetry(assetID: asset.assetID, contentRevision: 2, aspectMode: .original)
+        }
+        let startedNewLoad = await waitForLoadCount(2)
+        XCTAssertTrue(startedNewLoad, "a new revision must start independently of the suspended old revision")
+        if !startedNewLoad { releaseOldLoad.finish() }
+        let newResult = await newRequest.value
+        XCTAssertEqual(newResult, .loaded(Data([2])))
+        releaseOldLoad.finish()
+        let oldResult = await oldRequest.value
+        XCTAssertEqual(oldResult, .cancelled)
+        XCTAssertEqual(model.cachedThumbnailData(for: asset.assetID, contentRevision: 2), Data([2]))
+        XCTAssertNil(model.cachedThumbnailData(for: asset.assetID, contentRevision: 1))
+    }
+
     func testCachedThumbnailSurvivesSoftFirstPageRefresh() async {
         let sourceID = UUID()
         let asset = Self.makeAsset(sourceID: sourceID, fileName: "cached-thumb.jpg")
@@ -18692,6 +18738,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     private var storedSelectionAggregateCallCount = 0
     private var storedCloudPreviewDownloadCallCount = 0
     private var storedCloudPreviewCancellationCount = 0
+    var thumbnailLoadOverride: (@Sendable (Int) async -> Data)?
     private var storedThumbnailLoadCallCount = 0
     private var storedFavoriteStateFetchCallCount = 0
     private var storedActiveFavoriteStateFetches = 0
@@ -19696,6 +19743,22 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         .zero
     }
 
+    func loadThumbnailPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await LibraryImagePayload(data: loadThumbnail(assetID: assetID), contentRevision: contentRevision)
+    }
+
+    func loadOriginalAspectThumbnailPayloadIfCached(
+        assetID: UUID,
+        contentRevision: Int?
+    ) async throws -> LibraryImagePayload? {
+        guard let data = try await loadOriginalAspectThumbnailIfCached(assetID: assetID) else { return nil }
+        return LibraryImagePayload(data: data, contentRevision: contentRevision)
+    }
+
+    func loadPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await LibraryImagePayload(data: loadPreview(assetID: assetID), contentRevision: contentRevision)
+    }
+
     func loadThumbnail(assetID: UUID) async throws -> Data {
         if let fixture = sourceImportFixture { return try await fixture.images.loadOrGenerate(.init(assetID: assetID, variant: .gridRegular)).encodedBytes }
         let callCount = lock.withLock { () -> Int in
@@ -19709,6 +19772,9 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         }
         defer {
             lock.withLock { storedActiveThumbnailLoads -= 1 }
+        }
+        if let thumbnailLoadOverride {
+            return await thumbnailLoadOverride(callCount)
         }
         if thumbnailLoadDelayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: thumbnailLoadDelayNanoseconds)

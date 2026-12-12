@@ -3377,6 +3377,24 @@ struct ProductionLibraryWorkspaceService:
         try await assetImages.load(assetID: assetID, variant: .grid)
     }
 
+    func loadThumbnailPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await assetImages.loadPayload(assetID: assetID, variant: .grid, contentRevision: contentRevision)
+    }
+
+    func loadOriginalAspectThumbnailPayloadIfCached(
+        assetID: UUID,
+        contentRevision: Int?
+    ) async throws -> LibraryImagePayload? {
+        try await assetImages.loadOriginalAspectThumbnailPayloadIfCached(
+            assetID: assetID,
+            contentRevision: contentRevision
+        )
+    }
+
+    func loadPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await assetImages.loadPayload(assetID: assetID, variant: .preview, contentRevision: contentRevision)
+    }
+
     func loadThumbnailIfCached(assetID: UUID) async throws -> Data? {
         try await assetImages.loadThumbnailIfCached(assetID: assetID)
     }

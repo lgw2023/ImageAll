@@ -449,6 +449,11 @@ enum LibraryInspectorTagDecisionState: Equatable, Sendable {
     }
 }
 
+struct LibraryImagePayload: Sendable {
+    let data: Data
+    let contentRevision: Int?
+}
+
 protocol LibraryWorkspacePort: Sendable {
     func startCatalogSourceMonitoring(onChange: @escaping @Sendable () -> Void) throws
     func stopCatalogSourceMonitoring()
@@ -538,6 +543,12 @@ protocol LibraryWorkspacePort: Sendable {
     func setFavorite(assetIDs: [UUID], isFavorite: Bool) throws -> FavoriteMutationSummary
     func retryPendingFavoriteSync(sourceIDs: Set<UUID>?) throws -> FavoriteMutationSummary
     func loadThumbnail(assetID: UUID) async throws -> Data
+    func loadThumbnailPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload
+    func loadOriginalAspectThumbnailPayloadIfCached(
+        assetID: UUID,
+        contentRevision: Int?
+    ) async throws -> LibraryImagePayload?
+    func loadPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload
     /// Reads only an existing square thumbnail. It must not decode the source,
     /// request PhotoKit pixels, download from iCloud, or create a new cache entry.
     func loadThumbnailIfCached(assetID: UUID) async throws -> Data?
