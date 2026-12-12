@@ -281,27 +281,35 @@ struct GRDBDerivedImageCacheRepository: Sendable {
 
     func registeredUsage() throws -> DerivedImageCacheUsage {
         try database.pool.read { db in
-            let cursor = try Int64.fetchCursor(
+            // Sum each 16-bit remainder separately from the upper bits so
+            // valid UInt64 totals can exceed SQLite's signed SUM range.
+            guard let usage = try Row.fetchOne(
                 db,
-                sql: "SELECT byte_size FROM derived_image_cache_entry ORDER BY id"
-            )
-            var entryCount = 0
-            var registeredBytes: UInt64 = 0
-            while let byteSize = try cursor.next() {
-                guard byteSize >= 0,
-                      entryCount < Int.max,
-                      let next = DerivedImageQuotaPolicy.adding(
-                          registeredBytes,
-                          UInt64(byteSize)
-                      )
-                else {
-                    throw DerivedImageError.derivedCachePersistenceFailed
-                }
-                entryCount += 1
-                registeredBytes = next
+                sql: """
+                SELECT COUNT(*) AS entry_count,
+                       COALESCE(MIN(byte_size), 0) AS minimum_size,
+                       COALESCE(SUM(byte_size >> 16), 0) AS upper_sum,
+                       COALESCE(SUM(byte_size & 65535), 0) AS remainder_sum
+                FROM derived_image_cache_entry
+                """
+            ) else {
+                throw DerivedImageError.derivedCachePersistenceFailed
             }
+            let minimumSize: Int64 = usage["minimum_size"]
+            let upperSum: Int64 = usage["upper_sum"]
+            let remainderSum: Int64 = usage["remainder_sum"]
+            guard minimumSize >= 0, upperSum >= 0, remainderSum >= 0,
+                  UInt64(upperSum) <= UInt64.max >> 16,
+                  let registeredBytes = DerivedImageQuotaPolicy.adding(
+                      UInt64(upperSum) << 16,
+                      UInt64(remainderSum)
+                  )
+            else {
+                throw DerivedImageError.derivedCachePersistenceFailed
+            }
+
             return DerivedImageCacheUsage(
-                entryCount: entryCount,
+                entryCount: usage["entry_count"],
                 registeredBytes: registeredBytes
             )
         }

@@ -276,6 +276,27 @@ final class DerivedImageContractTests: XCTestCase {
         XCTAssertEqual(usage, DerivedImageCacheUsage(entryCount: 4, registeredBytes: 1_000))
     }
 
+    func testRegisteredCacheUsagePreservesUnsignedTotalAndRejectsOverflow() async throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "cache-usage-overflow")
+        defer { env.cleanup() }
+        _ = try env.seedAvailableAsset()
+        let (service, _) = env.makeService()
+        XCTAssertEqual(try service.cacheUsage(), .zero)
+
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .gridSmall, byteSize: Int64.max)
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .gridRegular, byteSize: Int64.max)
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .gridOriginal, byteSize: 1)
+        XCTAssertEqual(
+            try service.cacheUsage(),
+            DerivedImageCacheUsage(entryCount: 3, registeredBytes: UInt64.max)
+        )
+
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .preview, byteSize: 1)
+        XCTAssertThrowsError(try service.cacheUsage()) { error in
+            XCTAssertEqual(error as? DerivedImageError, .derivedCachePersistenceFailed)
+        }
+    }
+
     func testClearInvalidatesPreviewCacheAndPreservesCatalogFacts() async throws {
         let env = try DerivedImageTestSupport.TempEnvironment(label: "cache-clear")
         defer { env.cleanup() }
