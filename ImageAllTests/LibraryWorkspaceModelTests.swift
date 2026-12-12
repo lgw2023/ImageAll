@@ -2846,6 +2846,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
     func testCloudPreviewDownloadCanBeCancelledWithoutChangingSelection() async {
         let sourceID = UUID()
         let asset = Self.makeAsset(sourceID: sourceID, fileName: "cancel-cloud.jpg")
+        let progressGate = AsyncStream<Void>.makeStream()
+        defer { progressGate.continuation.finish() }
         let service = FakeLibraryWorkspaceService(
             connectedSource: LibrarySourceSummary(
                 id: sourceID,
@@ -2858,7 +2860,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             startsConnected: true,
             previewError: .cloudOnly,
             cloudPreviewData: Data("should-not-publish".utf8),
-            cloudPreviewProgress: [0.2, 0.6, 1.0]
+            cloudPreviewProgress: [0.2, 0.6, 1.0],
+            cloudPreviewProgressGate: progressGate.stream
         )
         let model = LibraryWorkspaceModel(service: service)
         await model.start()
@@ -2872,8 +2875,9 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         )
         model.cancelCloudPreviewDownload(assetID: asset.assetID)
         await waitForCloudPreviewState(.available(assetID: asset.assetID), model: model)
-        for _ in 0 ..< 10_000 where service.cloudPreviewCancellationCount == 0 {
-            await Task.yield()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while service.cloudPreviewCancellationCount == 0, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
         }
 
         XCTAssertEqual(model.primarySelectedAssetID, asset.assetID)
@@ -18541,6 +18545,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     private let thumbnailCancelOnCall: Int?
     private let cloudPreviewData: Data
     private let cloudPreviewProgress: [Double]
+    private let cloudPreviewProgressGate: AsyncStream<Void>?
     private let cloudPreviewFailureCount: Int
     private var storedRemainingThumbnailFailures: Int
     private var storedThumbnailCancelConsumed = false
@@ -18643,6 +18648,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         thumbnailLoadDelayNanoseconds: UInt64 = 0,
         cloudPreviewData: Data = Data(),
         cloudPreviewProgress: [Double] = [],
+        cloudPreviewProgressGate: AsyncStream<Void>? = nil,
         cloudPreviewFailureCount: Int = 0,
         exportParentURL: URL? = nil,
         portableExportResult: PortableCatalogExportResult? = nil,
@@ -18699,6 +18705,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         storedRemainingThumbnailFailures = thumbnailFailureCount
         self.cloudPreviewData = cloudPreviewData
         self.cloudPreviewProgress = cloudPreviewProgress
+        self.cloudPreviewProgressGate = cloudPreviewProgressGate
         self.cloudPreviewFailureCount = cloudPreviewFailureCount
         self.exportParentURL = exportParentURL
         self.portableExportResult = portableExportResult
@@ -19648,6 +19655,10 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
             for progress in cloudPreviewProgress {
                 try Task.checkCancellation()
                 onProgress(progress)
+                if let cloudPreviewProgressGate {
+                    var gate = cloudPreviewProgressGate.makeAsyncIterator()
+                    _ = await gate.next()
+                }
                 for _ in 0 ..< 100 {
                     try Task.checkCancellation()
                     await Task.yield()
