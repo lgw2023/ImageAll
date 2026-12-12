@@ -16997,6 +16997,48 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         XCTAssertEqual(Set(page.items.map(\.assetID)), Set([eastAssetID, westAssetID]))
     }
 
+    func testMapCoordinateProbesPreserveLateViewportMatchesAndRoundedBucketEdges() throws {
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let sourceID = UUID()
+        let roundedIntoBucket = UUID()
+        let outsideBucket = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            for index in 0..<128 {
+                let assetID = UUID()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: index)
+                try Self.seedLocation(db, assetID: assetID, latitude: -0.00001, longitude: -1, sourceKind: "embeddedGPS")
+            }
+            try Self.seedAsset(db, id: roundedIntoBucket, sourceID: sourceID, index: 128)
+            try Self.seedLocation(
+                db, assetID: roundedIntoBucket, latitude: -Double.ulpOfOne,
+                longitude: -Double.ulpOfOne, sourceKind: "embeddedGPS"
+            )
+            try Self.seedAsset(db, id: outsideBucket, sourceID: sourceID, index: 129)
+            try Self.seedLocation(db, assetID: outsideBucket, latitude: 0, longitude: -1e-10, sourceKind: "embeddedGPS")
+            for index in 130..<2_048 {
+                try Self.seedAsset(db, id: UUID(), sourceID: sourceID, index: index)
+            }
+        }
+
+        let repository = GRDBWorldMapCatalogRepository(database: database)
+        let empty = try repository.fetchSnapshot(query: WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 1, south: -0.000001, east: 2, north: 0.001)
+        ))
+        XCTAssertTrue(empty.clusters.isEmpty)
+        XCTAssertEqual(empty.locatedPhotoCount, 130)
+
+        let visible = try repository.fetchSnapshot(query: WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: -0.000001, south: -0.00002, east: 0.000001, north: 0.001)
+        ))
+        XCTAssertEqual(visible.clusters.reduce(0) { $0 + $1.photoCount }, 2)
+        let selection = try repository.fetchSelection(query: WorldMapCatalogSelectionQuery(
+            cellDegrees: 0.002, longitudeBucket: 90_000, latitudeBucket: 45_000
+        ))
+        XCTAssertEqual(selection.totalPhotoCount, 1)
+        XCTAssertEqual(selection.assets.map(\.assetID), [roundedIntoBucket])
+    }
+
     private static func seedSource(_ db: Database, id: UUID) throws {
         try db.execute(
             sql: """

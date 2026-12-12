@@ -221,6 +221,15 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         let scope: WorldMapMediaScope
         let eligible: Int
         let located: Int
+
+        func snapshot(clusters: [WorldMapCatalogCluster]) -> WorldMapCatalogSnapshot {
+            WorldMapCatalogSnapshot(
+                clusters: clusters,
+                eligiblePhotoCount: eligible,
+                locatedPhotoCount: located,
+                unlocatedPhotoCount: max(0, eligible - located)
+            )
+        }
     }
 
     func fetchSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
@@ -249,6 +258,9 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                     """
                 ) ?? 0
                 return MediaTotals(scope: scope, eligible: eligible, located: located)
+            }
+            if let bounds = normalized.bounds, try !Self.viewportMayContainLocations(bounds, db: db) {
+                return totals.snapshot(clusters: [])
             }
 
             var arguments = StatementArguments([
@@ -336,12 +348,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                     )
                 )
             }
-            return WorldMapCatalogSnapshot(
-                clusters: clusters,
-                eligiblePhotoCount: totals.eligible,
-                locatedPhotoCount: totals.located,
-                unlocatedPhotoCount: max(0, totals.eligible - totals.located)
-            )
+            return totals.snapshot(clusters: clusters)
         }
     }
 
@@ -352,6 +359,11 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         let normalizedBounds = try NormalizedWorldMapCatalogQuery(
             WorldMapCatalogQuery(bounds: query.bounds)
         ).bounds
+        let bucketLatitude = Self.coordinateRange(bucket: query.latitudeBucket, degrees: query.cellDegrees, offset: 90)
+        let south = max(bucketLatitude.lowerBound, normalizedBounds?.south ?? -90)
+        let north = min(bucketLatitude.upperBound, normalizedBounds?.north ?? 90)
+        guard south <= north else { return .empty }
+        let longitude = Self.coordinateRange(bucket: query.longitudeBucket, degrees: query.cellDegrees, offset: 180)
         return try database.pool.read { db in
             var bucketArguments: StatementArguments = [
                 query.cellDegrees,
@@ -363,35 +375,45 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 bounds: normalizedBounds,
                 arguments: &bucketArguments
             )
-            let totalPhotoCount = try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                JOIN asset_location AS location ON location.asset_id = asset.id
-                WHERE \(Self.eligibleMediaWhereSQL(scope: query.effectiveMediaScope))
+            let scope = query.effectiveMediaScope
+            let useCoordinateIndex = try Self.selectionCanUseCoordinateIndex(
+                latitude: south ... north, longitude: longitude, scope: scope, db: db
+            )
+            var coordinateSQL = ""
+            let sourceSQL: String
+            if useCoordinateIndex {
+                sourceSQL = """
+                    FROM asset_location AS location INDEXED BY asset_location_coordinate_idx
+                    CROSS JOIN asset ON asset.id = location.asset_id
+                    """
+                coordinateSQL = "AND location.latitude BETWEEN ? AND ? AND location.longitude BETWEEN ? AND ?"
+                bucketArguments += [south, north, longitude.lowerBound, longitude.upperBound]
+            } else {
+                sourceSQL = "FROM asset JOIN asset_location AS location ON location.asset_id = asset.id"
+            }
+            let selectionSQL = """
+                \(sourceSQL)
+                WHERE \(Self.eligibleMediaWhereSQL(scope: scope))
                   AND location.latitude IS NOT NULL
                   AND location.longitude IS NOT NULL
                   AND CAST((location.longitude + 180.0) / ? AS INTEGER) = ?
                   AND CAST((location.latitude + 90.0) / ? AS INTEGER) = ?
                   \(spatialWhereSQL)
-                """,
+                  \(coordinateSQL)
+                """
+            let totalPhotoCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) \(selectionSQL)",
                 arguments: bucketArguments
             ) ?? 0
+            guard totalPhotoCount > 0 else { return .empty }
             var assetArguments = bucketArguments
             assetArguments += [query.maximumAssets]
             let rows = try Row.fetchAll(
                 db,
                 sql: """
                 SELECT asset.id AS asset_id, asset.file_name AS file_name, asset.media_kind, asset.content_revision
-                FROM asset
-                JOIN asset_location AS location ON location.asset_id = asset.id
-                WHERE \(Self.eligibleMediaWhereSQL(scope: query.effectiveMediaScope))
-                  AND location.latitude IS NOT NULL
-                  AND location.longitude IS NOT NULL
-                  AND CAST((location.longitude + 180.0) / ? AS INTEGER) = ?
-                  AND CAST((location.latitude + 90.0) / ? AS INTEGER) = ?
-                  \(spatialWhereSQL)
+                \(selectionSQL)
                 ORDER BY
                     COALESCE(
                         asset.media_created_at_ms,
@@ -423,21 +445,96 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         }
     }
 
+    private static func coordinateRange(bucket: Int, degrees: Double, offset: Double) -> ClosedRange<Double> {
+        // Widen the index bounds for floating-point rounding. The original CAST
+        // expressions still enforce the exact bucket at both edges.
+        let margin = 1e-9
+        let lower = Double(bucket) * degrees - offset - margin
+        let upper = Double(bucket + 1) * degrees - offset + margin
+        return lower ... upper
+    }
+
+    private static func viewportMayContainLocations(
+        _ bounds: NormalizedWorldMapCatalogQuery.Bounds,
+        db: Database
+    ) throws -> Bool {
+        let limit = 128
+        var arguments = StatementArguments()
+        let longitudeWhereSQL = Self.longitudeWhereSQL(bounds: bounds, arguments: &arguments)
+        // A full probe cannot rule out coordinates beyond its last row.
+        arguments += [limit, bounds.south, bounds.north, limit]
+        return try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT COALESCE(MAX(CASE WHEN 1 = 1 \(longitudeWhereSQL) THEN 1 ELSE 0 END), 0)
+                OR COUNT(*) >= ?
+            FROM (
+                SELECT longitude
+                FROM asset_location INDEXED BY asset_location_coordinate_idx
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+                LIMIT ?
+            ) AS location
+            """,
+            arguments: arguments
+        ) ?? true
+    }
+
+    private static func selectionCanUseCoordinateIndex(
+        latitude: ClosedRange<Double>,
+        longitude: ClosedRange<Double>,
+        scope: WorldMapMediaScope,
+        db: Database
+    ) throws -> Bool {
+        guard latitude.lowerBound > -90 || latitude.upperBound < 90
+            || longitude.lowerBound > -180 || longitude.upperBound < 180 else { return false }
+        // A small media scope is cheaper to read through the asset index.
+        // Only probe the coordinate index once the media scope is large enough.
+        let mediaProbeOffset = 2_047
+        let latitudeScanLimit = 16_384
+        let bucketLimit = 512
+        return try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM asset
+                WHERE asset.locator_state = 'current'
+                  AND asset.availability = 'available'
+                  AND \(scope.assetPredicateSQL)
+                LIMIT 1 OFFSET ?
+            ) THEN (
+                SELECT COUNT(*) < ? AND COALESCE(SUM(longitude BETWEEN ? AND ?), 0) < ?
+                FROM (
+                    SELECT longitude
+                    FROM asset_location INDEXED BY asset_location_coordinate_idx
+                    WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+                    LIMIT ?
+                )
+            ) ELSE 0 END
+            """,
+            arguments: [mediaProbeOffset, latitudeScanLimit, longitude.lowerBound, longitude.upperBound,
+                        bucketLimit, latitude.lowerBound, latitude.upperBound, latitudeScanLimit]
+        ) ?? false
+    }
+
     private static func spatialWhereSQL(
         bounds: NormalizedWorldMapCatalogQuery.Bounds?,
         arguments: inout StatementArguments
     ) -> String {
         guard let bounds else { return "" }
-        var sql = " AND location.latitude BETWEEN ? AND ?"
         arguments += [bounds.south, bounds.north]
-        guard !bounds.coversEveryLongitude else { return sql }
-        if bounds.crossesAntimeridian {
-            sql += " AND (location.longitude >= ? OR location.longitude <= ?)"
-        } else {
-            sql += " AND location.longitude BETWEEN ? AND ?"
-        }
+        return " AND location.latitude BETWEEN ? AND ?" + longitudeWhereSQL(bounds: bounds, arguments: &arguments)
+    }
+
+    private static func longitudeWhereSQL(
+        bounds: NormalizedWorldMapCatalogQuery.Bounds,
+        arguments: inout StatementArguments
+    ) -> String {
+        guard !bounds.coversEveryLongitude else { return "" }
         arguments += [bounds.west, bounds.east]
-        return sql
+        if bounds.crossesAntimeridian {
+            return " AND (location.longitude >= ? OR location.longitude <= ?)"
+        }
+        return " AND location.longitude BETWEEN ? AND ?"
     }
 
     private static func validate(_ query: WorldMapCatalogSelectionQuery) throws {
@@ -2169,6 +2266,7 @@ struct ProductionLibraryWorkspaceService:
     let portableExportDestinationPicker: any PortableExportDestinationPicking
     let portableExportSourceIsolation: PortableExportSourceIsolationValidator
     let portableExporter: PortableCatalogExporter
+    let worldMapCatalog: GRDBWorldMapCatalogRepository
     let worldMapSnapshotCache: WorldMapSnapshotCache
     let appVersion: String
     let clock: any JobClock
@@ -2324,8 +2422,7 @@ struct ProductionLibraryWorkspaceService:
     func fetchWorldMapSnapshot(
         query request: WorldMapCatalogQuery
     ) throws -> WorldMapCatalogSnapshot {
-        let snapshot = try GRDBWorldMapCatalogRepository(database: query.database)
-            .fetchSnapshot(query: request)
+        let snapshot = try worldMapCatalog.fetchSnapshot(query: request)
         worldMapSnapshotCache.store(snapshot, for: request)
         return snapshot
     }
@@ -2333,8 +2430,7 @@ struct ProductionLibraryWorkspaceService:
     func fetchWorldMapSelection(
         query request: WorldMapCatalogSelectionQuery
     ) throws -> WorldMapCatalogSelection {
-        try GRDBWorldMapCatalogRepository(database: query.database)
-            .fetchSelection(query: request)
+        try worldMapCatalog.fetchSelection(query: request)
     }
 
     func fetchWorldMapLocationBackfillSnapshots() throws
