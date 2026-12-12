@@ -316,7 +316,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
 
     func fetchGalleryOverview() throws -> GalleryOverviewSnapshot {
         try CatalogQueryErrorMapping.perform {
-            try galleryOverviewCache.fetch(from: database.pool) { db in
+            try galleryOverviewCache.fetch(from: database.pool, checking: database.galleryOverviewWriterVersion) { db in
                 try makeGalleryOverview(rows: Row.fetchAll(db, sql: Self.galleryOverviewSQL))
             }
         }
@@ -1688,7 +1688,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
 
     // Compact the asset dimensions once. The evidence branches start at their own
     // tables so they can skip looking up assets without matching evidence.
-    private static let galleryOverviewSQL = """
+    fileprivate static let galleryOverviewSQL = """
     WITH overview_asset AS NOT MATERIALIZED (
         SELECT
             source.rowid AS source_rowid,
@@ -1919,6 +1919,7 @@ final class CatalogReadSnapshotCache<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private weak var reader: Database?
     private var cached: (version: Int64, value: Value)?
+    private var confirmedWriterVersion: GalleryOverviewWriterVersion.Revision?
 
     func fetch(
         from pool: DatabasePool,
@@ -1938,19 +1939,157 @@ final class CatalogReadSnapshotCache<Value: Sendable>: @unchecked Sendable {
         }
     }
 
+    fileprivate func fetch(
+        from pool: DatabasePool,
+        checking writerVersion: GalleryOverviewWriterVersion,
+        load: (Database) throws -> Value
+    ) throws -> Value {
+        try lock.withLock {
+            let observedReader = try cached.map { _ in
+                try pool.read { db in (db, try Self.readVersion(on: db)) }
+            }
+            if let cached, let (db, version) = observedReader, reader === db, version == cached.version {
+                return cached.value
+            }
+
+            let before = writerVersion.probe(pool)
+            if let before, before == confirmedWriterVersion, let previous = cached,
+               let (db, version) = observedReader, let version {
+                // The snapshot still represents the writer's verified state.
+                // This reader's snapshot was established between the original
+                // load and this verification, with no relevant commit between.
+                reader = db
+                cached = (version, previous.value)
+                return previous.value
+            }
+
+            let value = try pool.read { db in
+                try fetchLocked(from: db, matching: { _ in true }, load: load)
+            }
+            // Attach a writer revision only when it brackets the read snapshot.
+            // External writes and relevant local writes both invalidate it.
+            if let before, before == writerVersion.probe(pool), cached != nil {
+                confirmedWriterVersion = before
+            } else {
+                confirmedWriterVersion = nil
+            }
+            return value
+        }
+    }
+
+    private static func readVersion(on db: Database) throws -> Int64? {
+        guard db.configuration.readonly, db.isInsideTransaction else { return nil }
+        return try Int64.fetchOne(db, sql: "PRAGMA main.data_version")
+    }
+
     private func fetchLocked(from db: Database, matching: (Value) -> Bool, load: (Database) throws -> Value) throws -> Value {
-        guard db.configuration.readonly, db.isInsideTransaction else {
+        guard let version = try Self.readVersion(on: db) else {
+            reader = nil
+            cached = nil
+            confirmedWriterVersion = nil
             return try load(db)
         }
-        let version = try Int64.fetchOne(db, sql: "PRAGMA main.data_version")
         if let cached, reader === db, version == cached.version, matching(cached.value) {
             return cached.value
         }
 
         let value = try load(db)
         reader = db
-        cached = version.map { ($0, value) }
+        cached = (version, value)
+        confirmedWriterVersion = nil
         return value
+    }
+}
+
+/// Combines this writer's own changes with SQLite's version for other connections.
+final class GalleryOverviewWriterVersion: @unchecked Sendable {
+    struct Revision: Equatable {
+        let connection: UInt64
+        let localChanges: Int64
+        let externalChanges: Int64
+        let schema: Int64
+    }
+
+    // Writer-only state.
+    private weak var writer: Database?
+    private var connection: UInt64 = 0
+    private var bookkeepingChanges: Int64 = 0
+    private var checkedSchema: Int64?
+    private var canIgnoreBookkeeping = false
+
+    private let probeLock = NSLock()
+    private var probePending = false
+
+    /// Call on the writer immediately after a single statement whose direct
+    /// row changes are outside the overview query. Trigger and foreign-key
+    /// writes are included in total_changes, so they still invalidate it.
+    func recordBookkeepingChanges(on db: Database) {
+        identifyWriter(db)
+        bookkeepingChanges += Int64(db.changesCount)
+    }
+
+    func probe(_ pool: DatabasePool) -> Revision? {
+        // A lengthy write must not block a read that can use the normal snapshot.
+        // Keep at most one probe queued per overview, including after a timeout.
+        guard probeLock.withLock({
+            guard !probePending else { return false }
+            probePending = true
+            return true
+        }) else { return nil }
+
+        let response = ProbeResponse()
+        pool.asyncWriteWithoutTransaction { [self] db in
+            let result = try? readRevision(on: db)
+            probeLock.withLock { probePending = false }
+            response.finish(result)
+        }
+        return response.wait()
+    }
+
+    private func readRevision(on db: Database) throws -> Revision? {
+        guard db.sqliteConnection != nil, !db.configuration.readonly, !db.isInsideTransaction,
+              let externalChanges = try Int64.fetchOne(db, sql: "PRAGMA main.data_version"),
+              let schema = try Int64.fetchOne(db, sql: "PRAGMA main.schema_version")
+        else { return nil }
+
+        identifyWriter(db)
+        if checkedSchema != schema {
+            let region = try db.makeStatement(sql: GRDBAssetCatalogQueryRepository.galleryOverviewSQL).databaseRegion
+            canIgnoreBookkeeping = !region.isModified(byEventsOfKind: .insert(tableName: "derived_image_cache_entry"))
+                && !region.isModified(byEventsOfKind: .insert(tableName: "job"))
+            checkedSchema = schema
+        }
+        guard canIgnoreBookkeeping,
+              let totalChanges = try Int64.fetchOne(db, sql: "SELECT total_changes()"),
+              totalChanges >= bookkeepingChanges
+        else { return nil }
+        return Revision(connection: connection, localChanges: totalChanges - bookkeepingChanges,
+                        externalChanges: externalChanges, schema: schema)
+    }
+
+    private func identifyWriter(_ db: Database) {
+        guard writer !== db else { return }
+        writer = db
+        connection &+= 1
+        bookkeepingChanges = 0
+        checkedSchema = nil
+    }
+
+    private final class ProbeResponse: @unchecked Sendable {
+        private let ready = DispatchSemaphore(value: 0)
+        private var revision: Revision?
+
+        func finish(_ revision: Revision?) {
+            self.revision = revision
+            ready.signal()
+        }
+
+        func wait() -> Revision? {
+            // The semaphore publishes the result. A timed-out caller never
+            // accesses it, even if the writer finishes the probe afterwards.
+            guard ready.wait(timeout: .now() + .milliseconds(1)) == .success else { return nil }
+            return revision
+        }
     }
 }
 

@@ -708,6 +708,7 @@ private extension GRDBJobQueue {
                     input.lease.attempts,
                 ]
             )
+            database.galleryOverviewWriterVersion.recordBookkeepingChanges(on: db)
         case let .leaveRunning(state, errorCode, notBeforeMs):
             try updateJobLeavingRunningWithBatchFields(
                 db: db,

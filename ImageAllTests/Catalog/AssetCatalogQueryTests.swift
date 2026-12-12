@@ -421,6 +421,47 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertThrowsError(try fixture.query.fetchGalleryOverview())
     }
 
+    func testGalleryOverviewTracksChangesDuringThumbnailBookkeeping() throws {
+        let fixture = try CatalogQueryTestSupport.openGalleryOverviewDatabase()
+        let cacheID = UUID()
+        let derived = GRDBDerivedImageCacheRepository(database: fixture.database)
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO derived_image_cache_entry (
+                    id, asset_id, content_revision, representation_version, variant,
+                    storage_format, pixel_width, pixel_height, byte_size, encoded_sha256,
+                    created_at_ms, last_accessed_at_ms
+                ) VALUES (?, '42000000-0000-4000-8000-000000000001',
+                    1, 1, 'gridSmall', 'jpeg', 256, 256, 8192, zeroblob(32), 1, 1)
+                """, arguments: [cacheID.uuidString.lowercased()])
+        }
+        let original = try fixture.query.fetchGalleryOverview()
+        try derived.touchEntry(id: cacheID, accessedAtMs: 2)
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), original)
+
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Local rename' WHERE kind = 'folder'")
+        }
+        let updated = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(updated.sources.contains { $0.displayName == "Local rename" })
+        XCTAssertEqual(updated, try GRDBAssetCatalogQueryRepository(database: fixture.database).fetchGalleryOverview())
+
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER test_thumbnail_touch_source_change
+                AFTER UPDATE OF last_accessed_at_ms ON derived_image_cache_entry
+                BEGIN
+                    UPDATE source SET display_name = 'Changed by trigger' WHERE kind = 'folder';
+                END
+                """)
+        }
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), updated)
+        try derived.touchEntry(id: cacheID, accessedAtMs: 3)
+        let changed = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(changed.sources.contains { $0.displayName == "Changed by trigger" })
+        XCTAssertEqual(changed, try GRDBAssetCatalogQueryRepository(database: fixture.database).fetchGalleryOverview())
+    }
+
     func testGalleryOverviewAggregatesExactUniqueSourcesPositiveTagsAndYears() throws {
         let fixture = try CatalogQueryTestSupport.openGalleryOverviewDatabase()
 

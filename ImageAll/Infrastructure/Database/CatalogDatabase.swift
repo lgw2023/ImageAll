@@ -52,6 +52,7 @@ final class CatalogBlockingExecutor: @unchecked Sendable {
 
 struct CatalogDatabase: Sendable {
     let pool: DatabasePool
+    let galleryOverviewWriterVersion = GalleryOverviewWriterVersion()
 
     static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()

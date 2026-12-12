@@ -426,6 +426,7 @@ struct GRDBDerivedImageCacheRepository: Sendable {
                 """,
                 arguments: [accessedAtMs, id.uuidString.lowercased()]
             )
+            database.galleryOverviewWriterVersion.recordBookkeepingChanges(on: db)
             if faultInjector.shouldFault(at: .lruTouch) {
                 throw DerivedImageError.derivedCachePersistenceFailed
             }
