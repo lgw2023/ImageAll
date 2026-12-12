@@ -70,6 +70,7 @@ final class AssetCatalogQueryTests: XCTestCase {
             try fixture.query.fetchAssetPage(AssetPageRequest(filter: filter, sort: sort, cursor: cursor, limit: limit))
         }
         let base = AssetPageFilter(mediaKinds: [.video])
+        XCTAssertEqual(try Set(fixture.query.fetchAssetIDs(matching: base)), Set(ids))
         XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoDuration: .underMinute)).items.map(\.assetID), [ids[0]])
         XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoDuration: .oneToTenMinutes)).items.map(\.assetID), [ids[1]])
         XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoDuration: .tenMinutesOrMore)).items.map(\.assetID), [ids[2]])
@@ -1125,24 +1126,24 @@ final class AssetCatalogQueryTests: XCTestCase {
 
     func testMultiFamilyFilterCombinationHasUniquePositiveAndNegativeHits() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+        let filter = AssetPageFilter(
+            sourceIDs: [fixture.ids.sourceA],
+            tagDecisionFilters: [TagDecisionFilter(tagID: fixture.ids.tagFamily, decision: .accepted)],
+            tagMatchMode: .all,
+            availabilities: [.available],
+            mediaTypes: ["public.png"],
+            searchText: "img_002"
+        )
         let positive = try fixture.query.fetchAssetPage(
             AssetPageRequest(
-                filter: AssetPageFilter(
-                    sourceIDs: [fixture.ids.sourceA],
-                    tagDecisionFilters: [
-                        TagDecisionFilter(tagID: fixture.ids.tagFamily, decision: .accepted),
-                    ],
-                    tagMatchMode: .all,
-                    availabilities: [.available],
-                    mediaTypes: ["public.png"],
-                    searchText: "img_002"
-                ),
+                filter: filter,
                 sort: .newest,
                 cursor: nil,
                 limit: 50
             )
         )
         XCTAssertEqual(positive.items.map(\.assetID), [fixture.ids.assetMiddle])
+        XCTAssertEqual(try fixture.query.fetchAssetIDs(matching: filter), [fixture.ids.assetMiddle])
 
         let negative = try fixture.query.fetchAssetPage(
             AssetPageRequest(

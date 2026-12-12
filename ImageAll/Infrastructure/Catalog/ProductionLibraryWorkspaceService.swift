@@ -2799,6 +2799,10 @@ struct ProductionLibraryWorkspaceService:
         )
     }
 
+    func fetchLibrarySlimmingAssetIDs(filter: AssetPageFilter, sort _: AssetPageSort) throws -> [UUID] {
+        try query.fetchAssetIDs(matching: filter)
+    }
+
     func fetchFavoriteStates(assetIDs: [UUID]) throws -> [UUID: MediaFavoriteState] {
         let uniqueIDs = Array(Set(assetIDs))
         guard !uniqueIDs.isEmpty else { return [:] }

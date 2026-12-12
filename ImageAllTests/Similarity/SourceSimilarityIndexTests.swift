@@ -160,7 +160,7 @@ final class SourceSimilarityIndexTests: XCTestCase {
 
         let plan = try service.candidateAssetIDs(
             seedAssetIDs: [a.assetID],
-            universeAssetIDs: [a.assetID, b.assetID, c.assetID]
+            universeAssetIDs: [c.assetID, b.assetID, b.assetID]
         )
         guard case let .restricted(candidates) = plan else {
             XCTFail("expected a restricted candidate plan, got \(plan)")
@@ -170,6 +170,8 @@ final class SourceSimilarityIndexTests: XCTestCase {
         XCTAssertTrue(candidateSet.contains(a.assetID))
         XCTAssertTrue(candidateSet.contains(b.assetID), "near-identical vector must stay in the neighborhood")
         XCTAssertFalse(candidateSet.contains(c.assetID), "antipodal vector must fall outside the neighborhood")
+        XCTAssertEqual(try service.candidateAssetIDs(seedAssetIDs: [a.assetID], universeAssetIDs: [a.assetID, UUID()]),
+            .fullUniverse)
     }
 
     func testCandidateAssetIDsFallsBackToFullUniverseWhenIndexMissing() throws {

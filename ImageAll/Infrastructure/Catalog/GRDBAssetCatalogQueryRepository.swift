@@ -277,6 +277,34 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         }
     }
 
+    func fetchAssetIDs(matching filter: AssetPageFilter) throws -> [UUID] {
+        try CatalogQueryErrorMapping.perform {
+            try database.pool.read { db in
+                var arguments = StatementArguments()
+                let favoriteCandidates = try boundedFavoriteCandidates(in: db, filter: filter)
+                var canUseOrderedIndex = filter.folderScope == nil && favoriteCandidates == nil
+                let whereClause = try buildWhereClause(
+                    db: db, filter: filter, arguments: &arguments,
+                    canUseOrderedIndex: &canUseOrderedIndex, probeShortSearch: true,
+                    favoriteCandidates: favoriteCandidates
+                )
+                let assetTable = favoriteCandidates == nil ? "asset" : "asset NOT INDEXED"
+                let keys = try String.fetchCursor(db, sql: """
+                    SELECT asset.id
+                    FROM \(assetTable)
+                    JOIN source ON source.id = asset.source_id
+                    WHERE asset.locator_state = 'current' AND \(whereClause)
+                    """, arguments: arguments)
+                var assetIDs: [UUID] = []
+                while let key = try keys.next() {
+                    guard let assetID = UUID(uuidString: key) else { throw CatalogQueryError.persistenceFailure }
+                    assetIDs.append(assetID)
+                }
+                return assetIDs
+            }
+        }
+    }
+
     private func isUnscopedShortSearch(_ filter: AssetPageFilter) -> Bool {
         // Without a trigram there is no FTS-driven alternative to visiting
         // names and paths. On a later unscoped page, seek to the cursor first.

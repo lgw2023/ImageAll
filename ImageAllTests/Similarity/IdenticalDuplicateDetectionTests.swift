@@ -1671,6 +1671,52 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         }
     }
 
+    func testLibraryAnalysisEnqueueRollsBackEarlierMemberBatchesWhenLastSeedIsMissing() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        try FolderReconcileTestSupport.seedActiveFolderSource(
+            database: env.database, sourceID: env.sourceID, bookmark: env.bookmark
+        )
+        let ids = (1...257).map { UUID(uuidString: String(format: "10000000-0000-4000-8000-%012d", $0))! }
+        try env.database.pool.write { db in
+            let insert = try db.makeStatement(sql: """
+                INSERT INTO asset (id, source_id, locator_kind, relative_path, file_name, locator_state,
+                    media_kind, media_type, content_revision, availability, record_created_at_ms, record_updated_at_ms)
+                VALUES (?, ?, 'file', ?, ?, 'current', 'image', 'public.png', 1, 'available', 0, 0)
+                """)
+            let sourceID = env.sourceID.uuidString.lowercased()
+            for (ordinal, id) in ids.enumerated() {
+                let name = "asset-\(ordinal).png"
+                try insert.execute(arguments: [id.uuidString.lowercased(), sourceID, name, name])
+            }
+        }
+        let completion = env.makeCompletionService()
+        let featureLoader = DictionarySlimmingFeatureLoader(vectors: [:])
+        let embeddingLoader = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: completion,
+            featureLoader: featureLoader, embeddingLoader: embeddingLoader)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database,
+            queue: JobTestSupport.makeQueue(database: env.database), fingerprintCompletion: completion,
+            featureLoader: featureLoader, embeddingLoader: embeddingLoader, scanner: scanner,
+            clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        let missing = try XCTUnwrap(UUID(uuidString: "ffffffff-ffff-4fff-8fff-ffffffffffff"))
+        XCTAssertThrowsError(try analysis.enqueue(mode: .seeds, assetIDs: ids, seedAssetIDs: [missing])) {
+            XCTAssertEqual($0 as? FingerprintCompletionError, .ineligible)
+        }
+        XCTAssertTrue(try analysis.listJobs().isEmpty)
+        XCTAssertEqual(try env.database.pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM library_slimming_scan_member")
+        }, 0)
+
+        let seed = try XCTUnwrap(ids.last)
+        let snapshot = try analysis.enqueue(mode: .seeds, assetIDs: Array(ids.dropLast().reversed()), seedAssetIDs: [seed])
+        XCTAssertEqual(snapshot.seedAssetIDs, [seed])
+        XCTAssertEqual(try env.database.pool.read { db in
+            try String.fetchAll(db, sql: "SELECT asset_id FROM library_slimming_scan_member ORDER BY ordinal")
+        }, ids.map { $0.uuidString.lowercased() })
+    }
+
     func testLibraryAnalysisJobPausesResumesAndPersistsAutomaticCompletion() throws {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }

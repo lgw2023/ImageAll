@@ -4205,8 +4205,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     mediaKinds: [mediaKind]
                 )
                 result = try await Self.offMain {
-                    let assetIDs = try Self.listAllAssetIDs(
-                        service: workspaceService,
+                    let assetIDs = try workspaceService.fetchLibrarySlimmingAssetIDs(
                         filter: filter,
                         sort: .newest
                     )
@@ -4220,8 +4219,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 let filter = currentFilter
                 let pageSort = sort
                 result = try await Self.offMain {
-                    let assetIDs = try Self.listAllAssetIDs(
-                        service: workspaceService,
+                    let assetIDs = try workspaceService.fetchLibrarySlimmingAssetIDs(
                         filter: filter,
                         sort: pageSort
                     )
@@ -4243,8 +4241,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     : AssetPageFilter(availabilities: [.available], mediaKinds: [mediaKind])
                 let pageSort = narrowed ? sort : AssetPageSort.newest
                 result = try await Self.offMain {
-                    let universe = try Self.listAllAssetIDs(
-                        service: workspaceService,
+                    let universe = try workspaceService.fetchLibrarySlimmingAssetIDs(
                         filter: filter,
                         sort: pageSort
                     )
@@ -4312,8 +4309,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 pageSort = narrowed ? sort : .newest
             }
             let assetIDs = try await Self.offMain {
-                try Self.listAllAssetIDs(
-                    service: workspaceService,
+                try workspaceService.fetchLibrarySlimmingAssetIDs(
                     filter: filter,
                     sort: pageSort
                 )
@@ -4794,21 +4790,6 @@ final class LibraryWorkspaceModel: ObservableObject {
                 }
             }
         }
-    }
-
-    nonisolated private static func listAllAssetIDs(
-        service: any LibraryWorkspacePort,
-        filter: AssetPageFilter,
-        sort: AssetPageSort
-    ) throws -> [UUID] {
-        var ids: [UUID] = []
-        var cursor: AssetPageCursor?
-        repeat {
-            let page = try service.fetchAssetPage(filter: filter, sort: sort, cursor: cursor)
-            ids.append(contentsOf: page.items.map(\.assetID))
-            cursor = page.nextCursor
-        } while cursor != nil
-        return ids
     }
 
     func refreshTrainingWorkspace(

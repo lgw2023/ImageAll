@@ -365,24 +365,21 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
 
     private func loadMediaCreatedAtMs(assetIDs: [UUID]) throws -> [UUID: Int64] {
         guard !assetIDs.isEmpty else { return [:] }
-        let idStrings = assetIDs.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: idStrings.count).joined(separator: ", ")
         return try database.pool.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
-                SELECT id, media_created_at_ms
-                FROM asset
-                WHERE id IN (\(placeholders))
-                """,
-                arguments: StatementArguments(idStrings)
-            )
             var result: [UUID: Int64] = [:]
-            for row in rows {
-                guard let id = UUID(uuidString: row["id"]) else { continue }
-                let ms: Int64? = row["media_created_at_ms"]
-                if let ms {
-                    result[id] = ms
+            let batchSize = 512
+            for offset in stride(from: 0, to: assetIDs.count, by: batchSize) {
+                try autoreleasepool {
+                    let keys = assetIDs[offset..<min(offset + batchSize, assetIDs.count)].map { $0.uuidString.lowercased() }
+                    let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+                    let rows = try Row.fetchCursor(db, sql: """
+                        SELECT id, media_created_at_ms FROM asset
+                        WHERE id IN (\(placeholders)) AND media_created_at_ms IS NOT NULL
+                        """, arguments: StatementArguments(keys))
+                    while let row = try rows.next() {
+                        guard let id = UUID(uuidString: row["id"]) else { continue }
+                        result[id] = row["media_created_at_ms"] as Int64
+                    }
                 }
             }
             return result
@@ -1025,25 +1022,6 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
             throw FingerprintCompletionError.notFound
         }
         try fingerprintCompletion.validatePrerequisites(assetIDs: members)
-        let normalizedMembers = members.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: normalizedMembers.count)
-            .joined(separator: ", ")
-        let matchingCount = try database.pool.read { db in
-            var arguments: [DatabaseValueConvertible] = normalizedMembers
-            arguments.append(mediaKind.rawValue)
-            return try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                WHERE id IN (\(placeholders)) AND media_kind = ?
-                """,
-                arguments: StatementArguments(arguments)
-            ) ?? 0
-        }
-        guard matchingCount == members.count else {
-            throw FingerprintCompletionError.ineligible
-        }
         let jobID = UUID()
         let nowMs = clock.nowMs
         let command = try LibrarySlimmingAnalysisJobFactory.makeCommand(
@@ -1056,13 +1034,32 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
             // The resumable job and its frozen analysis universe are one
             // durable unit. A crash must never expose a claimable empty job.
             try JobInsertInTransaction.insertPendingJob(db, command: command, nowMs: nowMs)
-            let insert = try db.makeStatement(sql: """
-                INSERT INTO library_slimming_scan_member (job_id, asset_id, ordinal, is_seed)
-                VALUES (?, ?, ?, ?)
-                """)
             let jobKey = jobID.uuidString.lowercased()
-            for (ordinal, assetID) in members.enumerated() {
-                try insert.execute(arguments: [jobKey, normalizedMembers[ordinal], ordinal, seeds.contains(assetID) ? 1 : 0])
+            let batchSize = 256
+            for offset in stride(from: 0, to: members.count, by: batchSize) {
+                try autoreleasepool {
+                    let ordinals = offset..<min(offset + batchSize, members.count)
+                    let values = Array(repeating: "(?, ?, ?)", count: ordinals.count).joined(separator: ", ")
+                    var arguments: [(any DatabaseValueConvertible)?] = []
+                    arguments.reserveCapacity(ordinals.count * 3 + 2)
+                    for ordinal in ordinals {
+                        let assetID = members[ordinal]
+                        arguments += [assetID.uuidString.lowercased(), ordinal, seeds.contains(assetID) ? 1 : 0]
+                    }
+                    arguments += [jobKey, mediaKind.rawValue]
+                    let insert = try db.cachedStatement(sql: """
+                        WITH requested(asset_id, ordinal, is_seed) AS (VALUES \(values))
+                        INSERT INTO library_slimming_scan_member (job_id, asset_id, ordinal, is_seed)
+                        SELECT ?, a.id, r.ordinal, r.is_seed
+                        FROM requested r
+                        CROSS JOIN asset a ON a.id = r.asset_id
+                        WHERE a.media_kind = ?
+                        """)
+                    try insert.execute(arguments: StatementArguments(arguments))
+                    guard db.changesCount == ordinals.count else {
+                        throw FingerprintCompletionError.ineligible
+                    }
+                }
             }
         }
         return try snapshot(jobID: jobID)

@@ -130,44 +130,24 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
         universeAssetIDs: [UUID],
         mediaKind: MediaKind
     ) throws -> SourceSimilarityCandidatePlan {
-        let seeds = Array(Set(seedAssetIDs))
-        let universe = Array(Set(universeAssetIDs).union(seeds))
-        guard !seeds.isEmpty, !universe.isEmpty else { return .fullUniverse }
-
+        let seeds = Set(seedAssetIDs)
+        guard !seeds.isEmpty else { return .fullUniverse }
+        let universe = Set(universeAssetIDs).union(seeds)
+        // The scanner already supplies sorted unique IDs. Traversing primary keys in
+        // that order keeps neighboring lookups on the same SQLite pages across batches.
+        let canReuseOrder = universe.count == universeAssetIDs.count
+            && zip(universeAssetIDs, universeAssetIDs.dropFirst()).allSatisfy { $0.0 < $0.1 }
+        let orderedUniverse = canReuseOrder ? universeAssetIDs : universe.sorted()
         let thresholds = thresholdReader.thresholds().clamped()
-
-        let lookup: (assetSourceMap: [UUID: UUID], sourceRows: [UUID: SourceSimilarityIndexRow])? =
-            try database.pool.read { db in
-                guard let map = try Self.assetSourceMap(db, assetIDs: universe),
-                      map.count == universe.count
-                else {
-                    return nil
-                }
-                var rows: [UUID: SourceSimilarityIndexRow] = [:]
-                for sourceID in Set(map.values) {
-                    guard let row = try Self.fetchRow(
-                        db,
-                        sourceID: sourceID,
-                        mediaKind: mediaKind
-                    ) else { return nil }
-                    rows[sourceID] = row
-                }
-                return (map, rows)
-            }
-        guard let lookup else { return .fullUniverse }
-
-        for row in lookup.sourceRows.values {
-            guard row.state == SourceSimilarityIndexState.ready.rawValue,
-                  Self.isCompatible(row: row, thresholds: thresholds)
-            else {
-                return .fullUniverse
-            }
+        let lookup = try database.pool.read { db in
+            try Self.indexedSeedSources(db, universe: orderedUniverse, seeds: seeds, mediaKind: mediaKind, thresholds: thresholds)
         }
+        guard let lookup else { return .fullUniverse }
 
         var neighborLookups: [(sourceID: UUID, neighborKeys: [Int64])] = []
         for seed in seeds {
-            guard let sourceID = lookup.assetSourceMap[seed],
-                  let row = lookup.sourceRows[sourceID],
+            guard let sourceKey = lookup.seedSources[seed],
+                  let row = lookup.sourceRows[sourceKey],
                   let firstPlane = row.lshPlanes.first
             else {
                 return .fullUniverse
@@ -183,11 +163,10 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
                 bitCount: row.lshBitCount,
                 maxHamming: SourceSimilarityIndexPolicy.neighborMaxHamming
             ).map { Int64(bitPattern: $0) }
-            neighborLookups.append((sourceID, neighbors))
+            neighborLookups.append((row.sourceID, neighbors))
         }
 
-        let universeSet = Set(universe)
-        var candidates = Set(seeds)
+        var candidates = seeds
         try database.pool.read { db in
             for (sourceID, neighborKeys) in neighborLookups {
                 guard !neighborKeys.isEmpty else { continue }
@@ -197,7 +176,7 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
                     mediaKind.rawValue,
                 ]
                 arguments.append(contentsOf: neighborKeys as [DatabaseValueConvertible?])
-                let rows = try Row.fetchAll(
+                let rows = try Row.fetchCursor(
                     db,
                     sql: """
                     SELECT bm.asset_id AS asset_id
@@ -210,18 +189,14 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
                     """,
                     arguments: StatementArguments(arguments)
                 )
-                for row in rows {
+                while let row = try rows.next() {
                     let raw: String = row["asset_id"]
-                    guard let assetID = UUID(uuidString: raw), universeSet.contains(assetID) else { continue }
+                    guard let assetID = UUID(uuidString: raw), universe.contains(assetID) else { continue }
                     candidates.insert(assetID)
                 }
             }
         }
-        return .restricted(
-            candidates: Array(candidates).sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            }
-        )
+        return .restricted(candidates: candidates.sorted())
     }
 
     private static func isCompatible(
@@ -236,25 +211,43 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
             && abs(row.featurePrintMaxL2 - thresholds.featurePrintMaxL2Distance) < 0.0001
     }
 
-    fileprivate static func assetSourceMap(_ db: Database, assetIDs: [UUID]) throws -> [UUID: UUID]? {
-        guard !assetIDs.isEmpty else { return [:] }
-        let idStrings = assetIDs.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: idStrings.count).joined(separator: ", ")
-        let rows = try Row.fetchAll(
-            db,
-            sql: "SELECT id, source_id FROM asset WHERE id IN (\(placeholders))",
-            arguments: StatementArguments(idStrings)
-        )
-        var result: [UUID: UUID] = [:]
-        for row in rows {
-            let rawID: String = row["id"]
-            let rawSourceID: String = row["source_id"]
-            guard let assetID = UUID(uuidString: rawID), let sourceID = UUID(uuidString: rawSourceID) else {
-                return nil
+    private static func indexedSeedSources(
+        _ db: Database,
+        universe: [UUID],
+        seeds: Set<UUID>,
+        mediaKind: MediaKind,
+        thresholds: NearDuplicateSceneThresholds
+    ) throws -> (seedSources: [UUID: String], sourceRows: [String: SourceSimilarityIndexRow])? {
+        let seedsByKey = Dictionary(uniqueKeysWithValues: seeds.map { ($0.uuidString.lowercased(), $0) })
+        var seedSources: [UUID: String] = [:]
+        var sourceRows: [String: SourceSimilarityIndexRow] = [:]
+        let batchSize = 512
+        for start in stride(from: 0, to: universe.count, by: batchSize) {
+            let end = min(start + batchSize, universe.count)
+            let batchIsReady = try autoreleasepool {
+                let keys = universe[start..<end].map { $0.uuidString.lowercased() }
+                let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+                let rows = try Row.fetchCursor(db, sql: "SELECT id, source_id FROM asset WHERE id IN (\(placeholders))",
+                    arguments: StatementArguments(keys))
+                var matched = 0
+                while let row = try rows.next() {
+                    let sourceKey: String = row["source_id"]
+                    if sourceRows[sourceKey] == nil {
+                        guard let sourceID = UUID(uuidString: sourceKey),
+                              let index = try fetchRow(db, sourceID: sourceID, mediaKind: mediaKind),
+                              index.state == SourceSimilarityIndexState.ready.rawValue,
+                              isCompatible(row: index, thresholds: thresholds)
+                        else { return false }
+                        sourceRows[sourceKey] = index
+                    }
+                    if let seed = seedsByKey[row["id"]] { seedSources[seed] = sourceKey }
+                    matched += 1
+                }
+                return matched == keys.count
             }
-            result[assetID] = sourceID
+            guard batchIsReady else { return nil }
         }
-        return result
+        return (seedSources, sourceRows)
     }
 
     fileprivate static func countAvailableAssets(
