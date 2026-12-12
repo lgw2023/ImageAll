@@ -1559,8 +1559,8 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
         }
     }
 
-    func testPersonalTagLibrarySuggestionsSkipDecidedAssetsWhenSelectingTopN() throws {
-        let fixture = try makeLargeLibraryFixture(assetCount: 12)
+    func testPersonalTagLibrarySuggestionsFillTopNAcrossBatchesAfterFilteringStaleHits() throws {
+        let fixture = try makeLargeLibraryFixture(assetCount: 142)
         let review = GRDBPersonalizationReviewRepository(database: fixture.database)
         let capability = try makePersonalCapability(
             database: fixture.database,
@@ -1569,38 +1569,55 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
         )
         let undecided = try review.personalSuggestionCandidates(
             afterAssetID: nil,
-            limit: 100,
-            sourceIDs: nil,
+            limit: 200,
+            sourceIDs: [fixture.sourceID],
             excludingDecisionsForTagID: fixture.tagID
         )
-        XCTAssertGreaterThanOrEqual(undecided.count, 4)
+        XCTAssertGreaterThanOrEqual(undecided.count, 134)
         XCTAssertTrue(Set(undecided.map(\.assetID)).isDisjoint(with: Set(fixture.positiveIDs)))
         XCTAssertTrue(Set(undecided.map(\.assetID)).isDisjoint(with: Set(fixture.negativeIDs)))
 
-        // Highest raw scores belong to already-decided training samples. Candidates for
-        // Top-N must come from undecided assets only; decided rows are skipped at insert.
-        let decidedHits = fixture.positiveIDs.prefix(3).enumerated().map { index, assetID in
+        // Fill the first write batch with ineligible hits and require the cap
+        // to be reached in a later batch.
+        let decidedHits = fixture.positiveIDs.map { assetID in
             AppPersonalTagLibrarySuggestionHit(
                 candidate: PersonalSuggestionCandidate(assetID: assetID, contentRevision: 1),
-                score: 100.0 - Double(index)
+                score: 100
             )
         }
-        let undecidedHits = undecided.prefix(4).enumerated().map { index, candidate in
+        let staleHits = undecided.prefix(66).map { candidate in
             AppPersonalTagLibrarySuggestionHit(
-                candidate: candidate,
-                score: 10.0 - Double(index)
+                candidate: PersonalSuggestionCandidate(
+                    assetID: candidate.assetID, contentRevision: candidate.contentRevision + 1
+                ),
+                score: 50
             )
         }
+        let unavailable = try XCTUnwrap(undecided.dropFirst(66).first)
+        try fixture.database.pool.write { db in
+            try db.execute(
+                sql: "UPDATE asset SET availability = 'missing' WHERE id = ?",
+                arguments: [unavailable.assetID.uuidString.lowercased()]
+            )
+        }
+        let eligibleCandidates = undecided.dropFirst(67).prefix(67)
+        let eligibleHits = eligibleCandidates.reversed().map {
+            AppPersonalTagLibrarySuggestionHit(candidate: $0, score: 10)
+        }
+        let cap = 63
+        let expected = eligibleCandidates.map { $0.assetID.uuidString.lowercased() }.sorted().prefix(cap)
 
         try review.activatePersonalSuggestionBundle(capability, activatedAtMs: fixture.cutoffMs)
         let inserted = try review.replacePersonalTagLibrarySuggestions(
             tagID: fixture.tagID,
-            hits: decidedHits + undecidedHits,
+            hits: decidedHits + staleHits
+                + [AppPersonalTagLibrarySuggestionHit(candidate: unavailable, score: 40)]
+                + eligibleHits,
             expectedCapability: capability,
-            maximumPendingCount: 3,
+            maximumPendingCount: cap,
             createdAtMs: fixture.cutoffMs
         )
-        XCTAssertEqual(inserted, 3)
+        XCTAssertEqual(inserted, cap)
 
         let pending = try fixture.database.pool.read { db in
             try Row.fetchAll(
@@ -1614,27 +1631,17 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
                 arguments: [fixture.tagID.uuidString.lowercased()]
             )
         }
-        XCTAssertEqual(pending.count, 3)
-        let pendingIDs = Set(pending.compactMap { row -> UUID? in
-            let assetID: String = row["asset_id"]
-            return UUID(uuidString: assetID)
-        })
-        XCTAssertTrue(pendingIDs.isDisjoint(with: Set(fixture.positiveIDs)))
-        let pendingScores: [Double] = pending.map { row in
-            let score: Double = row["score"]
-            return score
-        }
-        XCTAssertEqual(
-            pendingScores,
-            undecidedHits.prefix(3).map(\.score)
-        )
+        let pendingIDs: [String] = pending.map { $0["asset_id"] }
+        let pendingScores: [Double] = pending.map { $0["score"] }
+        XCTAssertEqual(pendingIDs, Array(expected))
+        XCTAssertEqual(pendingScores, Array(repeating: 10, count: cap))
 
         let page = try review.fetchReviewQueuePage(
             tagID: fixture.tagID,
             cursor: nil,
             limit: 10
         )
-        XCTAssertEqual(page.items.count, 3)
+        XCTAssertEqual(page.items.count, 10)
         XCTAssertTrue(page.items.allSatisfy { $0.suggestionOrigin == .personalModel })
     }
 
