@@ -173,11 +173,7 @@ struct DerivedImageCacheStore: Sendable {
     }
 
     func removeInvalidEntryArtifacts(entry: DerivedImageCacheEntryRow, session: DerivedImageAnchoredCacheSession) throws -> UInt64? {
-        let bytes = try session.objectByteSize(entryID: entry.id, format: entry.storageFormat)
-        guard try session.deleteObject(entryID: entry.id, format: entry.storageFormat) else {
-            return nil
-        }
-        return bytes
+        try session.deleteObject(entryID: entry.id, format: entry.storageFormat)
     }
 
     func listReferencedObjectPaths(entries: [DerivedImageCacheEntryRow]) -> Set<String> {

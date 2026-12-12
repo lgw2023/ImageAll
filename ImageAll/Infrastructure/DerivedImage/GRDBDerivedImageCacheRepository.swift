@@ -374,22 +374,33 @@ struct GRDBDerivedImageCacheRepository: Sendable {
         try lruEntries()
     }
 
+    struct RemovalTarget: Sendable {
+        let id: UUID
+        let storageFormat: DerivedImageStorageFormat
+    }
+
     func invalidateAllEntries() throws -> (
-        entries: [DerivedImageCacheEntryRow],
+        entries: [RemovalTarget],
         registeredBytes: UInt64
     ) {
         try database.pool.write { db in
-            let entries = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
-                sql: "SELECT * FROM derived_image_cache_entry ORDER BY id"
-            ).map(mapEntry)
-            let registeredBytes = try entries.reduce(UInt64(0)) { total, entry in
-                guard entry.byteSize >= 0,
-                      let next = DerivedImageQuotaPolicy.adding(total, UInt64(entry.byteSize))
+                sql: "SELECT id, storage_format, byte_size FROM derived_image_cache_entry ORDER BY id"
+            )
+            var entries: [RemovalTarget] = []
+            var registeredBytes: UInt64 = 0
+            while let row = try rows.next() {
+                let byteSize: Int64 = row["byte_size"]
+                guard byteSize >= 0,
+                      let next = DerivedImageQuotaPolicy.adding(registeredBytes, UInt64(byteSize)),
+                      let id = UUID(uuidString: row["id"]),
+                      let storageFormat = DerivedImageStorageFormat(rawValue: row["storage_format"])
                 else {
                     throw DerivedImageError.derivedCachePersistenceFailed
                 }
-                return next
+                registeredBytes = next
+                entries.append(RemovalTarget(id: id, storageFormat: storageFormat))
             }
             try db.execute(sql: "DELETE FROM derived_image_cache_entry")
             return (entries, registeredBytes)

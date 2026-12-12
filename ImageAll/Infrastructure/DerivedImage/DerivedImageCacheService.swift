@@ -1773,7 +1773,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
                     entryID: victim.id,
                     format: victim.storageFormat,
                     session: session
-                )) ?? false
+                )) != nil
                 if objectDeleted {
                     facts = try requireVolumeFacts(at: store.versionRoot)
                     if try hasCapacity(facts: facts, incomingBytes: incomingBytes) {
@@ -1876,11 +1876,7 @@ final class DerivedImageCacheService: DerivedImageCachePort, DownloadedPreviewCa
             var partialReclaim = false
             for entry in entries {
                 do {
-                    let byteSize = try session.objectByteSize(
-                        entryID: entry.id,
-                        format: entry.storageFormat
-                    ) ?? 0
-                    if try store.deleteObjectDuringEviction(
+                    if let byteSize = try store.deleteObjectDuringEviction(
                         entryID: entry.id,
                         format: entry.storageFormat,
                         session: session
@@ -1986,7 +1982,7 @@ private extension DerivedImageCacheStore {
         entryID: UUID,
         format: DerivedImageStorageFormat,
         session: DerivedImageAnchoredCacheSession
-    ) throws -> Bool {
+    ) throws -> UInt64? {
         if faultInjector.shouldFault(at: .evictObjectDelete) {
             throw DerivedImageError.derivedCachePersistenceFailed
         }

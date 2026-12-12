@@ -720,13 +720,13 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
     }
 
     @discardableResult
-    func deleteObject(entryID: UUID, format: DerivedImageStorageFormat) throws -> Bool {
+    func deleteObject(entryID: UUID, format: DerivedImageStorageFormat) throws -> UInt64? {
         let shard = shardName(entryID: entryID)
         let objectName = objectFileName(entryID: entryID, format: format)
 
         var shardStatus = stat()
         guard fstatat(objectsFD, shard, &shardStatus, AT_SYMLINK_NOFOLLOW) == 0 else {
-            if errno == ENOENT { return false }
+            if errno == ENOENT { return nil }
             if errno == ELOOP || errno == ENOTDIR {
                 throw DerivedImageSecureIOError.unsafePath
             }
@@ -747,7 +747,7 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
 
         var objectStatus = stat()
         guard fstatat(shardFD, objectName, &objectStatus, AT_SYMLINK_NOFOLLOW) == 0 else {
-            if errno == ENOENT { return false }
+            if errno == ENOENT { return nil }
             if errno == ELOOP || errno == ENOTDIR {
                 throw DerivedImageSecureIOError.unsafePath
             }
@@ -758,26 +758,7 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
         }
 
         try DerivedImageSecureIO.unlinkatEntry(directoryFD: shardFD, name: objectName)
-        return true
-    }
-
-    func objectByteSize(entryID: UUID, format: DerivedImageStorageFormat) throws -> UInt64? {
-        let shard = shardName(entryID: entryID)
-        let objectName = objectFileName(entryID: entryID, format: format)
-        let shardFD = openat(objectsFD, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard shardFD >= 0 else { return nil }
-        defer { Darwin.close(shardFD) }
-        var status = stat()
-        guard fstatat(shardFD, objectName, &status, AT_SYMLINK_NOFOLLOW) == 0 else {
-            if errno == ENOENT {
-                return nil
-            }
-            throw DerivedImageSecureIOError.ioFailure
-        }
-        let mode = status.st_mode & S_IFMT
-        guard mode == S_IFREG else { return nil }
-        guard status.st_size > 0 else { return 0 }
-        return UInt64(status.st_size)
+        return UInt64(max(0, objectStatus.st_size))
     }
 
     func sweepUnreferencedObjects(
