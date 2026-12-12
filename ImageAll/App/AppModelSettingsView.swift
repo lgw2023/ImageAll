@@ -19,7 +19,8 @@ final class AppModelSettingsModel: ObservableObject {
     private var suggestionThresholds: (any SuggestionThresholdPort)?
     private var didStart = false
     private var operationID = 0
-    private var referenceLoadID = UUID()
+    private var isShowingSuggestionOverrides = false
+    private var referenceLoadID: UUID?
     private var referenceLoad: Task<[UUID: [SuggestionScoreThresholdMethod: SuggestionThresholdReference]], Never>?
 
     init(coordinator: AppModelActivationCoordinator) {
@@ -35,16 +36,17 @@ final class AppModelSettingsModel: ObservableObject {
     }
 
     func refreshSuggestionThresholds() {
-        referenceLoad?.cancel()
-        let loadID = UUID()
-        referenceLoadID = loadID
         guard let suggestionThresholds else {
             suggestionDefaults = .factory
-            suggestionOverrides = []
-            suggestionReferences = [:]
+            clearSuggestionOverridePresentation()
             return
         }
         suggestionDefaults = (try? suggestionThresholds.defaults()) ?? .factory
+        guard isShowingSuggestionOverrides else { return }
+
+        referenceLoad?.cancel()
+        let loadID = UUID()
+        referenceLoadID = loadID
         let rows = (try? suggestionThresholds.listTagOverrides()) ?? []
         suggestionOverrides = rows
         suggestionReferences = [:]
@@ -64,8 +66,27 @@ final class AppModelSettingsModel: ObservableObject {
         Task { [weak self] in
             let references = await load.value
             guard let self, self.referenceLoadID == loadID else { return }
+            self.referenceLoad = nil
             self.suggestionReferences = references
         }
+    }
+
+    func openSuggestionOverrides() {
+        isShowingSuggestionOverrides = true
+        refreshSuggestionThresholds()
+    }
+
+    func closeSuggestionOverrides() {
+        isShowingSuggestionOverrides = false
+        clearSuggestionOverridePresentation()
+    }
+
+    private func clearSuggestionOverridePresentation() {
+        referenceLoadID = nil
+        referenceLoad?.cancel()
+        referenceLoad = nil
+        suggestionOverrides = []
+        suggestionReferences = [:]
     }
 
     func setSuggestionDefault(method: SuggestionScoreThresholdMethod, minScore: Double) {
@@ -503,7 +524,7 @@ struct AppModelSettingsView: View {
                             model.setSuggestionDefault(method: .personalAdamW, minScore: $0)
                         }
                         Button("按标签覆盖…") {
-                            model.refreshSuggestionThresholds()
+                            model.openSuggestionOverrides()
                             showingOverrides = true
                         }
                         .persistentHelp("打开按标签设置页，为不同标签单独调整各类建议的最低分数。")
@@ -522,7 +543,9 @@ struct AppModelSettingsView: View {
 
         }
         .frame(width: 680, height: 620)
-        .sheet(isPresented: $showingOverrides) { SuggestionThresholdOverridesSheet(model: model) }
+        .sheet(isPresented: $showingOverrides, onDismiss: { model.closeSuggestionOverrides() }) {
+            SuggestionThresholdOverridesSheet(model: model)
+        }
         .onAppear {
             model.refreshSuggestionThresholds()
             idlePrewarmSettings.refresh()
