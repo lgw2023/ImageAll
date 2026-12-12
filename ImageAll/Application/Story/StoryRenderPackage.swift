@@ -134,10 +134,8 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
                     _ = try related.videoClip?.validatedFrameRange(actualDurationMs: durationMs)
                 }
                 let hasAudio = try await !source.loadTracks(withMediaType: .audio).isEmpty
-                let hash = try Self.fileSHA256(destination)
-                guard hash == frozen.sha256.map({ String(format: "%02x", $0) }).joined() else {
-                    throw TimeStoryError.storyPackageExportFailed("视频冻结摘要不一致")
-                }
+                // Validate the frozen copy against this digest in the final package pass.
+                let hash = frozen.sha256.map { String(format: "%02x", $0) }.joined()
                 packageAssetIDBySource[shot.assetID] = packageAssetID
                 packageAssets.append(.init(assetID: packageAssetID, relativePath: relativePath,
                     mediaType: isMP4 ? "video/mp4" : "video/quicktime",
@@ -153,7 +151,7 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
             let sourceData = try await media.loadStoryImage(assetID: shot.assetID)
             try Self.writeNormalizedJPEG(sourceData, to: destination,
                                          mode: shot.presentationMode, aspect: aspect)
-            let hash = try Self.fileSHA256(destination)
+            let hash = try OpenMontageTaskFileValidation.sha256(destination)
             packageAssetIDBySource[shot.assetID] = packageAssetID
             packageAssets.append(.init(
                 assetID: packageAssetID,
@@ -177,7 +175,7 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
             let didAccess = resolved.startAccessingSecurityScopedResource()
             defer { if didAccess { resolved.stopAccessingSecurityScopedResource() } }
             let (extensionName, mediaType) = try Self.supportedAudioType(resolved)
-            let beforeHash = try Self.fileSHA256(resolved)
+            let beforeHash = try OpenMontageTaskFileValidation.sha256(resolved)
             let assetID = Self.opaqueID(
                 prefix: "audio",
                 components: [project.id.uuidString, beforeHash]
@@ -185,9 +183,8 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
             let relativePath = "assets/\(assetID).\(extensionName)"
             let copied = staging.appendingPathComponent(relativePath)
             try fileManager.copyItem(at: resolved, to: copied)
-            let copiedHash = try Self.fileSHA256(copied)
-            let afterHash = try Self.fileSHA256(resolved)
-            guard beforeHash == copiedHash, beforeHash == afterHash else {
+            let afterHash = try OpenMontageTaskFileValidation.sha256(resolved)
+            guard beforeHash == afterHash else {
                 throw TimeStoryError.storyPackageExportFailed("配乐在导出期间发生变化")
             }
             packageAssets.append(.init(
@@ -195,7 +192,7 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
                 relativePath: relativePath,
                 mediaType: mediaType,
                 sourceContentVersion: "sha256:\(beforeHash)",
-                renderFileSHA256: copiedHash
+                renderFileSHA256: beforeHash
             ))
             audio = .init(
                 assetID: assetID,
@@ -459,7 +456,7 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
             }
             let file = packageRoot.appendingPathComponent(asset.relativePath)
             guard FileManager.default.fileExists(atPath: file.path),
-                  try fileSHA256(file) == asset.renderFileSHA256
+                  try OpenMontageTaskFileValidation.sha256(file) == asset.renderFileSHA256
             else {
                 throw TimeStoryError.storyPackageExportFailed("素材哈希校验失败")
             }
@@ -527,18 +524,6 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
 
     private static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func fileSHA256(_ url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let data = try handle.read(upToCount: 1_048_576) ?? Data()
-            if data.isEmpty { break }
-            hasher.update(data: data)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static var encoder: JSONEncoder {

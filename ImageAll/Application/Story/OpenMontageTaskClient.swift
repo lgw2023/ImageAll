@@ -172,10 +172,13 @@ enum OpenMontageTaskFileValidation {
         defer { try? handle.close() }
         var hasher = SHA256()
         while true {
-            guard let data = try handle.read(upToCount: 1_048_576), !data.isEmpty else {
-                break
+            // Release the Foundation read buffer before hashing the next chunk.
+            let readBytes = try autoreleasepool {
+                guard let data = try handle.read(upToCount: 1_048_576), !data.isEmpty else { return false }
+                hasher.update(data: data)
+                return true
             }
-            hasher.update(data: data)
+            if !readBytes { break }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }

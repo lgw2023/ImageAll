@@ -1306,9 +1306,9 @@ final class TimeStoryFeatureTests: XCTestCase {
             videoClip: .init(inPointMs: 0, outPointMs: 500, sourceDurationMs: 1000, originalAudioGain: 0))
         let source = root.appendingPathComponent("source.mp4")
         try await FixtureMixedStoryMedia.makeMovingVideo(at: source)
-        let exporter = StoryRenderPackageExporter(media: FixtureMixedStoryMedia(
-            images: [photo.assetID: try edgeMarkedPNG(width: 300, height: 200)], video: source),
-            validator: PassingStoryValidator())
+        let media = FixtureMixedStoryMedia(
+            images: [photo.assetID: try edgeMarkedPNG(width: 300, height: 200)], video: source)
+        let exporter = StoryRenderPackageExporter(media: media, validator: PassingStoryValidator())
         let destination = root.appendingPathComponent("mixed.storyrenderpackage")
         _ = try await exporter.export(project: project, aspect: .landscape, destinationURL: destination) { _ in }
         let document = try packageDocument(at: destination)
@@ -1334,6 +1334,17 @@ final class TimeStoryFeatureTests: XCTestCase {
             try FileManager.default.copyItem(at: destination, to: saved)
         }
         let before = try Data(contentsOf: destination.appendingPathComponent("story.json"))
+        var wrongDigest = media
+        wrongDigest.frozenDigest = Data(repeating: 0, count: 32)
+        let wrongDigestExporter = StoryRenderPackageExporter(media: wrongDigest, validator: PassingStoryValidator())
+        do {
+            _ = try await wrongDigestExporter.export(project: project, aspect: .landscape, destinationURL: destination) { _ in }
+            XCTFail("A mismatched frozen digest must not replace the published package")
+        } catch TimeStoryError.storyPackageExportFailed(let detail) {
+            XCTAssertEqual(detail, "素材哈希校验失败")
+        }
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("story.json")), before)
+
         project.shots[1].videoClip?.sourceDurationMs = 999
         do {
             _ = try await exporter.export(project: project, aspect: .landscape, destinationURL: destination) { _ in }
@@ -3422,6 +3433,7 @@ private struct FixtureMixedStoryMedia: TimeStoryMediaLoading {
 
     let images: [UUID: Data]
     let video: URL
+    var frozenDigest: Data?
     func loadStoryImage(assetID: UUID) async throws -> Data {
         guard let image = images[assetID] else { throw TimeStoryError.noCandidates }
         return image
@@ -3430,6 +3442,6 @@ private struct FixtureMixedStoryMedia: TimeStoryMediaLoading {
         try FileManager.default.copyItem(at: video, to: destination)
         let bytes = try Data(contentsOf: destination)
         return TimeStoryFrozenVideo(url: destination, contentRevision: expectedRevision, durationMs: 1000,
-            mediaType: "public.mpeg-4", byteCount: Int64(bytes.count), sha256: Data(SHA256.hash(data: bytes)))
+            mediaType: "public.mpeg-4", byteCount: Int64(bytes.count), sha256: frozenDigest ?? Data(SHA256.hash(data: bytes)))
     }
 }

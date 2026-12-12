@@ -761,7 +761,9 @@ extension FolderVideoAnalysisService {
                     Darwin.pread(fd, $0.baseAddress, min($0.count, Int(identity.size - offset)), off_t(offset))
                 }
                 guard count > 0 else { throw FeaturePrintError.sourceChanged }
-                hash.update(data: Data(buffer.prefix(count)))
+                buffer.withUnsafeBytes {
+                    hash.update(bufferPointer: UnsafeRawBufferPointer(start: $0.baseAddress, count: count))
+                }
                 var written = 0
                 while written < count {
                     try checkCancellation()
