@@ -4,6 +4,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
@@ -1315,7 +1316,22 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
 
     private var entries: [Key: Entry] = [:]
 
-    func run(
+    func loadSquare(
+        assetID: UUID,
+        contentRevision: Int?,
+        epoch: Int,
+        service: any LibraryWorkspacePort,
+        scheduler: LibraryThumbnailLoadScheduler
+    ) async throws -> LibraryImagePayload {
+        try await run(assetID: assetID, contentRevision: contentRevision, epoch: epoch) {
+            try await scheduler.withPermit {
+                try Task.checkCancellation()
+                return try await service.loadThumbnailPayload(assetID: assetID, contentRevision: contentRevision)
+            }
+        }
+    }
+
+    private func run(
         assetID: UUID,
         contentRevision: Int?,
         epoch: Int,
@@ -1386,10 +1402,10 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
     }
 }
 
-/// Main-actor thumbnail bytes with a true least-recently-used eviction order.
+/// Thumbnail bytes with a true least-recently-used eviction order.
 /// Generation-stamped records keep both reads and writes O(1) in the common
 /// path while avoiding `removeAll` and `removeFirst` work during scrolling.
-struct LibraryThumbnailMemoryCache {
+struct LibraryThumbnailMemoryCache: Sendable {
     private struct Entry {
         let payload: LibraryImagePayload
         let version: Int
@@ -1421,12 +1437,16 @@ struct LibraryThumbnailMemoryCache {
     var count: Int { entries.count }
 
     mutating func data(for assetID: UUID, contentRevision: Int? = nil) -> Data? {
+        payload(for: assetID, contentRevision: contentRevision)?.data
+    }
+
+    mutating func payload(for assetID: UUID, contentRevision: Int?) -> LibraryImagePayload? {
         guard let entry = entries[assetID],
               contentRevision == nil || entry.payload.contentRevision == contentRevision
         else { return nil }
         recordAccess(for: assetID)
         compactOrderIfNeeded()
-        return entry.payload.data
+        return entry.payload
     }
 
     func version(for assetID: UUID) -> Int {
@@ -1513,6 +1533,17 @@ struct LibraryThumbnailMemoryCache {
         }
         orderHead = 0
     }
+}
+
+private struct LibraryThumbnailLoadState: Sendable {
+    var epoch = 0
+    var cache = LibraryThumbnailMemoryCache(capacity: 3_000)
+}
+
+private enum LibraryPreferredThumbnailPayload: Sendable {
+    case original(LibraryImagePayload)
+    case square(LibraryImagePayload)
+    case cachedSquare(LibraryImagePayload)
 }
 
 @MainActor
@@ -1881,11 +1912,11 @@ final class LibraryWorkspaceModel: ObservableObject {
     private var needsReviewQueueRefreshAfterRead = false
     private var hasAppPersonalSampleSuggestionResult = false
     private var hiddenRecycledAssetIDs: Set<UUID> = []
-    private var thumbnailMemoryCache = LibraryThumbnailMemoryCache(capacity: 3_000)
+    private let thumbnailLoads = OSAllocatedUnfairLock(initialState: LibraryThumbnailLoadState())
     private let decodedThumbnailCache = LibraryDecodedThumbnailCache()
     private let thumbnailLoadGate: LibraryThumbnailLoadScheduler
     private let thumbnailLoadInFlight = LibraryThumbnailLoadInFlightCoordinator()
-    private var thumbnailLoadEpoch = 0
+    private var thumbnailLoadEpoch: Int { thumbnailLoads.withLock { $0.epoch } }
     private var thumbnailSystemicFailureAssetIDs: Set<UUID> = []
     private var thumbnailSystemicFailureWindowStartedAtNanoseconds: UInt64?
     private var thumbnailRecoveryTask: Task<Void, Never>?
@@ -6954,9 +6985,11 @@ final class LibraryWorkspaceModel: ObservableObject {
             sourceSimilarityIndexStatus = nil
             assetPageRequestID = UUID()
             reviewPageRequestID = UUID()
-            thumbnailLoadEpoch &+= 1
+            thumbnailLoads.withLock {
+                $0.epoch &+= 1
+                $0.cache.removeAll()
+            }
             resetThumbnailRecoveryForContextChange()
-            thumbnailMemoryCache.removeAll()
             decodedThumbnailCache.removeAll()
             selectedAssetIDs = []
             selectedReviewItemID = nil
@@ -7257,7 +7290,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         // Invalidate a page query started by the prior sidebar selection even
         // before the newest navigation task gets scheduled on the main actor.
         assetPageRequestID = UUID()
-        thumbnailLoadEpoch &+= 1
+        thumbnailLoads.withLock { $0.epoch &+= 1 }
         resetThumbnailRecoveryForContextChange()
         return requestID
     }
@@ -7394,11 +7427,11 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func cachedThumbnailData(for assetID: UUID, contentRevision: Int? = nil) -> Data? {
-        thumbnailMemoryCache.data(for: assetID, contentRevision: contentRevision)
+        thumbnailLoads.withLock { $0.cache.data(for: assetID, contentRevision: contentRevision) }
     }
 
     func thumbnailCacheVersion(for assetID: UUID) -> Int {
-        thumbnailMemoryCache.version(for: assetID)
+        thumbnailLoads.withLock { $0.cache.version(for: assetID) }
     }
 
     func cachedThumbnailImage(
@@ -7436,7 +7469,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func rememberThumbnailData(_ data: Data, for assetID: UUID, contentRevision: Int? = nil) {
-        thumbnailMemoryCache.store(data, for: assetID, contentRevision: contentRevision)
+        thumbnailLoads.withLock { _ = $0.cache.store(data, for: assetID, contentRevision: contentRevision) }
     }
 
     func loadThumbnailResult(assetID: UUID, contentRevision: Int? = nil) async -> AssetThumbnailLoadResult {
@@ -7446,38 +7479,57 @@ final class LibraryWorkspaceModel: ObservableObject {
     private func loadThumbnailResult(
         assetID: UUID,
         contentRevision: Int? = nil,
-        recordsSystemicFailure: Bool
+        recordsSystemicFailure: Bool,
+        aspectMode: LibraryThumbnailAspectMode = .square
     ) async -> AssetThumbnailLoadResult {
-        if let cached = cachedThumbnailData(for: assetID, contentRevision: contentRevision) {
+        if aspectMode == .square, let cached = cachedThumbnailData(for: assetID, contentRevision: contentRevision) {
             return .loaded(cached)
         }
-        let service = service
         let loadEpoch = thumbnailLoadEpoch
-        let loadGate = thumbnailLoadGate
         do {
-            let payload = try await thumbnailLoadInFlight.run(
-                assetID: assetID,
-                contentRevision: contentRevision,
-                epoch: loadEpoch
-            ) {
-                try await loadGate.withPermit {
-                    try Task.checkCancellation()
-                    return try await service.loadThumbnailPayload(assetID: assetID, contentRevision: contentRevision)
+            let resolved: LibraryPreferredThumbnailPayload
+            if aspectMode == .original {
+                resolved = try await fetchPreferredThumbnail(
+                    assetID: assetID, contentRevision: contentRevision, epoch: loadEpoch
+                )
+            } else {
+                resolved = .square(try await thumbnailLoadInFlight.loadSquare(
+                    assetID: assetID, contentRevision: contentRevision, epoch: loadEpoch,
+                    service: service, scheduler: thumbnailLoadGate
+                ))
+            }
+            guard !Task.isCancelled, loadEpoch == thumbnailLoadEpoch else { return .cancelled }
+
+            let payload: LibraryImagePayload
+            let isSquare: Bool
+            switch resolved {
+            case let .original(value):
+                payload = value
+                isSquare = false
+            case let .square(value):
+                payload = value
+                isSquare = true
+            case let .cachedSquare(value):
+                if thumbnailLoads.withLock({
+                    $0.cache.containsNewerRevision(assetID: assetID, than: value.contentRevision)
+                }) { return .cancelled }
+                return .loaded(value.data)
+            }
+            guard contentRevision == nil || payload.contentRevision == contentRevision else { return .cancelled }
+            let isCurrent = thumbnailLoads.withLock { state in
+                guard !state.cache.containsNewerRevision(assetID: assetID, than: payload.contentRevision)
+                else { return false }
+                if isSquare {
+                    state.cache.store(payload.data, for: assetID, contentRevision: payload.contentRevision)
                 }
+                return true
             }
-            guard !Task.isCancelled,
-                  loadEpoch == thumbnailLoadEpoch,
-                  contentRevision == nil || payload.contentRevision == contentRevision,
-                  !thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: payload.contentRevision)
-            else { return .cancelled }
-            rememberThumbnailData(payload.data, for: assetID, contentRevision: payload.contentRevision)
-            if recordsSystemicFailure {
-                noteThumbnailLoadSucceeded(assetID: assetID)
-            }
+            guard isCurrent else { return .cancelled }
+            if isSquare, recordsSystemicFailure { noteThumbnailLoadSucceeded(assetID: assetID) }
             return .loaded(payload.data)
-        } catch where Task.isCancelled || loadEpoch != thumbnailLoadEpoch
-            || thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: contentRevision)
-        {
+        } catch where Task.isCancelled || thumbnailLoads.withLock({
+            $0.epoch != loadEpoch || $0.cache.containsNewerRevision(assetID: assetID, than: contentRevision)
+        }) {
             return .cancelled
         } catch is CancellationError {
             return .cancelled
@@ -7486,18 +7538,14 @@ final class LibraryWorkspaceModel: ObservableObject {
         } catch PhotosLibraryError.cloudOnly {
             return .cloudOnly
         } catch PhotosLibraryError.authorizationDenied,
-                PhotosLibraryError.authorizationRestricted
-        {
-            return .unavailable
-        } catch DerivedImageError.derivedAssetNotFound,
+                PhotosLibraryError.authorizationRestricted,
+                DerivedImageError.derivedAssetNotFound,
                 DerivedImageError.derivedAssetIneligible,
                 DerivedImageError.derivedAuthorizationRequired
         {
             return .unavailable
         } catch {
-            if recordsSystemicFailure {
-                noteThumbnailLoadFailed(assetID: assetID)
-            }
+            if recordsSystemicFailure { noteThumbnailLoadFailed(assetID: assetID) }
             return .failed
         }
     }
@@ -7597,40 +7645,47 @@ final class LibraryWorkspaceModel: ObservableObject {
         isRecoveringThumbnails = false
     }
 
-    private func loadOriginalAspectThumbnailResult(
+    // A miss in the auxiliary cache can continue on the same background path.
+    // The square request still shares the normal cache, coalescing and permit.
+    private nonisolated func fetchPreferredThumbnail(
         assetID: UUID,
-        contentRevision: Int?
-    ) async -> AssetThumbnailLoadResult {
+        contentRevision: Int?,
+        epoch: Int
+    ) async throws -> LibraryPreferredThumbnailPayload {
         let service = service
-        let loadEpoch = thumbnailLoadEpoch
         do {
-            let payload = try await thumbnailLoadGate.withPermit {
+            if let payload = try await thumbnailLoadGate.withPermit({
                 try Task.checkCancellation()
                 return try await service.loadOriginalAspectThumbnailPayloadIfCached(
                     assetID: assetID,
                     contentRevision: contentRevision
                 )
+            }) {
+                return .original(payload)
             }
-            guard !Task.isCancelled, loadEpoch == thumbnailLoadEpoch else { return .cancelled }
-            if let payload {
-                guard contentRevision == nil || payload.contentRevision == contentRevision,
-                      !thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: payload.contentRevision)
-                else { return .cancelled }
-                return .loaded(payload.data)
-            }
-        } catch where Task.isCancelled || loadEpoch != thumbnailLoadEpoch
-            || thumbnailMemoryCache.containsNewerRevision(assetID: assetID, than: contentRevision)
-        {
-            return .cancelled
+        } catch where Task.isCancelled || thumbnailLoads.withLock({
+            $0.epoch != epoch || $0.cache.containsNewerRevision(assetID: assetID, than: contentRevision)
+        }) {
+            throw CancellationError()
         } catch is CancellationError {
-            return .cancelled
+            throw CancellationError()
         } catch DerivedImageError.derivedSourceChanged where contentRevision != nil {
-            return .cancelled
+            throw CancellationError()
         } catch {
-            // The original-aspect cache is auxiliary. Any miss or read failure
-            // keeps the primary square thumbnail available.
+            // The auxiliary cache must not mask a usable square thumbnail.
         }
-        return await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision)
+        try Task.checkCancellation()
+        let cached = try thumbnailLoads.withLock { state in
+            guard state.epoch == epoch,
+                  contentRevision == nil || !state.cache.containsNewerRevision(assetID: assetID, than: contentRevision)
+            else { throw CancellationError() }
+            return state.cache.payload(for: assetID, contentRevision: contentRevision)
+        }
+        if let cached { return .cachedSquare(cached) }
+        return .square(try await thumbnailLoadInFlight.loadSquare(
+            assetID: assetID, contentRevision: contentRevision, epoch: epoch,
+            service: service, scheduler: thumbnailLoadGate
+        ))
     }
 
     /// Retries transient thumbnail failures while the requesting SwiftUI task remains active.
@@ -7663,12 +7718,10 @@ final class LibraryWorkspaceModel: ObservableObject {
             if Task.isCancelled {
                 return .cancelled
             }
-            let result: AssetThumbnailLoadResult = switch aspectMode {
-            case .square:
-                await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision)
-            case .original:
-                await loadOriginalAspectThumbnailResult(assetID: assetID, contentRevision: contentRevision)
-            }
+            let result = await loadThumbnailResult(
+                assetID: assetID, contentRevision: contentRevision,
+                recordsSystemicFailure: true, aspectMode: aspectMode
+            )
             switch result {
             case .loaded, .cloudOnly, .unavailable, .cancelled:
                 return result

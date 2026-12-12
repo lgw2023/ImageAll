@@ -2601,6 +2601,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         let second = await model.loadThumbnailResult(assetID: asset.assetID)
 
         XCTAssertEqual(second, .loaded(payload))
+        let original = await model.loadThumbnailResultWithRetry(assetID: asset.assetID, aspectMode: .original)
+        XCTAssertEqual(original, .loaded(payload))
         XCTAssertEqual(service.thumbnailLoadCallCount, 1)
     }
 
