@@ -202,6 +202,17 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
         }
     }
 
+    func testFeaturePrintBucketKeyPreservesTiesAndSkipsInvalidPlanes() {
+        var planes = [[Float]](repeating: [-1, -1], count: 65)
+        planes[0] = [1, -1]
+        planes[1] = [1]
+        planes[2] = [.nan, 1]
+        planes[63] = [1, 1]
+        planes[64] = [1, 1]
+        XCTAssertEqual(FeaturePrintLSH.bucketKey(vector: [1, 1], planes: planes), (UInt64(1) << 63) | 1)
+        XCTAssertEqual(FeaturePrintLSH.bucketKey(vector: [], planes: [[], [1], []]), 0b101)
+    }
+
     func testLargeUnknownDateStyleBucketBoundsFeatureDistanceWorkAndKeepsClosePair() {
         let count = 1_024
         let ids = (0..<count).map { index in

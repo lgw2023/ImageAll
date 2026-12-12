@@ -25,18 +25,25 @@ enum FeaturePrintLSH {
     /// Sign-of-dot-product bucket key. Planes whose dimension does not match `vector` are
     /// skipped defensively (should not happen once a source's planes are fixed).
     static func bucketKey(vector: [Float], planes: [[Float]]) -> UInt64 {
-        var key: UInt64 = 0
-        for (index, plane) in planes.enumerated() where index < 64 {
-            guard plane.count == vector.count else { continue }
-            var dot = 0.0
-            for i in 0..<vector.count {
-                dot += Double(vector[i]) * Double(plane[i])
+        vector.withUnsafeBufferPointer { values in
+            var key: UInt64 = 0
+            for (index, plane) in planes.prefix(64).enumerated() where plane.count == values.count {
+                let dot = plane.withUnsafeBufferPointer { weights -> Double in
+                    guard let a = values.baseAddress, let b = weights.baseAddress else { return 0 }
+                    var dot = 0.0
+                    var coordinate = 0
+                    while coordinate < values.count {
+                        dot += Double(a[coordinate]) * Double(b[coordinate])
+                        coordinate += 1
+                    }
+                    return dot
+                }
+                if dot >= 0 {
+                    key |= (1 << UInt64(index))
+                }
             }
-            if dot >= 0 {
-                key |= (1 << UInt64(index))
-            }
+            return key
         }
-        return key
     }
 
     /// All keys within Hamming distance `maxHamming` of `key` (inclusive of `key` itself).

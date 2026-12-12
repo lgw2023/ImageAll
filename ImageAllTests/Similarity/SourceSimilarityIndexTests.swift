@@ -127,6 +127,67 @@ final class SourceSimilarityIndexTests: XCTestCase {
         XCTAssertEqual(memberCount, 3)
     }
 
+    func testBuildPersistsPausedBatchAndPublishesTransitiveGroupOnResume() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let bytes = try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: 19, uti: .jpeg))
+        let ids = try (0..<40).map { index in
+            try env.seedAsset(relativePath: "index-\(index).jpg", contents: bytes).assetID
+        }
+        let vectors = Dictionary(uniqueKeysWithValues: ids.enumerated().map { index, id in
+            let magnitude = index < 3 ? [1, 9, 17][index] : 100 + index * 40
+            return (id, [Float](repeating: Float(magnitude), count: 4))
+        })
+        let queue = JobTestSupport.makeQueue(database: env.database)
+        let clock = FixedJobClock(nowMs: JobTestSupport.baseTimeMs)
+        let loader = RecordingAnalysisFeatureLoader(vectors: vectors)
+        let service = SourceSimilarityIndexService(database: env.database, queue: queue, featureLoader: loader, clock: clock)
+        let jobID = try service.enqueueBuild(sourceID: env.sourceID)
+        loader.setCallback { visits in
+            if visits == 17 || visits == ids.count + 1 {
+                _ = try queue.applyStateCommand(JobStateCommand(jobID: jobID, operation: .pause))
+            }
+        }
+        defer { loader.setCallback(nil) }
+
+        func indexedRows() throws -> [(id: String, cluster: String?)] {
+            try env.database.pool.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT asset_id, cluster_id FROM source_similarity_bucket_member
+                    WHERE source_id = ? ORDER BY asset_id
+                    """, arguments: [env.sourceID.uuidString.lowercased()]).map {
+                    (id: $0["asset_id"], cluster: $0["cluster_id"])
+                }
+            }
+        }
+
+        try service.runPending()
+        let firstPause = try queue.fetchJob(id: jobID)
+        XCTAssertEqual(firstPause.state, .paused)
+        XCTAssertEqual(firstPause.progress.completed, 32)
+        XCTAssertEqual(try indexedRows().map(\.id), ids.sorted().prefix(32).map { $0.uuidString.lowercased() })
+
+        let resume = JobStateCommand(jobID: jobID, operation: .resume(notBeforeMs: clock.nowMs))
+        _ = try queue.applyStateCommand(resume)
+        try service.runPending()
+        let secondPause = try queue.fetchJob(id: jobID)
+        XCTAssertEqual(secondPause.state, .paused)
+        XCTAssertEqual(secondPause.progress.completed, ids.count)
+        XCTAssertEqual(try service.status(sourceID: env.sourceID)?.state, .building)
+        let pausedRows = try indexedRows()
+        XCTAssertEqual(pausedRows.count, ids.count)
+        XCTAssertTrue(pausedRows.allSatisfy { $0.cluster == nil })
+
+        _ = try queue.applyStateCommand(resume)
+        try service.runPending()
+        XCTAssertEqual(try queue.fetchJob(id: jobID).state, .completed)
+        XCTAssertEqual(try service.status(sourceID: env.sourceID)?.state, .ready)
+        XCTAssertEqual(try service.status(sourceID: env.sourceID)?.clusterCount, 1)
+        let clustered = try indexedRows().filter { $0.cluster != nil }
+        XCTAssertEqual(clustered.map(\.id), ids.prefix(3).sorted().map { $0.uuidString.lowercased() })
+        XCTAssertEqual(Set(clustered.compactMap(\.cluster)).count, 1)
+    }
+
     func testCandidateAssetIDsRestrictsToNeighborBucketAndExcludesFarVector() throws {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }

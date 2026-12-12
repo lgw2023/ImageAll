@@ -2204,10 +2204,15 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
     }
 }
 
-private final class RecordingAnalysisFeatureLoader: SlimmingFeatureVectorLoading, @unchecked Sendable {
+final class RecordingAnalysisFeatureLoader: SlimmingFeatureVectorLoading, @unchecked Sendable {
     private let lock = NSLock()
+    private let vectors: [UUID: [Float]]
     private var assetIDs: [UUID] = []
     private var callback: (@Sendable (Int) throws -> Void)?
+
+    init(vectors: [UUID: [Float]] = [:]) {
+        self.vectors = vectors
+    }
 
     var reads: [UUID] { lock.withLock { assetIDs } }
 
@@ -2221,7 +2226,7 @@ private final class RecordingAnalysisFeatureLoader: SlimmingFeatureVectorLoading
             return (assetIDs.count, self.callback)
         }
         try callback?(count)
-        return nil
+        return vectors[assetID]
     }
 }
 

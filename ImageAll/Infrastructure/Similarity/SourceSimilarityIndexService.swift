@@ -659,7 +659,7 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
             let progressTotal = current.totalAssetCount + 1
 
             while true {
-                if try hasControlRequest(jobID: lease.jobID) {
+                if try queue.controlRequest(forLease: lease) != .none {
                     return JobHandlerExecutionResult(
                         outcome: .continue,
                         checkpoint: try SourceSimilarityIndexJobFactory.encodeCheckpoint(current),
@@ -680,6 +680,7 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                         continue
                     }
                     var cachedPlanes: [[Float]]?
+                    var indexedMembers: [(member: Member, bucketKey: UInt64)] = []
                     for member in batch {
                         guard let vector = try? featureLoader.featureVector(assetID: member.assetID) else {
                             continue
@@ -702,59 +703,58 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                         }
                         guard let planes = cachedPlanes, !planes.isEmpty else { continue }
                         let key = FeaturePrintLSH.bucketKey(vector: vector, planes: planes)
-                        try insertMember(
-                            sourceID: sourceID,
-                            mediaKind: mediaKind,
-                            assetID: member.assetID,
-                            contentRevision: member.contentRevision,
-                            bucketKey: key
-                        )
+                        indexedMembers.append((member, key))
                     }
                     current.nextOffset += batch.count
                     if let settled = try commitProgress(
                         lease: lease,
                         state: current,
-                        progressTotal: progressTotal
+                        progressTotal: progressTotal,
+                        businessWork: { db in
+                            try writeMembers(db, sourceID: sourceID, mediaKind: mediaKind, members: indexedMembers)
+                        }
                     ) {
                         return settled
                     }
                 case .clustering:
-                    let (clusterCount, indexedCount) = try clusterAndFinalize(
+                    let (assignments, indexedCount) = try clusterAssignments(
                         sourceID: sourceID,
                         mediaKind: mediaKind
                     )
                     let finalCheckpoint = try SourceSimilarityIndexJobFactory.encodeCheckpoint(current)
                     let finalProgress = JobProgress(completed: progressTotal, total: progressTotal)
-                    _ = try queue.commitLeaseProtectedBatch(
-                        input: SafeBatchCommitInput(
-                            lease: lease,
-                            outcome: .completed,
-                            checkpoint: finalCheckpoint,
-                            progress: finalProgress,
-                            leaseDurationMs: SourceSimilarityIndexJobFactory.leaseDurationMs
-                        )
-                    ) { db in
+                    let snapshot = try queue.commitLeaseProtectedBatch(lease: lease) { db in
+                        guard let persisted = try JobRowReader.fetchSnapshot(db, jobID: lease.jobID) else {
+                            throw JobQueueError.jobNotFound(lease.jobID)
+                        }
+                        guard persisted.controlRequest == .none else {
+                            return SafeBatchCommitInput(lease: lease, outcome: .continue,
+                                checkpoint: finalCheckpoint, progress: persisted.progress)
+                        }
+                        try writeAssignments(db, sourceID: sourceID, mediaKind: mediaKind, assignments: assignments)
                         try markReady(
                             db,
                             sourceID: sourceID,
                             mediaKind: mediaKind,
                             assetCount: current.totalAssetCount,
                             indexedCount: indexedCount,
-                            clusterCount: clusterCount,
+                            clusterCount: Set(assignments.values).count,
                             nowMs: clock.nowMs
                         )
+                        return SafeBatchCommitInput(lease: lease, outcome: .completed,
+                            checkpoint: finalCheckpoint, progress: finalProgress)
                     }
                     return JobHandlerExecutionResult(
-                        outcome: .completed,
+                        outcome: snapshot.state == .completed ? .completed : .continue,
                         checkpoint: finalCheckpoint,
-                        progress: finalProgress,
+                        progress: snapshot.progress,
                         settledByHandler: true
                     )
                 }
             }
         } catch {
             let message = String(describing: error)
-            try? database.pool.write { db in
+            try? queue.runLeaseProtectedTransaction(lease: lease) { db in
                 try markFailed(
                     db,
                     sourceID: sourceID,
@@ -863,43 +863,37 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         return row.featurePrintMaxL2
     }
 
-    private func insertMember(
+    private func writeMembers(
+        _ db: Database,
         sourceID: UUID,
         mediaKind: MediaKind,
-        assetID: UUID,
-        contentRevision: Int,
-        bucketKey: UInt64
+        members: [(member: Member, bucketKey: UInt64)]
     ) throws {
-        try database.pool.write { db in
-            try db.execute(
-                sql: """
-                INSERT INTO source_similarity_bucket_member (
-                    source_id, media_kind, asset_id, content_revision, bucket_key, cluster_id
-                ) VALUES (?, ?, ?, ?, ?, NULL)
-                ON CONFLICT(source_id, media_kind, asset_id) DO UPDATE SET
-                    content_revision = excluded.content_revision,
-                    bucket_key = excluded.bucket_key,
-                    cluster_id = NULL
-                """,
-                arguments: [
-                    sourceID.uuidString.lowercased(),
-                    mediaKind.rawValue,
-                    assetID.uuidString.lowercased(),
-                    contentRevision,
-                    Int64(bitPattern: bucketKey),
-                ]
-            )
+        guard !members.isEmpty else { return }
+        let sourceKey = sourceID.uuidString.lowercased()
+        let statement = try db.makeStatement(sql: """
+            INSERT INTO source_similarity_bucket_member (
+                source_id, media_kind, asset_id, content_revision, bucket_key, cluster_id
+            ) VALUES (?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(source_id, media_kind, asset_id) DO UPDATE SET
+                content_revision = excluded.content_revision,
+                bucket_key = excluded.bucket_key,
+                cluster_id = NULL
+            """)
+        for (member, bucketKey) in members {
+            try statement.execute(arguments: [sourceKey, mediaKind.rawValue, member.assetID.uuidString.lowercased(),
+                member.contentRevision, Int64(bitPattern: bucketKey)])
         }
     }
 
-    private func clusterAndFinalize(
+    private func clusterAssignments(
         sourceID: UUID,
         mediaKind: MediaKind
-    ) throws -> (clusterCount: Int, indexedCount: Int) {
+    ) throws -> (assignments: [UUID: String], indexedCount: Int) {
         let maxL2 = try loadMaxL2(sourceID: sourceID, mediaKind: mediaKind)
         let pruningLimit = SimilarityVectorMath.l2PruningLimit(radius: maxL2)
-        let members = try database.pool.read { db -> [(assetID: UUID, bucketKey: Int64)] in
-            let rows = try Row.fetchAll(
+        let (buckets, indexedCount) = try database.pool.read { db -> ([Int64: [UUID]], Int) in
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
                 SELECT asset_id, bucket_key
@@ -908,84 +902,75 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                 """,
                 arguments: [sourceID.uuidString.lowercased(), mediaKind.rawValue]
             )
-            return rows.compactMap { row -> (assetID: UUID, bucketKey: Int64)? in
+            var buckets: [Int64: [UUID]] = [:]
+            var count = 0
+            while let row = try rows.next() {
                 let rawID: String = row["asset_id"]
-                guard let assetID = UUID(uuidString: rawID) else { return nil }
-                let bucketKey: Int64 = row["bucket_key"]
-                return (assetID, bucketKey)
+                guard let assetID = UUID(uuidString: rawID) else { continue }
+                buckets[row["bucket_key"], default: []].append(assetID)
+                count += 1
             }
-        }
-
-        var byBucket: [Int64: [UUID]] = [:]
-        for member in members {
-            byBucket[member.bucketKey, default: []].append(member.assetID)
+            return (buckets, count)
         }
 
         var clusterAssignments: [UUID: String] = [:]
-        for assetIDs in byBucket.values {
+        for assetIDs in buckets.values {
             guard assetIDs.count >= 2 else { continue }
-            let sorted = assetIDs.sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
-            var vectors: [UUID: [Float]] = [:]
-            for assetID in sorted {
-                if let vector = try? featureLoader.featureVector(assetID: assetID) {
-                    vectors[assetID] = vector
-                }
-            }
-            var adjacency: [UUID: Set<UUID>] = Dictionary(uniqueKeysWithValues: sorted.map { ($0, []) })
-            for i in 0..<sorted.count {
-                guard let leftVector = vectors[sorted[i]] else { continue }
-                for j in (i + 1)..<sorted.count {
-                    guard let rightVector = vectors[sorted[j]],
-                          let distance = SimilarityVectorMath.l2Distance(leftVector, rightVector, pruningLimit: pruningLimit),
-                          distance <= maxL2
-                    else { continue }
-                    adjacency[sorted[i], default: []].insert(sorted[j])
-                    adjacency[sorted[j], default: []].insert(sorted[i])
-                }
+            var unseen = assetIDs.sorted().compactMap { assetID -> (id: UUID, vector: [Float])? in
+                guard let vector = try? featureLoader.featureVector(assetID: assetID) else { return nil }
+                return (assetID, vector)
             }
 
-            var visited: Set<UUID> = []
-            for assetID in sorted {
-                if visited.contains(assetID) { continue }
-                var component: [UUID] = []
-                var stack = [assetID]
-                while let node = stack.popLast() {
-                    if visited.contains(node) { continue }
-                    visited.insert(node)
-                    component.append(node)
-                    for neighbor in adjacency[node] ?? [] where !visited.contains(neighbor) {
-                        stack.append(neighbor)
+            while let root = unseen.popLast() {
+                var component = [root]
+                var frontierIndex = 0
+                // A verified edge to an unseen asset extends this component. Pairs
+                // already discovered never need another edge to prove connectivity.
+                while frontierIndex < component.count, !unseen.isEmpty {
+                    let vector = component[frontierIndex].vector
+                    var index = 0
+                    while index < unseen.count {
+                        if let distance = SimilarityVectorMath.l2Distance(
+                            vector, unseen[index].vector, pruningLimit: pruningLimit
+                        ), distance <= maxL2 {
+                            unseen.swapAt(index, unseen.count - 1)
+                            component.append(unseen.removeLast())
+                        } else {
+                            index += 1
+                        }
                     }
+                    frontierIndex += 1
                 }
                 guard component.count >= 2 else { continue }
-                let sortedComponent = component.sorted {
-                    $0.uuidString.lowercased() < $1.uuidString.lowercased()
-                }
+                let sortedComponent = component.map(\.id).sorted()
                 let clusterID = Self.stableClusterID(members: sortedComponent).uuidString.lowercased()
                 for member in sortedComponent {
                     clusterAssignments[member] = clusterID
                 }
             }
         }
+        return (clusterAssignments, indexedCount)
+    }
 
-        try database.pool.write { db in
-            for (assetID, clusterID) in clusterAssignments {
-                try db.execute(
-                    sql: """
-                    UPDATE source_similarity_bucket_member SET cluster_id = ?
-                    WHERE source_id = ? AND media_kind = ? AND asset_id = ?
-                    """,
-                    arguments: [
-                        clusterID,
-                        sourceID.uuidString.lowercased(),
-                        mediaKind.rawValue,
-                        assetID.uuidString.lowercased(),
-                    ]
-                )
-            }
+    private func writeAssignments(
+        _ db: Database,
+        sourceID: UUID,
+        mediaKind: MediaKind,
+        assignments: [UUID: String]
+    ) throws {
+        let sourceKey = sourceID.uuidString.lowercased()
+        try db.execute(sql: """
+            UPDATE source_similarity_bucket_member SET cluster_id = NULL
+            WHERE source_id = ? AND media_kind = ? AND cluster_id IS NOT NULL
+            """, arguments: [sourceKey, mediaKind.rawValue])
+        guard !assignments.isEmpty else { return }
+        let statement = try db.makeStatement(sql: """
+            UPDATE source_similarity_bucket_member SET cluster_id = ?
+            WHERE source_id = ? AND media_kind = ? AND asset_id = ?
+            """)
+        for (assetID, clusterID) in assignments {
+            try statement.execute(arguments: [clusterID, sourceKey, mediaKind.rawValue, assetID.uuidString.lowercased()])
         }
-
-        return (Set(clusterAssignments.values).count, members.count)
     }
 
     private static func stableClusterID(members: [UUID]) -> UUID {
@@ -1059,10 +1044,6 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         )
     }
 
-    private func hasControlRequest(jobID: UUID) throws -> Bool {
-        try queue.fetchJob(id: jobID).controlRequest != .none
-    }
-
     private func progress(
         state: SourceSimilarityIndexJobFactory.Checkpoint,
         progressTotal: Int
@@ -1079,18 +1060,20 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
     private func commitProgress(
         lease: JobLeaseToken,
         state: SourceSimilarityIndexJobFactory.Checkpoint,
-        progressTotal: Int
+        progressTotal: Int,
+        businessWork: (Database) throws -> Void
     ) throws -> JobHandlerExecutionResult? {
         let checkpoint = try SourceSimilarityIndexJobFactory.encodeCheckpoint(state)
         let progressValue = progress(state: state, progressTotal: progressTotal)
-        let snapshot = try queue.submitSafeBatch(
-            SafeBatchCommitInput(
+        let snapshot = try queue.commitLeaseProtectedBatch(
+            input: SafeBatchCommitInput(
                 lease: lease,
                 outcome: .continue,
                 checkpoint: checkpoint,
                 progress: progressValue,
                 leaseDurationMs: SourceSimilarityIndexJobFactory.leaseDurationMs
-            )
+            ),
+            businessWork: businessWork
         )
         guard snapshot.state != .running else { return nil }
         return JobHandlerExecutionResult(
