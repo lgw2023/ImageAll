@@ -228,6 +228,11 @@ struct WorldMapWorkspaceView: View {
         case failed(String)
     }
 
+    private struct CatalogRequest {
+        let id = UUID()
+        let query: WorldMapCatalogQuery
+    }
+
     let model: LibraryWorkspaceModel
     @Binding var navigationState: WorldMapNavigationState
     let onBrowseCluster: (WorldMapGalleryScope) -> Void
@@ -243,7 +248,7 @@ struct WorldMapWorkspaceView: View {
     @State private var selectionRequestID = UUID()
     @State private var previewAsset: WorldMapCatalogAsset?
     @State private var viewport: WorldMapViewport?
-    @State private var catalogRequestID = UUID()
+    @State private var catalogRequest: CatalogRequest
     @State private var showPlaceResolution = false
     @State private var showLocationBackfill = false
     @State private var mapControlsTopInset: CGFloat = 160
@@ -261,6 +266,7 @@ struct WorldMapWorkspaceView: View {
         let viewportQuery = navigationState.wrappedValue.viewport?.catalogQuery ?? .global
         let initialQuery = WorldMapCatalogQuery(bounds: viewportQuery.bounds,
             maximumClusters: viewportQuery.maximumClusters, mediaScope: scope == .photos ? nil : scope)
+        _catalogRequest = State(initialValue: CatalogRequest(query: initialQuery))
         let cachedSnapshot = model.cachedWorldMapSnapshot(query: initialQuery)
         let cachedClusters = cachedSnapshot?.clusters.map(Self.renderCluster) ?? []
         _catalogState = State(
@@ -326,34 +332,33 @@ struct WorldMapWorkspaceView: View {
             }
         }
         .accessibilityIdentifier("worldMapWorkspace")
-        .task {
-            await loadCatalog(query: navigationState.viewport?.catalogQuery ?? .global)
+        .task(id: catalogRequest.id, priority: .utility) { [request = catalogRequest] in
+            await loadCatalog(request)
+        }
+        .onDisappear {
+            selectionRequestID = UUID()
+            if case .loading = clusterSelectionState { clusterSelectionState = .idle }
         }
         .onChange(of: mediaScope) { _, _ in
             navigationState.mediaScope = mediaScope
-            catalogRequestID = UUID()
             catalogClustersByID = [:]
             clearSelection()
             previewAsset = nil
             hasCatalogSnapshot = false
             catalogSnapshot = .empty
             clusters = []
-            Task { await loadCatalog(query: viewport?.catalogQuery ?? .global) }
+            requestCatalog(query: viewport?.catalogQuery ?? .global)
         }
         .sheet(item: $previewAsset) { asset in
             WorldMapPhotoPreview(asset: asset, model: model)
         }
         .sheet(isPresented: $showPlaceResolution) {
             WorldMapPlaceResolutionSheet(model: model) {
-                Task {
-                    await loadCatalog(query: viewport?.catalogQuery ?? .global)
-                }
+                requestCatalog(query: viewport?.catalogQuery ?? .global)
             }
         }
         .sheet(isPresented: $showLocationBackfill, onDismiss: {
-            Task {
-                await loadCatalog(query: viewport?.catalogQuery ?? .global)
-            }
+            requestCatalog(query: viewport?.catalogQuery ?? .global)
         }) {
             WorldMapLocationBackfillSheet(model: model)
         }
@@ -712,17 +717,12 @@ struct WorldMapWorkspaceView: View {
         case let .cameraChanged(newViewport):
             viewport = newViewport
             navigationState.viewport = newViewport
-            Task {
-                await loadCatalog(query: newViewport.catalogQuery)
-            }
+            requestCatalog(query: newViewport.catalogQuery)
         case let .clusterClicked(id):
             guard clusters.contains(where: { $0.id == id }) else { return }
             selectedClusterID = id
             navigationState.selectedClusterID = id
-            clusterSelectionState = .loading
-            Task {
-                await loadSelection(clusterID: id)
-            }
+            requestSelection(clusterID: id)
         case let .renderError(message):
             rendererState = .failed(message)
         }
@@ -732,16 +732,25 @@ struct WorldMapWorkspaceView: View {
         value.formatted(.number.notation(.compactName))
     }
 
-    private func loadCatalog(query: WorldMapCatalogQuery) async {
-        let query = WorldMapCatalogQuery(bounds: query.bounds, maximumClusters: query.maximumClusters,
-                                        mediaScope: mediaScope == .photos ? nil : mediaScope)
-        let requestID = UUID()
-        catalogRequestID = requestID
+    private func requestCatalog(query: WorldMapCatalogQuery) {
+        catalogRequest = CatalogRequest(query: WorldMapCatalogQuery(
+            bounds: query.bounds,
+            maximumClusters: query.maximumClusters,
+            mediaScope: mediaScope == .photos ? nil : mediaScope
+        ))
+    }
+
+    private func isCurrent(_ request: CatalogRequest) -> Bool {
+        !Task.isCancelled && catalogRequest.id == request.id && request.query.effectiveMediaScope == mediaScope
+    }
+
+    private func loadCatalog(_ request: CatalogRequest) async {
+        guard isCurrent(request) else { return }
         let canKeepShowingSnapshot = hasCatalogSnapshot
         catalogState = canKeepShowingSnapshot ? .refreshingCached : .loading
         do {
-            let snapshot = try await model.fetchWorldMapSnapshot(query: query)
-            guard catalogRequestID == requestID else { return }
+            let snapshot = try await model.fetchWorldMapSnapshot(query: request.query)
+            guard isCurrent(request) else { return }
             catalogSnapshot = snapshot
             hasCatalogSnapshot = true
             catalogClustersByID = Dictionary(
@@ -758,13 +767,10 @@ struct WorldMapWorkspaceView: View {
                clusters.contains(where: { $0.id == selectedClusterID }),
                case .idle = clusterSelectionState
             {
-                clusterSelectionState = .loading
-                Task {
-                    await loadSelection(clusterID: selectedClusterID)
-                }
+                requestSelection(clusterID: selectedClusterID)
             }
         } catch {
-            guard catalogRequestID == requestID else { return }
+            guard isCurrent(request) else { return }
             catalogState = canKeepShowingSnapshot
                 ? .cachedFallback("最新位置同步暂不可用")
                 : .failed("目录库查询不可用")
@@ -783,14 +789,21 @@ struct WorldMapWorkspaceView: View {
         )
     }
 
-    private func loadSelection(clusterID: String) async {
+    private func requestSelection(clusterID: String) {
+        let requestID = UUID()
+        selectionRequestID = requestID
+        clusterSelectionState = .loading
+        Task {
+            await loadSelection(clusterID: clusterID, requestID: requestID)
+        }
+    }
+
+    private func loadSelection(clusterID: String, requestID: UUID) async {
+        guard selectionRequestID == requestID, selectedClusterID == clusterID else { return }
         guard let cluster = catalogClustersByID[clusterID] else {
-            guard selectedClusterID == clusterID else { return }
             clusterSelectionState = .failed("地点范围已变化，请重新选择影像塔")
             return
         }
-        let requestID = UUID()
-        selectionRequestID = requestID
         do {
             let selection = try await model.fetchWorldMapSelection(
                 query: cluster.selectionQuery

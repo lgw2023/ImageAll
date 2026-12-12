@@ -480,6 +480,7 @@ protocol LibraryWorkspacePort: Sendable {
     func fetchGalleryOverview() throws -> GalleryOverviewSnapshot
     func cachedWorldMapSnapshot(query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot?
     func fetchWorldMapSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot
+    func loadWorldMapSnapshot(query: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot
     func fetchWorldMapSelection(
         query: WorldMapCatalogSelectionQuery
     ) throws -> WorldMapCatalogSelection
@@ -677,6 +678,15 @@ extension LibraryWorkspacePort {
 
     func fetchWorldMapSnapshot(query _: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
         .empty
+    }
+
+    func loadWorldMapSnapshot(query: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
+        try Task.checkCancellation()
+        let snapshot = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
+            try fetchWorldMapSnapshot(query: query)
+        }
+        try Task.checkCancellation()
+        return snapshot
     }
 
     func fetchWorldMapSelection(

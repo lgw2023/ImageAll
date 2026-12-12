@@ -15599,6 +15599,51 @@ final class WorldMapSpikeTests: XCTestCase {
 }
 
 final class WorldMapCatalogS1Tests: XCTestCase {
+    func testCancellingViewportReadLeavesTheCatalogAvailableForTheNextScope() async throws {
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let repository = GRDBWorldMapCatalogRepository(database: database)
+        let sourceID = UUID(), photo = UUID(), video = UUID()
+        try await database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            try Self.seedAsset(db, id: photo, sourceID: sourceID, index: 0)
+            try Self.seedAsset(db, id: video, sourceID: sourceID, index: 1)
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video' WHERE id = ?",
+                           arguments: [video.uuidString.lowercased()])
+            try Self.seedLocation(db, assetID: photo, latitude: 3, longitude: 179, sourceKind: "embeddedGPS")
+            try Self.seedLocation(db, assetID: video, latitude: 4, longitude: -179, sourceKind: "embeddedGPS")
+        }
+
+        let started = expectation(description: "viewport SQLite statement started")
+        let resumeRead = DispatchSemaphore(value: 0)
+        try await database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event, statement.sql.hasPrefix("WITH bucketed") {
+                    started.fulfill()
+                    _ = resumeRead.wait(timeout: .now() + 6)
+                }
+            }
+        }
+        let read = Task { try await repository.loadSnapshot(query: .global) }
+        await fulfillment(of: [started], timeout: 5)
+        read.cancel()
+        resumeRead.signal()
+        do {
+            _ = try await read.value
+            XCTFail("Cancelled viewport read completed successfully")
+        } catch is CancellationError {
+            // GRDB must release the interrupted reader before the next scope.
+        }
+        try await database.pool.read { $0.trace(options: []) }
+
+        let videoQuery = WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 177, south: 2, east: 183, north: 6), mediaScope: .videos
+        )
+        let next = try await repository.loadSnapshot(query: videoQuery)
+        XCTAssertEqual(next, try repository.fetchSnapshot(query: videoQuery))
+        XCTAssertEqual(next.eligiblePhotoCount, 1)
+        XCTAssertEqual(next.clusters.first?.longitude, -179)
+    }
+
     func testWorldMapSnapshotCacheRestoresProcessedGlobalSnapshotAcrossInstances() throws {
         let cachesDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("imageall-world-map-cache-\(UUID().uuidString)", isDirectory: true)

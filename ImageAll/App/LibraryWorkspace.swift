@@ -12001,10 +12001,7 @@ extension LibraryWorkspaceModel {
     func fetchWorldMapSnapshot(
         query: WorldMapCatalogQuery
     ) async throws -> WorldMapCatalogSnapshot {
-        let service = service
-        return try await Self.offMain(priority: .utility) {
-            try service.fetchWorldMapSnapshot(query: query)
-        }
+        try await service.loadWorldMapSnapshot(query: query)
     }
 
     func fetchWorldMapSelection(

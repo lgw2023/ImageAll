@@ -233,10 +233,21 @@ struct GRDBWorldMapCatalogRepository: Sendable {
     }
 
     func fetchSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
+        try database.pool.read(snapshotReader(query: query))
+    }
+
+    func loadSnapshot(query: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
+        try Task.checkCancellation()
+        return try await database.pool.read(snapshotReader(query: query))
+    }
+
+    private func snapshotReader(
+        query: WorldMapCatalogQuery
+    ) throws -> @Sendable (Database) throws -> WorldMapCatalogSnapshot {
         let normalized = try NormalizedWorldMapCatalogQuery(query)
         let scope = query.effectiveMediaScope
         let eligibility = Self.eligibleMediaWhereSQL(scope: scope)
-        return try database.pool.read { db in
+        return { db in
             let totals = try totalsCache.fetch(from: db, matching: { $0.scope == scope }) { reader in
                 let eligible = try Int.fetchOne(
                     reader,
@@ -1972,8 +1983,8 @@ struct AppleWorldMapPlaceSearcher: WorldMapApplePlaceSearching {
     }
 }
 
-private struct NormalizedWorldMapCatalogQuery {
-    struct Bounds {
+private struct NormalizedWorldMapCatalogQuery: Sendable {
+    struct Bounds: Sendable {
         let west: Double
         let south: Double
         let east: Double
@@ -2423,6 +2434,13 @@ struct ProductionLibraryWorkspaceService:
         query request: WorldMapCatalogQuery
     ) throws -> WorldMapCatalogSnapshot {
         let snapshot = try worldMapCatalog.fetchSnapshot(query: request)
+        worldMapSnapshotCache.store(snapshot, for: request)
+        return snapshot
+    }
+
+    func loadWorldMapSnapshot(query request: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
+        let snapshot = try await worldMapCatalog.loadSnapshot(query: request)
+        try Task.checkCancellation()
         worldMapSnapshotCache.store(snapshot, for: request)
         return snapshot
     }
