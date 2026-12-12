@@ -298,9 +298,23 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
         do {
             try rootAccess.withActiveSourceRoot(sourceID: sourceID, allowManagedPhoneSource: false) { rootURL, bookmark in
                 let watcher = incrementalTracker?.session(sourceID: sourceID, root: FolderIncrementalRoot(rootURL))
+                var isRunning = true
                 if let incrementalTracker, let plan = incrementalTracker.plan(
                     sourceID: sourceID, session: watcher, jobID: lease.jobID, begin: begin
-                ), let observations = readIncrementalObservations(plan: plan, rootURL: rootURL, classifier: classifier),
+                ), let observations = try readIncrementalObservations(
+                    plan: plan, rootURL: rootURL, classifier: classifier,
+                    atWorkBoundary: {
+                        // Renew the lease and honor pause/cancel without publishing a partial burst.
+                        let flushed = try flushBatch(
+                            lease: lease, sourceID: sourceID, generation: begin.generation,
+                            startedDirtyEpoch: begin.startedDirtyEpoch, checkpoint: currentCheckpoint,
+                            observations: &pendingObservations, context: context
+                        )
+                        currentCheckpoint = flushed.checkpoint
+                        isRunning = flushed.jobSnapshot.state == .running
+                        return isRunning
+                    }
+                ),
                    case .valid = rootAccess.validateRootContinuity(at: rootURL) {
                     let checkpoint = FolderReconcileCheckpointV1(
                         generation: begin.generation, startedDirtyEpoch: begin.startedDirtyEpoch,
@@ -326,6 +340,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                         // The lease and generation remain usable for ordinary traversal.
                     }
                 }
+                guard isRunning else { return }
 
                 let session = FolderDirectoryEnumerator(
                     rootURL: rootURL,
@@ -561,12 +576,20 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
     }
 
     private func readIncrementalObservations(
-        plan: FolderIncrementalReconcileTracker.Plan, rootURL: URL, classifier: FolderMediaClassifier
-    ) -> [FolderReconcileAssetObservation]? {
+        plan: FolderIncrementalReconcileTracker.Plan, rootURL: URL, classifier: FolderMediaClassifier,
+        atWorkBoundary: () throws -> Bool
+    ) throws -> [FolderReconcileAssetObservation]? {
         let root = plan.session.root
+        let workUnitLimit = 16
+        let needsBoundaries = plan.paths.count > workUnitLimit
+        func canContinue(at offset: Int) throws -> Bool {
+            guard needsBoundaries, offset > 0, offset.isMultiple(of: workUnitLimit) else { return true }
+            return try atWorkBoundary()
+        }
         var observations: [FolderReconcileAssetObservation] = []
         var identities: [FolderIncrementalFileIdentity] = []
-        for path in plan.paths {
+        for (offset, path) in plan.paths.enumerated() {
+            guard try canContinue(at: offset) else { return nil }
             func read() -> (FolderReconcileAssetObservation, FolderIncrementalFileIdentity)? {
                 guard let name = RelativePathRules.fileName(from: path),
                       !ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(name),
@@ -594,9 +617,14 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
             observations.append(observation)
             identities.append(identity)
         }
-        guard FolderIncrementalRoot(rootURL) == root,
-              zip(plan.paths, identities).allSatisfy({ FolderIncrementalFileIdentity(root: root, relativePath: $0.0) == $0.1 })
-        else { return nil }
+        guard FolderIncrementalRoot(rootURL) == root else { return nil }
+        for (offset, path) in plan.paths.enumerated() {
+            guard try canContinue(at: plan.paths.count + offset) else { return nil }
+            let matches = autoreleasepool {
+                FolderIncrementalFileIdentity(root: root, relativePath: path) == identities[offset]
+            }
+            guard matches else { return nil }
+        }
         return observations
     }
 

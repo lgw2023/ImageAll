@@ -244,6 +244,16 @@ struct FoundationFolderFileSystemEventStreamFactory: FolderFileSystemEventStream
         self.latency = latency
     }
 
+    static func allowsModifiedFileHint(_ rawFlags: FSEventStreamEventFlags) -> Bool {
+        let required = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
+        // A content write can carry an xattr change. The reader still checks
+        // the file's identity, visibility, alias status, and package status.
+        let allowed = required | FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemXattrMod
+        )
+        return rawFlags & required == required && rawFlags & ~allowed == 0
+    }
+
     func start(
         rootURL: URL,
         onEventBatch: @escaping @Sendable (FolderFileSystemEventBatch) -> Void
@@ -294,11 +304,9 @@ private let folderFileSystemEventCallback: FSEventStreamCallback = {
             aggregate.insert(.unmounted)
         }
     }
-    let required = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
-    let allowed = required | FSEventStreamEventFlags(kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemCreated)
     let modifiedFilePaths: [String]?
     if (1...FolderIncrementalReconcileTracker.pathLimit).contains(eventCount),
-       flags.isEmpty, eventFlags.allSatisfy({ $0 & required == required && $0 & ~allowed == 0 }) {
+       flags.isEmpty, eventFlags.allSatisfy(FoundationFolderFileSystemEventStreamFactory.allowsModifiedFileHint) {
         let paths = UnsafeBufferPointer(
             start: eventPaths.assumingMemoryBound(to: Optional<UnsafePointer<CChar>>.self), count: eventCount
         )

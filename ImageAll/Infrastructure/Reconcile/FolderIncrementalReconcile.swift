@@ -41,7 +41,8 @@ struct FolderIncrementalRoot: Equatable, Sendable {
 /// Only a full scan inside the current watcher session can establish coverage.
 /// Paths are hints for the exact automatically enqueued job, never recovery state.
 final class FolderIncrementalReconcileTracker: @unchecked Sendable {
-    static let pathLimit = 16
+    // Keep one settled edit burst within the same bound as a full-scan asset batch.
+    static let pathLimit = FolderEnumerationConfig.productionDefault.assetBatchLimit
 
     struct Session: Equatable, Sendable {
         let id: UUID

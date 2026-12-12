@@ -486,7 +486,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 db: db, assetID: existing.assetID, observation: observation, generation: generation,
                 contentRevision: existing.contentRevision + 1,
                 refreshLocation: fingerprintChanged(existing: existing, observation: observation),
-                nowMs: nowMs, invalidateDigest: true
+                nowMs: nowMs, invalidateDigest: true,
+                updateFileName: existing.fileName?.utf8.elementsEqual(observation.fileName.utf8) != true
             )
         }
     }
@@ -914,7 +915,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         guard let row = try Row.fetchOne(
             db,
             sql: """
-            SELECT a.id AS asset_id, a.source_id, a.relative_path, a.locator_state, a.availability,
+            SELECT a.id AS asset_id, a.source_id, a.relative_path, a.file_name, a.locator_state, a.availability,
                    a.content_revision, a.last_seen_generation,
                    f.size_bytes, f.modified_at_ns, f.resource_id,
                    (
@@ -991,7 +992,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         contentRevision: Int,
         refreshLocation: Bool,
         nowMs: Int64,
-        invalidateDigest: Bool = false
+        invalidateDigest: Bool = false,
+        updateFileName: Bool = true
     ) throws {
         let previousVideoVersion: Int
         if observation.mediaKind == .video {
@@ -1003,10 +1005,29 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
             previousVideoVersion = 0
         }
         let upgradesVideoMetadata = observation.mediaKind == .video && previousVideoVersion < observation.videoMetadataVersion
+        // Mentioning file_name fires the FTS trigger even if its bytes match.
+        let fileNameAssignment = updateFileName ? "file_name = ?," : ""
+        var arguments: StatementArguments = updateFileName ? [observation.fileName] : []
+        arguments += [
+            observation.mediaKind.rawValue,
+            observation.mediaType,
+            observation.mediaKind == .video ? observation.videoMetadataVersion : 0,
+            observation.mediaKind == .video ? observation.videoTechnicalMetadata?.encodedJSON : nil,
+            observation.durationMs,
+            observation.width,
+            observation.height,
+            observation.mediaCreatedAtMs,
+            observation.modifiedAtNs.map { $0 / 1_000_000 },
+            contentRevision,
+            generation,
+            observation.availability.rawValue,
+            nowMs,
+            assetID.uuidString.lowercased(),
+        ]
         try db.execute(
             sql: """
             UPDATE asset SET
-                file_name = ?,
+                \(fileNameAssignment)
                 media_kind = ?,
                 media_type = ?,
                 video_metadata_version = ?,
@@ -1022,23 +1043,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 record_updated_at_ms = ?
             WHERE id = ?
             """,
-            arguments: [
-                observation.fileName,
-                observation.mediaKind.rawValue,
-                observation.mediaType,
-                observation.mediaKind == .video ? observation.videoMetadataVersion : 0,
-                observation.mediaKind == .video ? observation.videoTechnicalMetadata?.encodedJSON : nil,
-                observation.durationMs,
-                observation.width,
-                observation.height,
-                observation.mediaCreatedAtMs,
-                observation.modifiedAtNs.map { $0 / 1_000_000 },
-                contentRevision,
-                generation,
-                observation.availability.rawValue,
-                nowMs,
-                assetID.uuidString.lowercased(),
-            ]
+            arguments: arguments
         )
         try upsertFingerprint(db: db, assetID: assetID, observation: observation, invalidateDigest: invalidateDigest)
         // A stable fingerprint means this is the same content. Preserve any
@@ -1266,7 +1271,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         guard let row = try Row.fetchOne(
             db,
             sql: """
-            SELECT a.id AS asset_id, a.source_id, a.relative_path, a.locator_state, a.availability,
+            SELECT a.id AS asset_id, a.source_id, a.relative_path, a.file_name, a.locator_state, a.availability,
                    a.content_revision, a.last_seen_generation,
                    f.size_bytes, f.modified_at_ns, f.resource_id,
                    (
@@ -1401,6 +1406,7 @@ private struct ExistingAssetRecord {
     let assetID: UUID
     let sourceID: String
     let relativePath: String
+    let fileName: String?
     let locatorState: String
     let availability: String
     let contentRevision: Int
@@ -1414,6 +1420,7 @@ private struct ExistingAssetRecord {
         assetID = UUID(uuidString: row["asset_id"])!
         sourceID = row["source_id"]
         relativePath = row["relative_path"]
+        fileName = row["file_name"]
         locatorState = row["locator_state"]
         availability = row["availability"]
         contentRevision = row["content_revision"]
@@ -1428,6 +1435,7 @@ private struct ExistingAssetRecord {
         assetID: UUID,
         sourceID: String,
         relativePath: String,
+        fileName: String? = nil,
         locatorState: String,
         availability: String,
         contentRevision: Int,
@@ -1440,6 +1448,7 @@ private struct ExistingAssetRecord {
         self.assetID = assetID
         self.sourceID = sourceID
         self.relativePath = relativePath
+        self.fileName = fileName
         self.locatorState = locatorState
         self.availability = availability
         self.contentRevision = contentRevision
