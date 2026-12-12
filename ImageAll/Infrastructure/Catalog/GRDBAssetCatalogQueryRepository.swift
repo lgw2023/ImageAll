@@ -1618,9 +1618,6 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         SELECT
             asset.id,
             asset.source_id,
-            source.display_name AS source_display_name,
-            source.kind AS source_kind,
-            source.state AS source_state,
             asset.media_kind,
             asset.availability,
             asset.content_revision,
@@ -1659,17 +1656,26 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         FROM overview_asset
         GROUP BY media_kind
     ),
-    source_summary AS (
+    source_counts AS (
         SELECT
             source_id,
-            source_display_name,
-            source_kind,
-            source_state,
             SUM(CASE WHEN media_kind = 'image' THEN 1 ELSE 0 END) AS image_count,
             SUM(CASE WHEN media_kind = 'video' THEN 1 ELSE 0 END) AS video_count,
             COUNT(*) AS total_count
         FROM overview_asset
-        GROUP BY source_id, source_display_name, source_kind, source_state
+        GROUP BY source_id
+    ),
+    source_summary AS (
+        SELECT
+            source_counts.source_id,
+            source.display_name AS source_display_name,
+            source.kind AS source_kind,
+            source.state AS source_state,
+            source_counts.image_count,
+            source_counts.video_count,
+            source_counts.total_count
+        FROM source_counts
+        JOIN source ON source.id = source_counts.source_id
     ),
     source_ranked AS (
         SELECT *, ROW_NUMBER() OVER (
@@ -1692,7 +1698,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         JOIN tag ON tag.id = decision.tag_id
         WHERE decision.decision = 'accepted'
           AND tag.state = 'active'
-        GROUP BY tag.id, tag.name, tag.normalized_name
+        -- The joined tag's name and normalized name are fixed by its primary key.
+        GROUP BY tag.id
     ),
     tag_ranked AS (
         SELECT *, ROW_NUMBER() OVER (
