@@ -270,7 +270,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 ) ?? 0
                 return MediaTotals(scope: scope, eligible: eligible, located: located)
             }
-            if let bounds = normalized.bounds, try !Self.viewportMayContainLocations(bounds, db: db) {
+            guard totals.located > 0 else {
                 return totals.snapshot(clusters: [])
             }
 
@@ -278,13 +278,26 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 normalized.cellDegrees,
                 normalized.cellDegrees,
             ])
-            let spatialWhereSQL = Self.spatialWhereSQL(
-                bounds: normalized.bounds,
-                arguments: &arguments
-            )
+            let spatialWhereSQL = Self.spatialWhereSQL(bounds: normalized.bounds, arguments: &arguments)
+            var candidatesSQL = ""
+            if let bounds = normalized.bounds {
+                if totals.eligible >= 2_048 {
+                    switch try Self.viewportCoverage(bounds, eligibleCount: totals.eligible, db: db) {
+                    case .empty:
+                        return totals.snapshot(clusters: [])
+                    case let .sparse(sql, bindings):
+                        candidatesSQL = "AND asset.id IN (\(sql))"
+                        arguments += bindings
+                    case .unrestricted:
+                        break
+                    }
+                } else if try !Self.viewportMayContainLocations(bounds, db: db) {
+                    return totals.snapshot(clusters: [])
+                }
+            }
             arguments += [normalized.maximumClusters]
 
-            let rows = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
                 WITH bucketed AS (
@@ -304,6 +317,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                       AND location.latitude IS NOT NULL
                       AND location.longitude IS NOT NULL
                       \(spatialWhereSQL)
+                      \(candidatesSQL)
                 )
                 SELECT
                     longitude_bucket,
@@ -317,10 +331,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                     END) AS gps_count,
                     SUM(CASE WHEN source_kind = 'placeTag' THEN 1 ELSE 0 END)
                         AS tag_count,
-                    CASE
-                        WHEN COUNT(DISTINCT place_name) = 1 THEN MAX(place_name)
-                        ELSE NULL
-                    END AS place_name
+                    CASE WHEN MIN(place_name) = MAX(place_name) THEN MIN(place_name) END AS place_name
                 FROM bucketed
                 GROUP BY longitude_bucket, latitude_bucket
                 ORDER BY photo_count DESC, latitude_bucket, longitude_bucket
@@ -329,7 +340,8 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 arguments: arguments
             )
             let cellKey = Int((normalized.cellDegrees * 1_000_000).rounded())
-            let clusters = rows.map { row -> WorldMapCatalogCluster in
+            var clusters: [WorldMapCatalogCluster] = []
+            while let row = try rows.next() {
                 let longitude: Double = row["longitude"]
                 let latitude: Double = row["latitude"]
                 let longitudeBucket: Int = row["longitude_bucket"]
@@ -338,7 +350,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 let gpsCount: Int = row["gps_count"]
                 let tagCount: Int = row["tag_count"]
                 let placeName: String? = row["place_name"]
-                return WorldMapCatalogCluster(
+                clusters.append(WorldMapCatalogCluster(
                     id: "cell-\(cellKey)-\(longitudeBucket)-\(latitudeBucket)",
                     longitude: longitude,
                     latitude: latitude,
@@ -357,7 +369,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                         bounds: normalized.selectionBounds,
                         mediaScope: query.mediaScope
                     )
-                )
+                ))
             }
             return totals.snapshot(clusters: clusters)
         }
@@ -488,6 +500,99 @@ struct GRDBWorldMapCatalogRepository: Sendable {
             """,
             arguments: arguments
         ) ?? true
+    }
+
+    private enum ViewportCoverage {
+        case empty
+        case sparse(sql: String, bindings: StatementArguments)
+        case unrestricted
+    }
+
+    // Seek directly to each distinct latitude. The NULL produced by the last
+    // seek certifies that no latitudes were omitted by the recursion limit.
+    private static let viewportLatitudePrefixSQL = """
+        WITH RECURSIVE latitude_prefix(latitude) AS (
+            SELECT (
+                SELECT latitude FROM asset_location INDEXED BY asset_location_coordinate_idx
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+                ORDER BY latitude LIMIT 1
+            )
+            UNION ALL
+            SELECT (
+                SELECT coordinate.latitude
+                FROM asset_location AS coordinate INDEXED BY asset_location_coordinate_idx
+                WHERE coordinate.latitude IS NOT NULL AND coordinate.longitude IS NOT NULL
+                  AND coordinate.latitude > latitude_prefix.latitude AND coordinate.latitude <= ?
+                ORDER BY coordinate.latitude LIMIT 1
+            )
+            FROM latitude_prefix
+            WHERE latitude_prefix.latitude IS NOT NULL
+            LIMIT 65
+        )
+        """
+
+    private static let viewportLongitudeLookupSQL = """
+        FROM latitude_prefix
+        CROSS JOIN asset_location AS location INDEXED BY asset_location_coordinate_idx
+            ON location.latitude = latitude_prefix.latitude
+        WHERE location.latitude IS NOT NULL AND location.longitude IS NOT NULL
+          AND location.longitude BETWEEN ? AND ?
+        """
+
+    /// Classifies a viewport as empty or sparse only when both probes finish
+    /// below their limits. The aggregate reads any sparse candidates in SQL.
+    private static func viewportCoverage(
+        _ bounds: NormalizedWorldMapCatalogQuery.Bounds,
+        eligibleCount: Int,
+        db: Database
+    ) throws -> ViewportCoverage {
+        let candidateLimit = 129
+        if !bounds.crossesAntimeridian, !bounds.coversEveryLongitude {
+            let bindings: StatementArguments = [bounds.south, bounds.north, bounds.north, bounds.west, bounds.east]
+            if let count = try Int.fetchOne(db, sql: """
+                \(viewportLatitudePrefixSQL)
+                SELECT CASE WHEN EXISTS (SELECT 1 FROM latitude_prefix WHERE latitude IS NULL) THEN (
+                    SELECT COUNT(*) FROM (SELECT 1 \(viewportLongitudeLookupSQL) LIMIT \(candidateLimit))
+                ) END
+                """, arguments: bindings) {
+                if count == 0 { return .empty }
+                guard count < candidateLimit else { return .unrestricted }
+                return .sparse(sql: """
+                    \(viewportLatitudePrefixSQL) SELECT location.asset_id \(viewportLongitudeLookupSQL)
+                    """, bindings: bindings)
+            }
+        }
+
+        let latitudeLimit = min(eligibleCount, 200_000) + 1
+        let coordinateIndexSQL = "FROM asset_location AS location INDEXED BY asset_location_coordinate_idx"
+        let latitudeScanSQL = """
+            \(coordinateIndexSQL)
+            WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+            """
+        var arguments: StatementArguments = [bounds.south, bounds.north, latitudeLimit]
+        let longitudeSQL = Self.longitudeWhereSQL(bounds: bounds, arguments: &arguments)
+        arguments += [candidateLimit]
+        guard let count = try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM (
+                SELECT 1
+                FROM (SELECT longitude \(latitudeScanSQL) LIMIT ?) AS location
+                WHERE 1 = 1 \(longitudeSQL)
+                LIMIT ?
+            )
+            """, arguments: arguments), count < candidateLimit else { return .unrestricted }
+
+        // An empty or small match set can still have unvisited coordinates.
+        let reachedLatitudeLimit = try Bool.fetchOne(db, sql: """
+            SELECT EXISTS (SELECT 1 \(latitudeScanSQL) LIMIT 1 OFFSET ?)
+            """, arguments: [bounds.south, bounds.north, latitudeLimit - 1]) ?? true
+        if reachedLatitudeLimit { return .unrestricted }
+        if count == 0 { return .empty }
+        var bindings = StatementArguments()
+        let spatialSQL = spatialWhereSQL(bounds: bounds, arguments: &bindings)
+        return .sparse(sql: """
+            SELECT location.asset_id \(coordinateIndexSQL)
+            WHERE location.latitude IS NOT NULL AND location.longitude IS NOT NULL \(spatialSQL)
+            """, bindings: bindings)
     }
 
     private static func selectionCanUseCoordinateIndex(

@@ -17077,15 +17077,32 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         XCTAssertTrue(empty.clusters.isEmpty)
         XCTAssertEqual(empty.locatedPhotoCount, 130)
 
-        let visible = try repository.fetchSnapshot(query: WorldMapCatalogQuery(
+        let visibleQuery = WorldMapCatalogQuery(
             bounds: WorldMapCatalogBounds(west: -0.000001, south: -0.00002, east: 0.000001, north: 0.001)
-        ))
+        )
+        let visible = try repository.fetchSnapshot(query: visibleQuery)
         XCTAssertEqual(visible.clusters.reduce(0) { $0 + $1.photoCount }, 2)
         let selection = try repository.fetchSelection(query: WorldMapCatalogSelectionQuery(
             cellDegrees: 0.002, longitudeBucket: 90_000, latitudeBucket: 45_000
         ))
         XCTAssertEqual(selection.totalPhotoCount, 1)
         XCTAssertEqual(selection.assets.map(\.assetID), [roundedIntoBucket])
+
+        // Exhaust the latitude probe before it reaches either visible asset.
+        // Ineligible coordinates still occupy space in the coordinate index.
+        try database.pool.write { db in
+            for index in 2_048..<4_096 {
+                let assetID = UUID()
+                let latitude = -0.000019 + Double(index - 2_048) * 1e-9
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: index)
+                try Self.seedLocation(db, assetID: assetID, latitude: latitude, longitude: -1, sourceKind: "embeddedGPS")
+            }
+            try db.execute(sql: """
+                UPDATE asset SET availability = 'missing'
+                WHERE id IN (SELECT asset_id FROM asset_location WHERE latitude < -0.00001)
+                """)
+        }
+        XCTAssertEqual(try repository.fetchSnapshot(query: visibleQuery), visible)
     }
 
     private static func seedSource(_ db: Database, id: UUID) throws {
