@@ -8,50 +8,52 @@ struct IdenticalDuplicateClusterService: IdenticalDuplicateScanPort {
         assetIDs: [UUID],
         mediaKind: MediaKind
     ) throws -> [IdenticalDuplicateCluster] {
-        let assetKeys = Set(assetIDs).map { $0.uuidString.lowercased() }.sorted()
-        guard !assetKeys.isEmpty else { return [] }
+        let assets = Set(assetIDs).sorted()
+        guard !assets.isEmpty else { return [] }
 
-        var (clusters, records) = try database.pool.read { db in
-            let originalVideo = mediaKind == .video ? try originalVideoClusters(db, assetKeys: assetKeys) : []
-            return (originalVideo, try loadRecords(db, assetKeys: assetKeys, mediaKind: mediaKind))
-        }
-
-        var claimed = Set(clusters.flatMap(\.memberAssetIDs))
-
-        // Video exact evidence comes only from the independent original-byte table.
-        // Poster hashes below never enter the byte-identical lane.
-        if mediaKind == .image {
-            var bySHA: [Data: [UUID]] = [:]
-            for record in records where record.digestOrigin == .verifiedOriginalBytes {
-                bySHA[record.sha256, default: []].append(record.assetID)
+        let (exact, records) = try database.pool.read { db in
+            // Video exact evidence comes only from the independent original-byte table.
+            let exact: [IdenticalDuplicateCluster]
+            switch mediaKind {
+            case .image: exact = try originalImageClusters(db, assets: assets)
+            case .video: exact = try originalVideoClusters(db, assets: assets)
             }
-            for members in bySHA.values where members.count >= 2 {
-                claimed.formUnion(members)
-                clusters.append(
-                    IdenticalDuplicateCluster(
-                        kind: .byteIdentical,
-                        memberAssetIDs: members,
-                        representativeAssetID: members[0],
-                        score: 0
-                    )
-                )
-            }
+            let claimed = Set(exact.lazy.flatMap(\.memberAssetIDs))
+            return (exact, try loadRecords(db, assets: assets, excluding: claimed, mediaKind: mediaKind))
         }
 
         // Perceptual duplicates among remaining assets. A dHash match only
         // produces a candidate; every pair in a deletion-grade cluster must
         // also pass normalized RGB and aspect-ratio verification.
-        if !claimed.isEmpty { records.removeAll { claimed.contains($0.assetID) } }
-        clusters += Self.perceptualClusters(records: records)
-        return clusters.sorted(by: Self.clusterSort)
+        return (exact + Self.perceptualClusters(records: records)).sorted(by: Self.clusterSort)
     }
 
-    private func originalVideoClusters(_ db: Database, assetKeys: [String]) throws -> [IdenticalDuplicateCluster] {
+    private func originalImageClusters(_ db: Database, assets: [UUID]) throws -> [IdenticalDuplicateCluster] {
+        var bySHA: [Data: [UUID]] = [:]
+        for offset in stride(from: 0, to: assets.count, by: 512) {
+            try autoreleasepool {
+                let keys = assets[offset..<min(offset + 512, assets.count)].map { $0.uuidString.lowercased() }
+                let rows = try fingerprintRows(db, keys: keys, mediaKind: .image, verifiedOriginalOnly: true)
+                while let row = try rows.next() {
+                    guard let assetID = UUID(uuidString: row["asset_id"]) else { continue }
+                    let digest: Data = row["content_sha256"]
+                    bySHA[digest, default: []].append(assetID)
+                }
+            }
+        }
+        return bySHA.values.compactMap { members in
+            guard members.count >= 2 else { return nil }
+            return IdenticalDuplicateCluster(kind: .byteIdentical, memberAssetIDs: members,
+                representativeAssetID: members[0], score: 0)
+        }
+    }
+
+    private func originalVideoClusters(_ db: Database, assets: [UUID]) throws -> [IdenticalDuplicateCluster] {
         struct Key: Hashable { let digest: Data; let size: Int64 }
         var groups: [Key: [UUID]] = [:]
-        for offset in stride(from: 0, to: assetKeys.count, by: 400) {
+        for offset in stride(from: 0, to: assets.count, by: 400) {
             try autoreleasepool {
-                let batch = assetKeys[offset..<min(offset + 400, assetKeys.count)]
+                let batch = assets[offset..<min(offset + 400, assets.count)].map { $0.uuidString.lowercased() }
                 let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
                 let rows = try Row.fetchCursor(db, sql: """
                 SELECT d.asset_id, d.sha256, d.size_bytes
@@ -107,8 +109,6 @@ struct IdenticalDuplicateClusterService: IdenticalDuplicateScanPort {
 
     private struct FingerprintRecord: Sendable {
         let assetID: UUID
-        let sha256: Data
-        let digestOrigin: AssetContentDigestOrigin
         let dHash: UInt64
         let verificationSignature: Data
         let pixelWidth: Int
@@ -243,45 +243,19 @@ struct IdenticalDuplicateClusterService: IdenticalDuplicateScanPort {
 
     private func loadRecords(
         _ db: Database,
-        assetKeys: [String],
+        assets: [UUID],
+        excluding claimed: Set<UUID>,
         mediaKind: MediaKind
     ) throws -> [FingerprintRecord] {
-        let algorithm = IdenticalDuplicatePolicy.perceptualAlgoVersion(for: mediaKind)
         var records: [FingerprintRecord] = []
-        for offset in stride(from: 0, to: assetKeys.count, by: 512) {
+        for offset in stride(from: 0, to: assets.count, by: 512) {
             try autoreleasepool {
-                let batch = assetKeys[offset..<min(offset + 512, assetKeys.count)]
-                let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
-                let rows = try Row.fetchCursor(
-                    db,
-                    sql: """
-                    SELECT
-                        p.asset_id,
-                        p.content_sha256,
-                        p.content_digest_origin,
-                        p.perceptual_hash,
-                        p.verification_signature,
-                        p.pixel_width,
-                        p.pixel_height
-                    FROM asset_similarity_fingerprint p
-                    JOIN asset a ON a.id = p.asset_id
-                    WHERE p.asset_id IN (\(placeholders))
-                      AND p.content_sha256 IS NOT NULL
-                      AND p.verification_signature IS NOT NULL
-                      AND p.pixel_width IS NOT NULL
-                      AND p.pixel_height IS NOT NULL
-                      AND p.algo_version = ?
-                      AND p.content_revision = a.content_revision
-                      AND a.media_kind = ?
-                    ORDER BY p.asset_id
-                    """,
-                    arguments: StatementArguments(batch + [algorithm, mediaKind.rawValue])
-                )
+                let keys = assets[offset..<min(offset + 512, assets.count)].lazy
+                    .filter { !claimed.contains($0) }.map { $0.uuidString.lowercased() }
+                guard !keys.isEmpty else { return }
+                let rows = try fingerprintRows(db, keys: Array(keys), mediaKind: mediaKind, verifiedOriginalOnly: false)
                 while let row = try rows.next() {
                     guard let assetID = UUID(uuidString: row["asset_id"]),
-                          let sha256: Data = row["content_sha256"],
-                          sha256.count == 32,
-                          let digestOrigin = AssetContentDigestOrigin(rawValue: row["content_digest_origin"]),
                           let perceptual: Data = row["perceptual_hash"],
                           let hashValue = PerceptualImageHash.decodeHash(perceptual),
                           let verification: Data = row["verification_signature"],
@@ -293,8 +267,6 @@ struct IdenticalDuplicateClusterService: IdenticalDuplicateScanPort {
                     else { continue }
                     records.append(FingerprintRecord(
                         assetID: assetID,
-                        sha256: sha256,
-                        digestOrigin: digestOrigin,
                         dHash: hashValue,
                         verificationSignature: verification,
                         pixelWidth: pixelWidth,
@@ -304,5 +276,32 @@ struct IdenticalDuplicateClusterService: IdenticalDuplicateScanPort {
             }
         }
         return records
+    }
+
+    private func fingerprintRows(
+        _ db: Database,
+        keys: [String],
+        mediaKind: MediaKind,
+        verifiedOriginalOnly: Bool
+    ) throws -> RowCursor {
+        let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ",")
+        let fields = verifiedOriginalOnly
+            ? "p.content_sha256"
+            : "p.perceptual_hash, p.verification_signature, p.pixel_width, p.pixel_height"
+        let verified = verifiedOriginalOnly ? "AND p.content_digest_origin = ?" : ""
+        let algorithm = IdenticalDuplicatePolicy.perceptualAlgoVersion(for: mediaKind)
+        var arguments = keys + [algorithm, mediaKind.rawValue]
+        if verifiedOriginalOnly { arguments.append(AssetContentDigestOrigin.verifiedOriginalBytes.rawValue) }
+        return try Row.fetchCursor(db, sql: """
+            SELECT p.asset_id, \(fields)
+            FROM asset_similarity_fingerprint p
+            JOIN asset a ON a.id = p.asset_id
+            WHERE p.asset_id IN (\(placeholders))
+              AND p.algo_version = ? AND a.media_kind = ?
+              AND p.content_revision = a.content_revision
+              AND \(SimilarityFingerprintSQL.completedCondition)
+              \(verified)
+            ORDER BY p.asset_id
+            """, arguments: StatementArguments(arguments))
     }
 }

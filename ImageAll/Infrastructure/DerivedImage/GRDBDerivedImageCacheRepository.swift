@@ -581,10 +581,7 @@ struct GRDBDerivedImageCacheRepository: Sendable {
         )
     }
 
-    private func fetchGenerationContext(db: Database, assetID: UUID) throws -> DerivedImageAssetGenerationContext? {
-        guard let row = try Row.fetchOne(
-            db,
-            sql: """
+    private static let generationContextSelect = """
             SELECT
                 a.id AS asset_id,
                 a.source_id,
@@ -606,13 +603,32 @@ struct GRDBDerivedImageCacheRepository: Sendable {
             FROM asset a
             JOIN source s ON s.id = a.source_id
             LEFT JOIN file_fingerprint f ON f.asset_id = a.id
-            WHERE a.id = ?
-            """,
+            """
+
+    private func fetchGenerationContext(db: Database, assetID: UUID) throws -> DerivedImageAssetGenerationContext? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: Self.generationContextSelect + " WHERE a.id = ?",
             arguments: [assetID.uuidString.lowercased()]
         ) else {
             return nil
         }
         return mapGenerationContext(row)
+    }
+
+    func fetchGenerationContexts(_ db: Database, assetKeys: [String]) throws -> [DerivedImageAssetGenerationContext] {
+        guard !assetKeys.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: assetKeys.count).joined(separator: ",")
+        let cursor = try Row.fetchCursor(
+            db,
+            sql: Self.generationContextSelect + " WHERE a.id IN (\(placeholders))",
+            arguments: StatementArguments(assetKeys)
+        )
+        var contexts: [DerivedImageAssetGenerationContext] = []
+        while let row = try cursor.next() {
+            if let context = mapGenerationContext(row) { contexts.append(context) }
+        }
+        return contexts
     }
 
     private func fetchRecycledFileThumbnailGenerationContext(

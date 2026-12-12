@@ -397,12 +397,11 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         mediaKind: MediaKind
     ) throws -> [UUID] {
         guard !assetIDs.isEmpty else { return [] }
-        let idStrings = assetIDs.map { $0.uuidString.lowercased() }
         let incompatible = try database.pool.read { db -> Set<UUID> in
             var result: Set<UUID> = []
-            for offset in stride(from: 0, to: idStrings.count, by: 512) {
+            for offset in stride(from: 0, to: assetIDs.count, by: 512) {
                 try autoreleasepool {
-                    let batch = idStrings[offset..<min(offset + 512, idStrings.count)]
+                    let batch = assetIDs[offset..<min(offset + 512, assetIDs.count)].map { $0.uuidString.lowercased() }
                     let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
                     let rows = try Row.fetchCursor(db,
                         sql: "SELECT id, media_kind FROM asset WHERE id IN (\(placeholders))",
@@ -417,6 +416,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
             }
             return result
         }
+        guard !incompatible.isEmpty else { return assetIDs }
         return assetIDs.filter { !incompatible.contains($0) }
     }
 
@@ -444,29 +444,27 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         guard let fingerprintCompletion else { return }
         try fingerprintCompletion.validatePrerequisites(assetIDs: assetIDs)
         let total = assetIDs.count
-        for (index, assetID) in assetIDs.enumerated() {
-            onProgress?(
-                LibrarySlimmingScanProgress(
-                    phase: .preparingFingerprints,
-                    completed: index,
-                    total: total
+        let batchSize = 128
+        for offset in stride(from: 0, to: total, by: batchSize) {
+            let indices = offset..<min(offset + batchSize, total)
+            let completed = (try? fingerprintCompletion.completedAssetIDs(in: Array(assetIDs[indices]))) ?? []
+            for index in indices {
+                onProgress?(
+                    LibrarySlimmingScanProgress(
+                        phase: .preparingFingerprints,
+                        completed: index,
+                        total: total
+                    )
                 )
-            )
-            do {
-                _ = try fingerprintCompletion.completeAsset(assetID: assetID)
-            } catch FingerprintCompletionError.photosOriginalStorageNotConfigured {
-                throw FingerprintCompletionError.photosOriginalStorageNotConfigured
-            } catch FingerprintCompletionError.ineligible,
-                    FingerprintCompletionError.notFound,
-                    FingerprintCompletionError.sourceUnavailable,
-                    FingerprintCompletionError.authorizationRequired,
-                    FingerprintCompletionError.decodeFailed,
-                    FingerprintCompletionError.sourceChanged,
-                    FingerprintCompletionError.persistenceFailed
-            {
-                continue
-            } catch {
-                continue
+                let assetID = assetIDs[index]
+                guard !completed.contains(assetID) else { continue }
+                do {
+                    _ = try fingerprintCompletion.completeAsset(assetID: assetID)
+                } catch FingerprintCompletionError.photosOriginalStorageNotConfigured {
+                    throw FingerprintCompletionError.photosOriginalStorageNotConfigured
+                } catch {
+                    continue
+                }
             }
         }
         onProgress?(
@@ -1523,9 +1521,14 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                             .resetScanBudgets(forAssetCount: total)
                         continue
                     }
+                    // Explicit video analysis still checks the independent original-byte evidence.
+                    let completed: Set<UUID> = payload.originalVideoDigestPolicy == nil
+                        ? ((try? fingerprintCompletion.completedAssetIDs(in: batch.map(\.assetID))) ?? [])
+                        : []
                     for member in batch {
                         state.nextOrdinal = member.ordinal
                         state.scanProgress = nil
+                        guard !completed.contains(member.assetID) else { continue }
                         let currentCheckpoint = try LibrarySlimmingAnalysisJobFactory.encodeCheckpoint(state)
                         let currentProgress = progress(state: state, total: total, progressTotal: progressTotal)
                         let heartbeat = LibrarySlimmingAnalysisLeaseHeartbeat(queue: queue, clock: clock,

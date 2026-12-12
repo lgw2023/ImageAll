@@ -1261,8 +1261,10 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
 
         XCTAssertEqual(photoFingerprint.sha256, folderFingerprint.sha256)
         XCTAssertEqual(photos.requestCount, 1)
+        let assetIDs = [photosAssetID, folderAsset.assetID]
+        XCTAssertEqual(try completion.completedAssetIDs(in: assetIDs), Set(assetIDs))
         let clusters = try IdenticalDuplicateClusterService(database: env.database)
-            .clusterIdenticalDuplicates(assetIDs: [photosAssetID, folderAsset.assetID])
+            .clusterIdenticalDuplicates(assetIDs: assetIDs)
         XCTAssertEqual(clusters.map(\.kind), [.byteIdentical])
 
         try env.database.pool.write { db in
@@ -1274,6 +1276,14 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         photos.bytes = nil
         _ = try completion.completeAsset(assetID: photosAssetID)
         XCTAssertEqual(photos.requestCount, 1, "second completion must use the durable local original")
+
+        try env.database.pool.write { db in
+            try db.execute(
+                sql: "UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?",
+                arguments: [folderAsset.assetID.uuidString.lowercased()]
+            )
+        }
+        XCTAssertEqual(try completion.completedAssetIDs(in: assetIDs), [photosAssetID])
     }
 
     func testPhotosFingerprintFallsBackToLocalFeatureImageWhenOriginalIsCloudOnly() throws {
@@ -1308,6 +1318,10 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         XCTAssertEqual(featureImages.requestCount, 1)
         XCTAssertEqual(try cache.storageUsage(), .zero, "preview/thumbnail bytes must not be stored as originals")
         XCTAssertEqual(fingerprint.sha256, Data(SHA256.hash(data: previewBytes)))
+        XCTAssertEqual(
+            try completion.completedAssetIDs(in: [photosAssetID, folderAsset.assetID]),
+            [folderAsset.assetID]
+        )
         XCTAssertFalse(
             clusters.contains { $0.kind == .byteIdentical },
             "feature/preview bytes must never prove deletion-grade byte identity"
