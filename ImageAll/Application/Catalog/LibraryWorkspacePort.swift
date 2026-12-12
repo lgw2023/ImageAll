@@ -537,6 +537,11 @@ protocol LibraryWorkspacePort: Sendable {
         sort: AssetPageSort,
         cursor: AssetPageCursor?
     ) throws -> AssetPageResult
+    func fetchAssetWindow(
+        filter: AssetPageFilter,
+        sort: AssetPageSort,
+        minimumItemCount: Int
+    ) throws -> AssetPageResult
     /// The analysis universe is a set. The page sort is used by paged workspace implementations.
     func fetchLibrarySlimmingAssetIDs(filter: AssetPageFilter, sort: AssetPageSort) throws -> [UUID]
     func fetchFavoriteStates(assetIDs: [UUID]) throws -> [UUID: MediaFavoriteState]
@@ -595,6 +600,25 @@ protocol LibraryWorkspacePort: Sendable {
 }
 
 extension LibraryWorkspacePort {
+    func fetchAssetWindow(
+        filter: AssetPageFilter,
+        sort: AssetPageSort,
+        minimumItemCount: Int
+    ) throws -> AssetPageResult {
+        var items: [AssetGridItemProjection] = []
+        var cursor: AssetPageCursor?
+        repeat {
+            let page = try fetchAssetPage(filter: filter, sort: sort, cursor: cursor)
+            items.append(contentsOf: page.items)
+            if page.items.isEmpty || page.nextCursor == cursor {
+                cursor = nil
+                break
+            }
+            cursor = page.nextCursor
+        } while cursor != nil && items.count < minimumItemCount
+        return AssetPageResult(items: items, nextCursor: cursor)
+    }
+
     func fetchLibrarySlimmingAssetIDs(filter: AssetPageFilter, sort: AssetPageSort) throws -> [UUID] {
         var ids: [UUID] = []
         var cursor: AssetPageCursor?

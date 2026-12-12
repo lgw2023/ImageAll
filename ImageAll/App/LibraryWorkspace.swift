@@ -10283,8 +10283,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         let knownFavoriteAssetIDs = Set(favoriteStates.keys)
         do {
             let result = try await Self.offMain {
-                let page = try Self.fetchAssetWindow(
-                    service: service,
+                let page = try service.fetchAssetWindow(
                     filter: filter,
                     sort: sort,
                     minimumItemCount: minimumItemCount
@@ -10330,31 +10329,6 @@ final class LibraryWorkspaceModel: ObservableObject {
             guard assetPageRequestID == requestID else { return }
             phase = .failed(.catalogFailed)
         }
-    }
-
-    nonisolated private static func fetchAssetWindow(
-        service: any LibraryWorkspacePort,
-        filter: AssetPageFilter,
-        sort: AssetPageSort,
-        minimumItemCount: Int
-    ) throws -> AssetPageResult {
-        var collected: [AssetGridItemProjection] = []
-        var cursor: AssetPageCursor?
-        repeat {
-            let page = try service.fetchAssetPage(
-                filter: filter,
-                sort: sort,
-                cursor: cursor
-            )
-            collected.append(contentsOf: page.items)
-            let previousCursor = cursor
-            cursor = page.nextCursor
-            if page.items.isEmpty || cursor == previousCursor {
-                cursor = nil
-                break
-            }
-        } while cursor != nil && collected.count < minimumItemCount
-        return AssetPageResult(items: collected, nextCursor: cursor)
     }
 
     func applySearchText(_ text: String) async {

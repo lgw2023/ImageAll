@@ -567,6 +567,38 @@ final class AssetCatalogQueryTests: XCTestCase {
         }
     }
 
+    func testNativeWindowMatchesPublicPaginationThroughBatchAndFilterBoundaries() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 1_024)
+        let first = try fixture.query.fetchAssetPage(
+            .init(filter: AssetPageFilter(), sort: .fileNameAscending, cursor: nil, limit: 1)
+        )
+        let prefix = String(try XCTUnwrap(first.items.first?.fileName).prefix(2))
+        let scenarios: [(AssetPageSort, AssetPageFilter, Int)] = [
+            (.newest, .init(), 803),
+            (.fileNameAscending, .init(searchText: prefix), 810),
+            (.fileSizeLargest, .init(), 1_200),
+            (.oldest, .init(searchText: "missing-content-name"), 200),
+        ]
+        for (sort, filter, depth) in scenarios {
+            var items: [AssetGridItemProjection] = []
+            var cursor: AssetPageCursor?
+            repeat {
+                let page = try fixture.query.fetchAssetPage(.init(
+                    filter: filter, sort: sort, cursor: cursor,
+                    limit: GRDBAssetCatalogQueryRepository.nativePageSize
+                ))
+                items.append(contentsOf: page.items)
+                cursor = page.nextCursor
+            } while cursor != nil && items.count < depth
+            let window = try fixture.query.fetchNativeAssetWindow(filter: filter, sort: sort, minimumItemCount: depth)
+            XCTAssertEqual(window, AssetPageResult(items: items, nextCursor: cursor), "\(sort), depth \(depth)")
+            if let cursor = window.nextCursor {
+                let following = try fixture.query.fetchAssetPage(.init(filter: filter, sort: sort, cursor: cursor, limit: 1))
+                XCTAssertTrue(following.items.allSatisfy { next in !window.items.contains { $0.assetID == next.assetID } })
+            }
+        }
+    }
+
     func testInvalidPageLimitIsRejected() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         for invalid in [0, 201] {

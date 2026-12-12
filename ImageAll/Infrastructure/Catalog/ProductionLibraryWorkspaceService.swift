@@ -3046,9 +3046,17 @@ struct ProductionLibraryWorkspaceService:
                 filter: filter,
                 sort: sort,
                 cursor: cursor,
-                limit: 100
+                limit: GRDBAssetCatalogQueryRepository.nativePageSize
             )
         )
+    }
+
+    func fetchAssetWindow(
+        filter: AssetPageFilter,
+        sort: AssetPageSort,
+        minimumItemCount: Int
+    ) throws -> AssetPageResult {
+        try query.fetchNativeAssetWindow(filter: filter, sort: sort, minimumItemCount: minimumItemCount)
     }
 
     func fetchLibrarySlimmingAssetIDs(filter: AssetPageFilter, sort _: AssetPageSort) throws -> [UUID] {

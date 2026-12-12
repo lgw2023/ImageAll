@@ -205,76 +205,127 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         }
 
         return try CatalogQueryErrorMapping.perform {
-            try database.pool.read { db in
-                var filterArguments = StatementArguments()
-                let favoriteCandidates = try boundedFavoriteCandidates(in: db, filter: request.filter)
-                var canUseOrderedIndex = request.filter.folderScope == nil && favoriteCandidates == nil
-                let ordering = indexedAssetOrdering(for: request.sort)
-                let whereClause = try buildWhereClause(
-                    db: db, filter: request.filter, arguments: &filterArguments,
-                    canUseOrderedIndex: &canUseOrderedIndex,
-                    probeShortSearch: request.cursor == nil && ordering != nil,
-                    favoriteCandidates: favoriteCandidates
+            try database.pool.read { try fetchAssetPage(request, in: $0) }
+        }
+    }
+
+    /// Rebuilds the visible native window in bounded batches of whole UI pages.
+    func fetchNativeAssetWindow(
+        filter: AssetPageFilter,
+        sort: AssetPageSort,
+        minimumItemCount: Int
+    ) throws -> AssetPageResult {
+        let minimumItemCount = max(minimumItemCount, 1)
+        let pageSize = Self.nativePageSize
+        let pagesPerBatch: Int
+        switch sort {
+        case .fileSizeLargest, .fileSizeSmallest, .durationLongest, .durationShortest:
+            // The numeric plans materialize a working set and probe size bounds.
+            pagesPerBatch = 1
+        default:
+            pagesPerBatch = 4
+        }
+        return try CatalogQueryErrorMapping.perform {
+            var items: [AssetGridItemProjection] = []
+            var cursor: AssetPageCursor?
+            repeat {
+                let remainingPages = (minimumItemCount - items.count - 1) / pageSize + 1
+                let request = AssetPageRequest(
+                    filter: filter, sort: sort, cursor: cursor,
+                    limit: min(remainingPages, pagesPerBatch) * pageSize
                 )
-                let canSeekLiteralPage = request.cursor != nil && isUnscopedShortSearch(request.filter)
-                let orderedIndex = canUseOrderedIndex || canSeekLiteralPage ? ordering : nil
-                // A media-kind or source index may still scan the entire scope even
-                // with the small rowid list. NOT INDEXED leaves the rowid lookup available.
-                let assetTable = favoriteCandidates == nil ? "asset" : "asset NOT INDEXED"
-                let fromClause = orderedIndex.map { "FROM asset INDEXED BY \($0.index)" } ?? "FROM \(assetTable)"
-                if let numericRows = try fetchNumericPageRows(
-                    db: db, request: request, whereClause: whereClause, arguments: filterArguments,
-                    assetTable: assetTable
-                ) {
-                    return try makePageResult(rows: numericRows, sort: request.sort, limit: request.limit)
+                // Bound the lifetime of both the SQLite snapshot and the row
+                // decoding temporaries before requesting the next batch.
+                let page = try database.pool.read { db in
+                    try autoreleasepool { try fetchAssetPage(request, in: db) }
                 }
-                let select = """
-                SELECT \(assetPageColumns(numericValue: numericSortValueSQL(for: request.sort)))
-                \(fromClause)
-                INNER JOIN source ON source.id = asset.source_id
-                WHERE asset.locator_state = 'current'
-                    AND \(whereClause)
-                """
-
-                func fetchRows(extraPredicate: String, order: String, arguments: StatementArguments, limit: Int) throws -> [Row] {
-                    try Row.fetchAll(
-                        db,
-                        sql: """
-                        \(select)
-                        \(extraPredicate)
-                        ORDER BY \(order)
-                        LIMIT ?
-                        """,
-                        arguments: arguments + [limit]
-                    )
-                }
-
-                var rows: [Row] = []
-                if let cursor = request.cursor,
-                   let orderedIndex,
-                   let ranges = indexedCursorRanges(cursor, ordering: orderedIndex)
-                {
-                    for range in ranges {
-                        let remaining = request.limit - rows.count
-                        guard remaining > 0 else { break }
-                        rows += try fetchRows(
-                            extraPredicate: "AND \(range.predicate)", order: range.order,
-                            arguments: filterArguments + range.arguments, limit: remaining
-                        )
-                    }
+                if items.isEmpty {
+                    items = page.items
                 } else {
-                    var arguments = filterArguments
-                    let predicate = try request.cursor.map {
-                        try "AND " + buildCursorClause(cursor: $0, arguments: &arguments)
-                    } ?? ""
-                    rows = try fetchRows(
-                        extraPredicate: predicate, order: orderClause(for: request.sort),
-                        arguments: arguments, limit: request.limit
-                    )
+                    items.append(contentsOf: page.items)
                 }
-                return try makePageResult(rows: rows, sort: request.sort, limit: request.limit)
+                cursor = page.nextCursor
+            } while cursor != nil && items.count < minimumItemCount
+            return AssetPageResult(items: items, nextCursor: cursor)
+        }
+    }
+
+    static let nativePageSize = 100
+
+    private func fetchAssetPage(_ request: AssetPageRequest, in db: Database) throws -> AssetPageResult {
+        var filterArguments = StatementArguments()
+        let favoriteCandidates = try boundedFavoriteCandidates(in: db, filter: request.filter)
+        var canUseOrderedIndex = request.filter.folderScope == nil && favoriteCandidates == nil
+        let ordering = indexedAssetOrdering(for: request.sort)
+        let whereClause = try buildWhereClause(
+            db: db, filter: request.filter, arguments: &filterArguments,
+            canUseOrderedIndex: &canUseOrderedIndex,
+            probeShortSearch: request.cursor == nil && ordering != nil,
+            favoriteCandidates: favoriteCandidates
+        )
+        let canSeekLiteralPage = request.cursor != nil && isUnscopedShortSearch(request.filter)
+        let orderedIndex = canUseOrderedIndex || canSeekLiteralPage ? ordering : nil
+        // A media-kind or source index may still scan the entire scope even
+        // with the small rowid list. NOT INDEXED leaves the rowid lookup available.
+        let assetTable = favoriteCandidates == nil ? "asset" : "asset NOT INDEXED"
+        let fromClause = orderedIndex.map { "FROM asset INDEXED BY \($0.index)" } ?? "FROM \(assetTable)"
+        if let numericRows = try fetchNumericPageRows(
+            db: db, request: request, whereClause: whereClause, arguments: filterArguments,
+            assetTable: assetTable
+        ) {
+            return makePageResult(rows: numericRows, sort: request.sort, limit: request.limit)
+        }
+        let select = """
+        SELECT \(assetPageColumns(numericValue: numericSortValueSQL(for: request.sort)))
+        \(fromClause)
+        INNER JOIN source ON source.id = asset.source_id
+        WHERE asset.locator_state = 'current'
+            AND \(whereClause)
+        """
+        var items: [AssetGridItemProjection] = []
+        var nextCursor: AssetPageCursor?
+
+        func appendRows(extraPredicate: String, order: String, arguments: StatementArguments) throws {
+            let rows = try Row.fetchCursor(
+                db,
+                sql: """
+                \(select)
+                \(extraPredicate)
+                ORDER BY \(order)
+                LIMIT ?
+                """,
+                arguments: arguments + [request.limit - items.count]
+            )
+            // Decode each row while the cursor owns it. A larger refresh page
+            // keeps only the projection and the cursor for its last item.
+            while let row = try rows.next() {
+                let item = makePageItem(from: row)
+                items.append(item)
+                if items.count == request.limit {
+                    nextCursor = makeCursor(from: row, sort: request.sort, assetID: item.assetID)
+                }
             }
         }
+
+        if let cursor = request.cursor,
+           let orderedIndex,
+           let ranges = indexedCursorRanges(cursor, ordering: orderedIndex)
+        {
+            for range in ranges {
+                guard items.count < request.limit else { break }
+                try appendRows(
+                    extraPredicate: "AND \(range.predicate)", order: range.order,
+                    arguments: filterArguments + range.arguments
+                )
+            }
+        } else {
+            var arguments = filterArguments
+            let predicate = try request.cursor.map {
+                try "AND " + buildCursorClause(cursor: $0, arguments: &arguments)
+            } ?? ""
+            try appendRows(extraPredicate: predicate, order: orderClause(for: request.sort), arguments: arguments)
+        }
+        return AssetPageResult(items: items, nextCursor: nextCursor)
     }
 
     func fetchAssetIDs(matching filter: AssetPageFilter) throws -> [UUID] {
@@ -790,29 +841,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         return row.map { ($0["size_bytes"], $0["asset_id"]) }
     }
 
-    private func makePageResult(rows: [Row], sort: AssetPageSort, limit: Int) throws -> AssetPageResult {
-        let items: [AssetGridItemProjection] = rows.map { row in
-            AssetGridItemProjection(
-                assetID: UUID(uuidString: row["asset_id"])!,
-                sourceID: UUID(uuidString: row["source_id"])!,
-                sourceDisplayName: row["source_display_name"],
-                sourceState: SourceState(rawValue: row["source_state"]) ?? .active,
-                relativePath: row["relative_path"],
-                fileName: row["file_name"],
-                mediaKind: MediaKind(rawValue: row["media_kind"]) ?? .image,
-                mediaType: row["media_type"],
-                durationMs: row["duration_ms"],
-                mediaCreatedAtMs: row["media_created_at_ms"],
-                mediaModifiedAtMs: row["media_modified_at_ms"],
-                fileModifiedAtMs: row["file_modified_at_ms"],
-                width: row["width"],
-                height: row["height"],
-                availability: AssetAvailability(rawValue: row["availability"]) ?? .available,
-                contentRevision: row["content_revision"],
-                acceptedTagCount: row["accepted_tag_count"],
-                rejectedTagCount: row["rejected_tag_count"]
-            )
-        }
+    private func makePageResult(rows: [Row], sort: AssetPageSort, limit: Int) -> AssetPageResult {
+        let items = rows.map(makePageItem(from:))
 
         let nextCursor: AssetPageCursor?
         if items.count == limit, let last = items.last, let lastRow = rows.last {
@@ -822,6 +852,29 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         }
 
         return AssetPageResult(items: items, nextCursor: nextCursor)
+    }
+
+    private func makePageItem(from row: Row) -> AssetGridItemProjection {
+        AssetGridItemProjection(
+            assetID: UUID(uuidString: row["asset_id"])!,
+            sourceID: UUID(uuidString: row["source_id"])!,
+            sourceDisplayName: row["source_display_name"],
+            sourceState: SourceState(rawValue: row["source_state"]) ?? .active,
+            relativePath: row["relative_path"],
+            fileName: row["file_name"],
+            mediaKind: MediaKind(rawValue: row["media_kind"]) ?? .image,
+            mediaType: row["media_type"],
+            durationMs: row["duration_ms"],
+            mediaCreatedAtMs: row["media_created_at_ms"],
+            mediaModifiedAtMs: row["media_modified_at_ms"],
+            fileModifiedAtMs: row["file_modified_at_ms"],
+            width: row["width"],
+            height: row["height"],
+            availability: AssetAvailability(rawValue: row["availability"]) ?? .available,
+            contentRevision: row["content_revision"],
+            acceptedTagCount: row["accepted_tag_count"],
+            rejectedTagCount: row["rejected_tag_count"]
+        )
     }
 
     private func numericSortValueSQL(for sort: AssetPageSort) -> String {
