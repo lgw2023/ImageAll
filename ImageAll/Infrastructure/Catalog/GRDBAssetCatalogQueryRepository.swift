@@ -1668,34 +1668,70 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
     )
     """
 
+    private static let galleryOverviewAssetVisibilitySQL = """
+    asset.locator_state = 'current'
+      AND asset.availability != 'recycled'
+      AND \(missingPhotosBrowseExclusionSQL)
+      AND \(nonBrowseableRecycleEntryExclusionSQL)
+    """
+
+    private static let galleryOverviewCurrentAssetSampleLimit = 4096
+
+    private static func galleryOverviewEvidenceScope(for assetID: String) -> String {
+        """
+        (
+            (SELECT is_large FROM overview_catalog_size)
+            OR \(assetID) IN (SELECT id FROM overview_current_sample)
+        )
+        """
+    }
+
+    // Compact the asset dimensions once. The evidence branches start at their own
+    // tables so they can skip looking up assets without matching evidence.
     private static let galleryOverviewSQL = """
-    WITH overview_asset AS MATERIALIZED (
+    WITH overview_asset AS NOT MATERIALIZED (
         SELECT
-            asset.id,
-            asset.source_id,
+            source.rowid AS source_rowid,
             asset.media_kind,
             asset.availability,
-            asset.content_revision,
             coalesce(asset.media_created_at_ms, asset.media_modified_at_ms) AS media_time_ms
-        FROM asset
+        FROM asset INDEXED BY asset_current_time_idx
         JOIN source ON source.id = asset.source_id
-        WHERE asset.locator_state = 'current'
-          AND asset.availability != 'recycled'
-          AND \(missingPhotosBrowseExclusionSQL)
-          AND \(nonBrowseableRecycleEntryExclusionSQL)
+        WHERE \(galleryOverviewAssetVisibilitySQL)
+    ),
+    dimension_counts AS MATERIALIZED (
+        SELECT source_rowid, media_kind, availability,
+               media_time_ms IS NULL AS undated,
+               CAST(strftime('%Y', media_time_ms / 1000, 'unixepoch') AS INTEGER) AS year,
+               COUNT(*) AS item_count
+        FROM overview_asset
+        GROUP BY source_rowid, media_kind, availability, undated, year
+    ),
+    overview_current_sample AS MATERIALIZED (
+        SELECT id
+        FROM asset INDEXED BY asset_current_time_idx
+        WHERE locator_state = 'current'
+        LIMIT \(galleryOverviewCurrentAssetSampleLimit)
+    ),
+    overview_catalog_size AS MATERIALIZED (
+        -- When the sample reaches the limit, it may omit current assets.
+        -- Skip the membership filter in that case.
+        SELECT COUNT(*) = \(galleryOverviewCurrentAssetSampleLimit) AS is_large
+        FROM overview_current_sample
     ),
     exact_group AS (
         SELECT
-            overview_asset.media_kind,
+            asset.media_kind,
             fingerprint.content_sha256,
             COUNT(*) AS member_count
-        FROM overview_asset
-        JOIN asset_similarity_fingerprint AS fingerprint
-          ON fingerprint.asset_id = overview_asset.id
-         AND fingerprint.content_revision = overview_asset.content_revision
-        WHERE fingerprint.content_digest_origin = 'verifiedOriginalBytes'
+        FROM asset_similarity_fingerprint AS fingerprint
+        CROSS JOIN asset ON asset.id = fingerprint.asset_id AND asset.content_revision = fingerprint.content_revision
+        JOIN source ON source.id = asset.source_id
+        WHERE \(galleryOverviewAssetVisibilitySQL)
+          AND \(galleryOverviewEvidenceScope(for: "fingerprint.asset_id"))
+          AND fingerprint.content_digest_origin = 'verifiedOriginalBytes'
           AND fingerprint.content_sha256 IS NOT NULL
-        GROUP BY overview_asset.media_kind, fingerprint.content_sha256
+        GROUP BY asset.media_kind, fingerprint.content_sha256
     ),
     exact_summary AS (
         SELECT
@@ -1707,22 +1743,22 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         GROUP BY media_kind
     ),
     media_summary AS (
-        SELECT media_kind, COUNT(*) AS total_count
-        FROM overview_asset
+        SELECT media_kind, SUM(item_count) AS total_count
+        FROM dimension_counts
         GROUP BY media_kind
     ),
     source_counts AS (
         SELECT
-            source_id,
-            SUM(CASE WHEN media_kind = 'image' THEN 1 ELSE 0 END) AS image_count,
-            SUM(CASE WHEN media_kind = 'video' THEN 1 ELSE 0 END) AS video_count,
-            COUNT(*) AS total_count
-        FROM overview_asset
-        GROUP BY source_id
+            source_rowid,
+            SUM(CASE WHEN media_kind = 'image' THEN item_count ELSE 0 END) AS image_count,
+            SUM(CASE WHEN media_kind = 'video' THEN item_count ELSE 0 END) AS video_count,
+            SUM(item_count) AS total_count
+        FROM dimension_counts
+        GROUP BY source_rowid
     ),
     source_summary AS (
         SELECT
-            source_counts.source_id,
+            source.id AS source_id,
             source.display_name AS source_display_name,
             source.kind AS source_kind,
             source.state AS source_state,
@@ -1730,7 +1766,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             source_counts.video_count,
             source_counts.total_count
         FROM source_counts
-        JOIN source ON source.id = source_counts.source_id
+        JOIN source ON source.rowid = source_counts.source_rowid
     ),
     source_ranked AS (
         SELECT *, ROW_NUMBER() OVER (
@@ -1743,15 +1779,18 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             tag.id AS tag_id,
             tag.name AS tag_name,
             tag.normalized_name,
-            SUM(CASE WHEN overview_asset.media_kind = 'image' THEN 1 ELSE 0 END)
+            SUM(CASE WHEN asset.media_kind = 'image' THEN 1 ELSE 0 END)
                 AS image_count,
-            SUM(CASE WHEN overview_asset.media_kind = 'video' THEN 1 ELSE 0 END)
+            SUM(CASE WHEN asset.media_kind = 'video' THEN 1 ELSE 0 END)
                 AS video_count,
             COUNT(*) AS total_count
         FROM asset_tag_decision AS decision
-        JOIN overview_asset ON overview_asset.id = decision.asset_id
+        CROSS JOIN asset ON asset.id = decision.asset_id
+        JOIN source ON source.id = asset.source_id
         JOIN tag ON tag.id = decision.tag_id
-        WHERE decision.decision = 'accepted'
+        WHERE \(galleryOverviewAssetVisibilitySQL)
+          AND \(galleryOverviewEvidenceScope(for: "decision.asset_id"))
+          AND decision.decision = 'accepted'
           AND tag.state = 'active'
         -- The joined tag's name and normalized name are fixed by its primary key.
         GROUP BY tag.id
@@ -1767,35 +1806,40 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             COUNT(DISTINCT decision.asset_id) AS asset_count,
             COUNT(*) AS decision_count
         FROM asset_tag_decision AS decision
-        JOIN overview_asset ON overview_asset.id = decision.asset_id
+        CROSS JOIN asset ON asset.id = decision.asset_id
+        JOIN source ON source.id = asset.source_id
         JOIN tag ON tag.id = decision.tag_id
-        WHERE decision.decision = 'accepted'
+        WHERE \(galleryOverviewAssetVisibilitySQL)
+          AND \(galleryOverviewEvidenceScope(for: "decision.asset_id"))
+          AND decision.decision = 'accepted'
           AND tag.state = 'active'
     ),
     year_summary AS (
         SELECT
-            CAST(strftime('%Y', media_time_ms / 1000, 'unixepoch') AS INTEGER) AS year,
-            SUM(CASE WHEN media_kind = 'image' THEN 1 ELSE 0 END) AS image_count,
-            SUM(CASE WHEN media_kind = 'video' THEN 1 ELSE 0 END) AS video_count
-        FROM overview_asset
-        WHERE media_time_ms IS NOT NULL
+            year,
+            SUM(CASE WHEN media_kind = 'image' THEN item_count ELSE 0 END) AS image_count,
+            SUM(CASE WHEN media_kind = 'video' THEN item_count ELSE 0 END) AS video_count
+        FROM dimension_counts
+        WHERE NOT undated
         GROUP BY year
     ),
     availability_summary AS (
         SELECT
             availability,
-            SUM(CASE WHEN media_kind = 'image' THEN 1 ELSE 0 END) AS image_count,
-            SUM(CASE WHEN media_kind = 'video' THEN 1 ELSE 0 END) AS video_count
-        FROM overview_asset
+            SUM(CASE WHEN media_kind = 'image' THEN item_count ELSE 0 END) AS image_count,
+            SUM(CASE WHEN media_kind = 'video' THEN item_count ELSE 0 END) AS video_count
+        FROM dimension_counts
         GROUP BY availability
     ),
     favorite_summary AS (
-        SELECT overview_asset.media_kind, COUNT(*) AS favorite_count
-        FROM overview_asset
-        JOIN asset_favorite_state AS favorite
-          ON favorite.asset_id = overview_asset.id
-         AND favorite.desired_value = 1
-        GROUP BY overview_asset.media_kind
+        SELECT asset.media_kind, COUNT(*) AS favorite_count
+        FROM asset_favorite_state AS favorite
+        CROSS JOIN asset ON asset.id = favorite.asset_id
+        JOIN source ON source.id = asset.source_id
+        WHERE \(galleryOverviewAssetVisibilitySQL)
+          AND \(galleryOverviewEvidenceScope(for: "favorite.asset_id"))
+          AND favorite.desired_value = 1
+        GROUP BY asset.media_kind
     )
     SELECT
         0 AS section_order,
@@ -1842,9 +1886,9 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
     UNION ALL
     SELECT
         6, 0, 'undated', NULL, NULL, NULL, NULL,
-        COUNT(*), NULL, NULL
-    FROM overview_asset
-    WHERE media_time_ms IS NULL
+        COALESCE(SUM(item_count), 0), NULL, NULL
+    FROM dimension_counts
+    WHERE undated
     UNION ALL
     SELECT
         7,
