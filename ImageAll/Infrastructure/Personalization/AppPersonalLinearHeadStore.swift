@@ -162,6 +162,21 @@ actor AppPersonalLinearHeadStore {
         }
     }
 
+    func activeModel(tagID: UUID) -> AppPersonalLinearHeadModel? {
+        activeModels[tagID]
+    }
+
+    /// Reads the catalog's published object without reconciling active pointers.
+    func loadPublishedModel(artifactSHA256: String) throws -> AppPersonalLinearHeadModel {
+        guard Self.isLowercaseSHA256(artifactSHA256) else {
+            throw AppPersonalLinearHeadStoreError.invalidCandidate
+        }
+        guard case .ready = storeDirectoryReadState(objectDirectoryChain) else {
+            throw AppPersonalLinearHeadStoreError.unavailable
+        }
+        return try loadArtifactModel(artifactSHA256: artifactSHA256)
+    }
+
     func suggestions(
         for embedding: AppCoreMLEmbedding,
         maximumCount: Int
@@ -255,17 +270,8 @@ actor AppPersonalLinearHeadStore {
         }
         do {
             try ensureStoreDirectories()
-            let artifactData = try readRegularFile(at: objectURL(artifactSHA256: artifactSHA256))
-            guard Self.sha256(artifactData) == artifactSHA256,
-                  let model = try? AppPersonalLinearHeadModel(
-                      artifact: AppPersonalLinearHeadArtifact(encodedData: artifactData)
-                  ),
-                  matchesFamily(model),
-                  model.identity.personalTagIDs.count == 1,
-                  let tagID = model.identity.personalTagIDs.first
-            else {
-                throw AppPersonalLinearHeadStoreError.identityMismatch
-            }
+            let model = try loadArtifactModel(artifactSHA256: artifactSHA256)
+            let tagID = model.identity.personalTagIDs[0]
             let pointer = ActivePointer(
                 schemaRevision: Self.pointerSchemaRevision,
                 artifactSHA256: artifactSHA256
@@ -290,6 +296,20 @@ actor AppPersonalLinearHeadStore {
         } catch {
             throw AppPersonalLinearHeadStoreError.persistenceFailed
         }
+    }
+
+    private func loadArtifactModel(artifactSHA256: String) throws -> AppPersonalLinearHeadModel {
+        let artifactData = try readRegularFile(at: objectURL(artifactSHA256: artifactSHA256))
+        guard Self.sha256(artifactData) == artifactSHA256,
+              let model = try? AppPersonalLinearHeadModel(
+                  artifact: AppPersonalLinearHeadArtifact(encodedData: artifactData)
+              ),
+              matchesFamily(model),
+              model.identity.personalTagIDs.count == 1
+        else {
+            throw AppPersonalLinearHeadStoreError.identityMismatch
+        }
+        return model
     }
 
     private func clearAllActivePointers() throws {
@@ -361,7 +381,7 @@ actor AppPersonalLinearHeadStore {
         models: [UUID: AppPersonalLinearHeadModel],
         capability: AppPersonalLinearHeadCapability
     ) {
-        switch storeDirectoryReadState() {
+        switch storeDirectoryReadState(objectDirectoryChain + [tagsDirectory]) {
         case .missing:
             return ([:], .unavailable(.artifactMissing))
         case .invalid:
@@ -441,7 +461,7 @@ actor AppPersonalLinearHeadStore {
     }
 
     private func ensureStoreDirectories() throws {
-        for directory in storeDirectoryChain {
+        for directory in objectDirectoryChain + [tagsDirectory] {
             try DerivedImageSecureIO.ensureDirectory(at: directory)
             guard !DerivedImageSecureIO.isSymlink(at: directory) else {
                 throw DerivedImageSecureIOError.unsafePath
@@ -449,8 +469,8 @@ actor AppPersonalLinearHeadStore {
         }
     }
 
-    private func storeDirectoryReadState() -> StoreDirectoryReadState {
-        for directory in storeDirectoryChain {
+    private func storeDirectoryReadState(_ directories: [URL]) -> StoreDirectoryReadState {
+        for directory in directories {
             var status = stat()
             if lstat(directory.path, &status) == 0 {
                 guard status.st_mode & S_IFMT == S_IFDIR else {
@@ -527,7 +547,7 @@ actor AppPersonalLinearHeadStore {
         storeRoot.appendingPathComponent("tags", isDirectory: true)
     }
 
-    private var storeDirectoryChain: [URL] {
+    private var objectDirectoryChain: [URL] {
         [
             applicationSupportDirectory,
             applicationSupportDirectory.appendingPathComponent("PersonalModels", isDirectory: true),
@@ -537,7 +557,6 @@ actor AppPersonalLinearHeadStore {
             ),
             storeRoot,
             objectsDirectory,
-            tagsDirectory,
         ]
     }
 

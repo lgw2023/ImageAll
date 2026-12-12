@@ -26,7 +26,7 @@ actor AppPersonalTagLibrarySuggestionRuntime: AppPersonalTagLibrarySuggesting {
         mediaKind: MediaKind,
         tagID: UUID
     ) async throws -> PersonalModelSuggestionCapability {
-        let (_, capability) = try await preparedStore(
+        let (_, capability) = try await preparedModel(
             mediaKind: mediaKind,
             tagID: tagID
         )
@@ -70,7 +70,7 @@ actor AppPersonalTagLibrarySuggestionRuntime: AppPersonalTagLibrarySuggesting {
         guard maximumPendingCount > 0, minimumScore.isFinite else {
             throw AppPersonalTagLibrarySuggestionError.identityMismatch
         }
-        let (store, capability) = try await preparedStore(
+        let (model, capability) = try await preparedModel(
             mediaKind: mediaKind,
             tagID: tagID
         )
@@ -112,7 +112,7 @@ actor AppPersonalTagLibrarySuggestionRuntime: AppPersonalTagLibrarySuggesting {
             do {
                 // Positive-score / configured threshold: do not pad Top-N with
                 // low-confidence scores just to fill the quota.
-                guard let scored = try await store.score(tagID: tagID, embedding: values),
+                guard let scored = try model.score(tagID: tagID, embedding: values),
                       Double(scored).isFinite,
                       Double(scored) > minimumScore
                 else {
@@ -160,8 +160,6 @@ actor AppPersonalTagLibrarySuggestionRuntime: AppPersonalTagLibrarySuggesting {
             return $0.score > $1.score
         }
         let retained = Array(ranked.prefix(maximumPendingCount))
-        _ = total
-
         return AppPersonalTagLibrarySuggestionBatch(
             tagID: tagID,
             capability: capability,
@@ -172,10 +170,10 @@ actor AppPersonalTagLibrarySuggestionRuntime: AppPersonalTagLibrarySuggesting {
         )
     }
 
-    private func preparedStore(
+    private func preparedModel(
         mediaKind: MediaKind,
         tagID: UUID
-    ) async throws -> (AppPersonalLinearHeadStore, PersonalModelSuggestionCapability) {
+    ) async throws -> (AppPersonalLinearHeadModel, PersonalModelSuggestionCapability) {
         guard let service = await activationCoordinator.readyService(),
               case let .ready(encoderIdentity) = service.availability
         else {
@@ -188,45 +186,50 @@ actor AppPersonalTagLibrarySuggestionRuntime: AppPersonalTagLibrarySuggesting {
             mediaKind: mediaKind,
             family: family
         )
-        let storeCapability: AppPersonalLinearHeadCapability
+        let publishedArtifactSHA256: String?
         if let database {
             let review = GRDBPersonalizationReviewRepository(database: database)
-            let artifactSHA256 = try review.publishedArtifactSHA256(
+            publishedArtifactSHA256 = try review.publishedArtifactSHA256(
                 mediaKind: mediaKind,
                 method: family.personalSuggestionMethod,
                 tagID: tagID
             )
-            if artifactSHA256 == nil,
-               try review.usesLegacyActivePointer(
-                   mediaKind: mediaKind,
-                   method: family.personalSuggestionMethod,
-                   tagID: tagID
-               )
-            {
-                storeCapability = await store.start()
-            } else if let artifactSHA256 {
-                storeCapability = await store.start(
-                    publishedArtifacts: [tagID: artifactSHA256]
-                )
-            } else {
-                throw AppPersonalTagLibrarySuggestionError.tagNotInPersonalModel
+            if publishedArtifactSHA256 == nil {
+                guard try review.usesLegacyActivePointer(
+                    mediaKind: mediaKind,
+                    method: family.personalSuggestionMethod,
+                    tagID: tagID
+                ) else {
+                    throw AppPersonalTagLibrarySuggestionError.tagNotInPersonalModel
+                }
             }
         } else {
-            storeCapability = await store.start()
+            publishedArtifactSHA256 = nil
         }
-        guard case .ready = storeCapability else {
-            throw AppPersonalTagLibrarySuggestionError.personalUnavailable
+        let model: AppPersonalLinearHeadModel
+        if let publishedArtifactSHA256 {
+            guard let published = try? await store.loadPublishedModel(
+                artifactSHA256: publishedArtifactSHA256
+            ) else {
+                throw AppPersonalTagLibrarySuggestionError.personalUnavailable
+            }
+            model = published
+        } else {
+            guard case .ready = await store.start() else {
+                throw AppPersonalTagLibrarySuggestionError.personalUnavailable
+            }
+            guard let active = await store.activeModel(tagID: tagID) else {
+                throw AppPersonalTagLibrarySuggestionError.tagNotInPersonalModel
+            }
+            model = active
         }
-        let identities = await store.identities()
-        guard let matchedIdentity = identities.first(where: {
-            $0.personalTagIDs == [tagID]
-        }) else {
+        guard model.identity.personalTagIDs == [tagID] else {
             throw AppPersonalTagLibrarySuggestionError.tagNotInPersonalModel
         }
         return (
-            store,
+            model,
             AppPersonalSuggestionCapabilityMapper.capability(
-                from: matchedIdentity,
+                from: model.identity,
                 mediaKind: mediaKind,
                 family: family
             )
