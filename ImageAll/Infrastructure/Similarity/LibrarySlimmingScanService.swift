@@ -164,21 +164,21 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         }
 
         let unclaimedSeeds = seeds.filter { !claimed.contains($0) }
-        // Scene comparison only has a possible result while a seed is unclaimed.
-        var vectorCandidates = unclaimedSeeds.isEmpty ? [] : universe.filter { !claimed.contains($0) }
-        if let sourceIndex,
-           !unclaimedSeeds.isEmpty,
-           !thresholds.usesExhaustiveFeaturePrintRecall
+        let vectorCandidates: [UUID]
+        if unclaimedSeeds.isEmpty {
+            vectorCandidates = []
+        } else if let sourceIndex,
+                  !thresholds.usesExhaustiveFeaturePrintRecall,
+                  case let .restricted(candidates) = try sourceIndex.candidateAssetIDs(
+                    seedAssetIDs: unclaimedSeeds,
+                    universeAssetIDs: universe,
+                    mediaKind: mediaKind
+                  )
         {
-            let plan = try sourceIndex.candidateAssetIDs(
-                seedAssetIDs: unclaimedSeeds,
-                universeAssetIDs: universe,
-                mediaKind: mediaKind
-            )
-            if case let .restricted(candidates) = plan {
-                let restricted = Set(candidates).union(unclaimedSeeds).subtracting(claimed)
-                vectorCandidates = universe.filter { restricted.contains($0) }
-            }
+            let restricted = Set(candidates).union(unclaimedSeeds).subtracting(claimed)
+            vectorCandidates = universe.filter { restricted.contains($0) }
+        } else {
+            vectorCandidates = universe.filter { !claimed.contains($0) }
         }
         let (featurePrints, embeddings, pending) = try loadVectors(
             assetIDs: vectorCandidates,

@@ -142,11 +142,16 @@ final class SourceSimilarityIndexTests: XCTestCase {
             relativePath: "cand-c.jpg",
             contents: try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: 7, uti: .jpeg))
         )
+        let additionalSeed = try env.seedAsset(
+            relativePath: "cand-seed.jpg",
+            contents: try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: 8, uti: .jpeg))
+        )
 
         let vectors: [UUID: [Float]] = [
             a.assetID: [1, 2, 3, 4, 5, 6, 7, 8],
             b.assetID: [1.0000001, 2.0000001, 3.0000001, 4.0000001, 5.0000001, 6.0000001, 7.0000001, 8.0000001],
             c.assetID: [-1, -2, -3, -4, -5, -6, -7, -8],
+            additionalSeed.assetID: [1, 2, 3, 4, 5, 6, 7, 8],
         ]
         let service = SourceSimilarityIndexService(
             database: env.database,
@@ -170,6 +175,16 @@ final class SourceSimilarityIndexTests: XCTestCase {
         XCTAssertTrue(candidateSet.contains(a.assetID))
         XCTAssertTrue(candidateSet.contains(b.assetID), "near-identical vector must stay in the neighborhood")
         XCTAssertFalse(candidateSet.contains(c.assetID), "antipodal vector must fall outside the neighborhood")
+        XCTAssertFalse(candidateSet.contains(additionalSeed.assetID))
+        let seeds = [additionalSeed.assetID, a.assetID, additionalSeed.assetID]
+        XCTAssertEqual(try service.candidateAssetIDs(seedAssetIDs: seeds, universeAssetIDs: [c.assetID, b.assetID]),
+            .restricted(candidates: [a.assetID, b.assetID, additionalSeed.assetID].sorted()))
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?",
+                arguments: [b.assetID.uuidString.lowercased()])
+        }
+        XCTAssertEqual(try service.candidateAssetIDs(seedAssetIDs: seeds, universeAssetIDs: [b.assetID]),
+            .restricted(candidates: [a.assetID, additionalSeed.assetID].sorted()))
         XCTAssertEqual(try service.candidateAssetIDs(seedAssetIDs: [a.assetID], universeAssetIDs: [a.assetID, UUID()]),
             .fullUniverse)
     }

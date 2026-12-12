@@ -132,19 +132,14 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
     ) throws -> SourceSimilarityCandidatePlan {
         let seeds = Set(seedAssetIDs)
         guard !seeds.isEmpty else { return .fullUniverse }
-        let universe = Set(universeAssetIDs).union(seeds)
-        // The scanner already supplies sorted unique IDs. Traversing primary keys in
-        // that order keeps neighboring lookups on the same SQLite pages across batches.
-        let canReuseOrder = universe.count == universeAssetIDs.count
-            && zip(universeAssetIDs, universeAssetIDs.dropFirst()).allSatisfy { $0.0 < $0.1 }
-        let orderedUniverse = canReuseOrder ? universeAssetIDs : universe.sorted()
+        let orderedUniverse = orderedSimilarityAssetIDs(universeAssetIDs, including: seeds)
         let thresholds = thresholdReader.thresholds().clamped()
         let lookup = try database.pool.read { db in
             try Self.indexedSeedSources(db, universe: orderedUniverse, seeds: seeds, mediaKind: mediaKind, thresholds: thresholds)
         }
         guard let lookup else { return .fullUniverse }
 
-        var neighborLookups: [(sourceID: UUID, neighborKeys: [Int64])] = []
+        var anchorsBySource: [UUID: Set<UInt64>] = [:]
         for seed in seeds {
             guard let sourceKey = lookup.seedSources[seed],
                   let row = lookup.sourceRows[sourceKey],
@@ -158,45 +153,155 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
                 return .fullUniverse
             }
             let key = FeaturePrintLSH.bucketKey(vector: vector, planes: row.lshPlanes)
-            let neighbors = FeaturePrintLSH.neighborKeys(
-                key: key,
-                bitCount: row.lshBitCount,
-                maxHamming: SourceSimilarityIndexPolicy.neighborMaxHamming
-            ).map { Int64(bitPattern: $0) }
-            neighborLookups.append((row.sourceID, neighbors))
+            anchorsBySource[row.sourceID, default: []].insert(key)
         }
 
         var candidates = seeds
+        var scope = RecallScope(orderedUniverse)
         try database.pool.read { db in
-            for (sourceID, neighborKeys) in neighborLookups {
-                guard !neighborKeys.isEmpty else { continue }
-                let placeholders = Array(repeating: "?", count: neighborKeys.count).joined(separator: ", ")
-                var arguments: [DatabaseValueConvertible?] = [
-                    sourceID.uuidString.lowercased(),
-                    mediaKind.rawValue,
-                ]
-                arguments.append(contentsOf: neighborKeys as [DatabaseValueConvertible?])
-                let rows = try Row.fetchCursor(
-                    db,
-                    sql: """
-                    SELECT bm.asset_id AS asset_id
-                    FROM source_similarity_bucket_member bm
-                    JOIN asset a ON a.id = bm.asset_id
-                    WHERE bm.source_id = ?
-                        AND bm.media_kind = ?
-                        AND bm.bucket_key IN (\(placeholders))
-                        AND bm.content_revision = a.content_revision
-                    """,
-                    arguments: StatementArguments(arguments)
-                )
-                while let row = try rows.next() {
-                    let raw: String = row["asset_id"]
-                    guard let assetID = UUID(uuidString: raw), universe.contains(assetID) else { continue }
-                    candidates.insert(assetID)
+            let batchSize = 256
+            for (sourceID, anchors) in anchorsBySource {
+                // All compatible indexes use the same bit count. Each bucket contributes
+                // the same candidates for every seed whose neighborhood includes it.
+                var neighborKeys = Set<Int64>()
+                for key in anchors {
+                    neighborKeys.formUnion(FeaturePrintLSH.neighborKeys(
+                        key: key,
+                        bitCount: SourceSimilarityIndexPolicy.lshBitCount,
+                        maxHamming: SourceSimilarityIndexPolicy.neighborMaxHamming
+                    ).lazy.map { Int64(bitPattern: $0) })
+                }
+                let keys = neighborKeys.sorted()
+                let sourceKey = sourceID.uuidString.lowercased()
+                if let source = lookup.sourceRows[sourceKey], source.indexedCount > orderedUniverse.count,
+                   try Self.bucketRowsReachScopeSize(
+                    db, sourceKey: sourceKey, mediaKind: mediaKind, keys: keys, scopeSize: orderedUniverse.count
+                   ) {
+                    try Self.collectScopedCandidates(
+                        db, sourceKey: sourceKey, mediaKind: mediaKind, universe: orderedUniverse,
+                        neighborKeys: neighborKeys, candidates: &candidates
+                    )
+                    continue
+                }
+                for start in stride(from: 0, to: keys.count, by: batchSize) {
+                    let batch = keys[start..<min(start + batchSize, keys.count)]
+                    let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                    var arguments = StatementArguments([sourceKey, mediaKind.rawValue])
+                    arguments += StatementArguments(batch)
+                    let rows = try Row.fetchCursor(
+                        db,
+                        sql: """
+                        SELECT bm.asset_id AS asset_id
+                        FROM source_similarity_bucket_member bm
+                        JOIN asset a ON a.id = bm.asset_id
+                        WHERE bm.source_id = ?
+                            AND bm.media_kind = ?
+                            AND bm.bucket_key IN (\(placeholders))
+                            AND bm.content_revision = a.content_revision
+                        """,
+                        arguments: arguments
+                    )
+                    while let row = try rows.next() {
+                        let raw: String = row["asset_id"]
+                        guard let assetID = UUID(uuidString: raw), scope.contains(assetID) else { continue }
+                        candidates.insert(assetID)
+                    }
                 }
             }
         }
         return .restricted(candidates: candidates.sorted())
+    }
+
+    private struct RecallScope {
+        private let orderedIDs: [UUID]
+        private var members: Set<UUID>?
+        private var remainingSearches = 32
+
+        init(_ orderedIDs: [UUID]) {
+            self.orderedIDs = orderedIDs
+        }
+
+        mutating func contains(_ id: UUID) -> Bool {
+            // Avoid a full membership table when only a few bucket rows match.
+            if let members { return members.contains(id) }
+            if remainingSearches == 0 {
+                let members = Set(orderedIDs)
+                self.members = members
+                return members.contains(id)
+            }
+            remainingSearches -= 1
+            var lower = 0
+            var upper = orderedIDs.count
+            while lower < upper {
+                let mid = lower + (upper - lower) / 2
+                if orderedIDs[mid] < id {
+                    lower = mid + 1
+                } else {
+                    upper = mid
+                }
+            }
+            return lower < orderedIDs.count && orderedIDs[lower] == id
+        }
+    }
+
+    private static func bucketRowsReachScopeSize(
+        _ db: Database,
+        sourceKey: String,
+        mediaKind: MediaKind,
+        keys: [Int64],
+        scopeSize: Int
+    ) throws -> Bool {
+        // Probe the covering bucket index only until visiting the requested IDs would be cheaper.
+        var remaining = scopeSize
+        let batchSize = 256
+        for start in stride(from: 0, to: keys.count, by: batchSize) {
+            let batch = keys[start..<min(start + batchSize, keys.count)]
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            var arguments = StatementArguments([sourceKey, mediaKind.rawValue])
+            arguments += StatementArguments(batch)
+            arguments += [remaining]
+            let count = try Int.fetchOne(db, sql: """
+                SELECT count(*) FROM (
+                    SELECT 1 FROM source_similarity_bucket_member
+                    WHERE source_id = ? AND media_kind = ? AND bucket_key IN (\(placeholders))
+                    LIMIT ?
+                )
+                """, arguments: arguments) ?? 0
+            remaining -= count
+            if remaining == 0 { return true }
+        }
+        return false
+    }
+
+    private static func collectScopedCandidates(
+        _ db: Database,
+        sourceKey: String,
+        mediaKind: MediaKind,
+        universe: [UUID],
+        neighborKeys: Set<Int64>,
+        candidates: inout Set<UUID>
+    ) throws {
+        let batchSize = 512
+        for start in stride(from: 0, to: universe.count, by: batchSize) {
+            try autoreleasepool {
+                let keys = universe[start..<min(start + batchSize, universe.count)].map { $0.uuidString.lowercased() }
+                let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+                var arguments = StatementArguments([sourceKey, mediaKind.rawValue])
+                arguments += StatementArguments(keys)
+                let rows = try Row.fetchCursor(db, sql: """
+                    SELECT bm.asset_id, bm.bucket_key
+                    FROM source_similarity_bucket_member bm
+                    CROSS JOIN asset a ON a.id = bm.asset_id
+                    WHERE bm.source_id = ? AND bm.media_kind = ? AND bm.asset_id IN (\(placeholders))
+                        AND bm.content_revision = a.content_revision
+                    """, arguments: arguments)
+                while let row = try rows.next() {
+                    guard neighborKeys.contains(row["bucket_key"]),
+                          let assetID = UUID(uuidString: row["asset_id"]) else { continue }
+                    candidates.insert(assetID)
+                }
+            }
+        }
     }
 
     private static func isCompatible(
