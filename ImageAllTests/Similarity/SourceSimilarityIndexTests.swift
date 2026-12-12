@@ -188,6 +188,44 @@ final class SourceSimilarityIndexTests: XCTestCase {
         XCTAssertEqual(Set(clustered.compactMap(\.cluster)).count, 1)
     }
 
+    func testBuildKeepsOffsetBehaviorWhenEarlierAssetsChangeBetweenBatches() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let bytes = try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: 19, uti: .jpeg))
+        let ids = try (0..<70).map { index in
+            try env.seedAsset(relativePath: "paging-\(index).jpg", contents: bytes).assetID
+        }.sorted()
+        let database = env.database
+        let externalWriter = try DatabaseQueue(path: env.root.appendingPathComponent("catalog.sqlite").path)
+        let firstID = ids[0].uuidString.lowercased()
+        let loader = RecordingAnalysisFeatureLoader(vectors: Dictionary(
+            uniqueKeysWithValues: ids.map { ($0, [1, 2, 3, 4]) }
+        ))
+        loader.setCallback { visits in
+            if visits == 17 {
+                try database.pool.write { db in
+                    try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?", arguments: [firstID])
+                }
+            } else if visits == 49 {
+                try externalWriter.write { db in
+                    try db.execute(sql: "UPDATE asset SET availability = 'available' WHERE id = ?", arguments: [firstID])
+                }
+            }
+        }
+        let queue = JobTestSupport.makeQueue(database: database)
+        let service = SourceSimilarityIndexService(database: database, queue: queue, featureLoader: loader,
+            clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        let jobID = try service.enqueueBuild(sourceID: env.sourceID)
+        try service.runPending()
+
+        // Each change shifts the position of the previous page's last asset.
+        let expected = Array(ids[0..<32]) + ids[33...64] + ids[64...]
+        XCTAssertEqual(Array(loader.reads.prefix(expected.count)), expected)
+        XCTAssertEqual(try queue.fetchJob(id: jobID).state, .completed)
+        XCTAssertEqual(try service.status(sourceID: env.sourceID)?.indexedCount, 69)
+        XCTAssertEqual(try service.status(sourceID: env.sourceID)?.pendingCount, 1)
+    }
+
     func testCandidateAssetIDsRestrictsToNeighborBucketAndExcludesFarVector() throws {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
