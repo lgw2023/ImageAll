@@ -1,8 +1,9 @@
 import Charts
 import SwiftUI
 
-struct GalleryOverviewView: View {
-    @ObservedObject var model: LibraryWorkspaceModel
+struct GalleryOverviewView: View, Equatable {
+    // The workspace supplies actions. The snapshot and loading state drive rendering.
+    let model: LibraryWorkspaceModel
     @State private var snapshot: GalleryOverviewSnapshot?
     @State private var isLoading = false
     @State private var loadFailed = false
@@ -10,6 +11,10 @@ struct GalleryOverviewView: View {
 
     private let photoColor = Color(red: 0.18, green: 0.55, blue: 0.82)
     private let videoColor = Color(red: 0.94, green: 0.49, blue: 0.19)
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+    }
 
     var body: some View {
         Group {

@@ -15926,7 +15926,7 @@ struct LibraryWorkspaceView: View {
         } else if selection == .phoneArchive {
             PhoneArchiveGalleryView()
         } else if selection == .galleryOverview {
-            GalleryOverviewView(model: model)
+            GalleryOverviewView(model: model).equatable()
         } else if selection == .worldMap {
             WorldMapWorkspaceView(
                 model: model,
