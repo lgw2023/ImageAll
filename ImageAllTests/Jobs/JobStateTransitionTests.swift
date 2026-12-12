@@ -492,12 +492,13 @@ final class JobStateTransitionTests: XCTestCase {
     func testActivityProjectionLimitsResultsToOneHundredNewestActiveJobs() throws {
         let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
         let queue = JobTestSupport.makeQueue(database: database)
-        var jobs: [(id: UUID, updatedAtMs: Int64)] = []
-        for offset in 0 ..< 105 {
-            let id = UUID()
-            let updatedAtMs = Int64(offset)
+        let jobIDs = try (0 ..< 105).map { offset in
+            try XCTUnwrap(UUID(uuidString: String(format: "56000000-0000-4000-8000-%012x", offset)))
+        }
+        for offset in jobIDs.indices.reversed() {
+            let id = jobIDs[offset]
+            let updatedAtMs: Int64 = offset < 6 ? 1 : 2
             _ = try JobTestSupport.enqueueDefault(queue: queue, id: id, kind: "test.\(offset)")
-            jobs.append((id, updatedAtMs))
             try database.pool.write { db in
                 try db.execute(
                     sql: "UPDATE job SET updated_at_ms = ? WHERE id = ?",
@@ -508,9 +509,7 @@ final class JobStateTransitionTests: XCTestCase {
 
         let items = try queue.fetchActivityItems()
 
-        XCTAssertEqual(items.count, 100)
-        XCTAssertEqual(items.first?.id, jobs.last?.id)
-        XCTAssertFalse(items.contains { $0.id == jobs.first?.id })
+        XCTAssertEqual(items.map(\.id), Array(jobIDs.dropFirst(6)) + [jobIDs[0]])
         XCTAssertTrue(items.allSatisfy { $0.kind == .background })
     }
 

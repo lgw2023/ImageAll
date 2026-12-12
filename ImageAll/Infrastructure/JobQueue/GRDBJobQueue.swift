@@ -52,22 +52,29 @@ struct GRDBJobQueue: JobQueue, Sendable {
 
     func fetchActivityItems() throws -> [JobActivityItem] {
         try database.pool.read { db in
+            // Keep checkpoints and other detail columns out of the full history sort.
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT id, source_id, kind, state, control_request,
-                       progress_completed, progress_total, checkpoint,
-                       attempts, max_attempts, not_before_ms, last_error_code
-                FROM job
-                ORDER BY
-                    CASE
-                        WHEN state IN ('pending', 'running', 'paused', 'retryableFailed') THEN 0
-                        ELSE 1
-                    END ASC,
-                    updated_at_ms DESC,
-                    id ASC
-                LIMIT 100
-                """
+                WITH recent_activity AS MATERIALIZED (
+                    SELECT rowid AS job_rowid, id, updated_at_ms,
+                           CASE
+                               WHEN state IN ('pending', 'running', 'paused', 'retryableFailed') THEN 0
+                               ELSE 1
+                           END AS activity_order
+                    FROM job
+                    ORDER BY activity_order ASC, updated_at_ms DESC, id ASC
+                    LIMIT 100
+                )
+                SELECT job.id, job.source_id, job.kind, job.state, job.control_request,
+                       job.progress_completed, job.progress_total,
+                       CASE WHEN job.kind = ? THEN job.checkpoint END AS checkpoint,
+                       job.attempts, job.max_attempts, job.not_before_ms, job.last_error_code
+                FROM recent_activity
+                CROSS JOIN job ON job.rowid = recent_activity.job_rowid
+                ORDER BY recent_activity.activity_order ASC, recent_activity.updated_at_ms DESC, recent_activity.id ASC
+                """,
+                arguments: [LibrarySlimmingAnalysisJobFactory.kind]
             )
             return try rows.map { row in
                 let rawID: String = row["id"]
@@ -77,9 +84,9 @@ struct GRDBJobQueue: JobQueue, Sendable {
                 let rawSourceID: String? = row["source_id"]
                 let kind = JobActivityKind(persistedKind: row["kind"])
                 let checkpointData: Data? = row["checkpoint"]
-                let checkpoint = kind == .librarySlimmingAnalysis ? checkpointData.flatMap {
+                let checkpoint = checkpointData.flatMap {
                     try? JSONDecoder().decode(LibrarySlimmingAnalysisJobFactory.Checkpoint.self, from: $0)
-                } : nil
+                }
                 let total: Int? = row["progress_total"]
                 let rawLastErrorCode: String? = row["last_error_code"]
                 return JobActivityItem(
