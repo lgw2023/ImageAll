@@ -745,41 +745,66 @@ extension FolderVideoAnalysisService {
         var created = false
         var completed = false
         defer { if created && !completed { _ = Darwin.unlinkat(directory, leaf, 0) } }
-        func copy(_ fd: Int32, duration: Int64, type: String, validate: () throws -> Void) throws -> TimeStoryFrozenVideo {
-            try validate()
-            let identity = try OriginalVideoDigestService.FileIdentity.read(fd)
-            let output = Darwin.openat(directory, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-            guard output >= 0 else { throw FeaturePrintError.generationFailed }
-            created = true
-            defer { Darwin.close(output) }
+        func digest(_ input: Int32, writing output: Int32?, bytes: Int64,
+                    validate: () throws -> Void) throws -> Data {
             var buffer = [UInt8](repeating: 0, count: OriginalVideoDigestService.chunkByteCount)
             var offset: Int64 = 0
             var hash = SHA256()
-            while offset < identity.size {
+            while offset < bytes {
                 try validate()
                 let count = buffer.withUnsafeMutableBytes {
-                    Darwin.pread(fd, $0.baseAddress, min($0.count, Int(identity.size - offset)), off_t(offset))
+                    Darwin.pread(input, $0.baseAddress, min($0.count, Int(bytes - offset)), off_t(offset))
                 }
                 guard count > 0 else { throw FeaturePrintError.sourceChanged }
                 buffer.withUnsafeBytes {
                     hash.update(bufferPointer: UnsafeRawBufferPointer(start: $0.baseAddress, count: count))
                 }
-                var written = 0
-                while written < count {
-                    try checkCancellation()
-                    let result = buffer.withUnsafeBytes {
-                        Darwin.write(output, $0.baseAddress!.advanced(by: written), count - written)
+                if let output {
+                    var written = 0
+                    while written < count {
+                        try checkCancellation()
+                        let result = buffer.withUnsafeBytes {
+                            Darwin.write(output, $0.baseAddress!.advanced(by: written), count - written)
+                        }
+                        guard result > 0 else { throw FeaturePrintError.generationFailed }
+                        written += result
                     }
-                    guard result > 0 else { throw FeaturePrintError.generationFailed }
-                    written += result
                 }
                 offset += Int64(count)
             }
+            return Data(hash.finalize())
+        }
+
+        func copy(_ fd: Int32, duration: Int64, type: String, validate: () throws -> Void) throws -> TimeStoryFrozenVideo {
             try validate()
-            guard offset > 0, try OriginalVideoDigestService.FileIdentity.read(fd) == identity,
-                  Darwin.fsync(output) == 0 else { throw FeaturePrintError.sourceChanged }
+            let identity = try OriginalVideoDigestService.FileIdentity.read(fd)
+            guard identity.size > 0 else { throw FeaturePrintError.sourceChanged }
+            let hash: Data
+            if let clonedHash = try Self.cloneStoryVideoBytes(from: fd, to: directory, name: leaf, digest: { snapshot in
+                let frozenIdentity = try OriginalVideoDigestService.FileIdentity.read(snapshot)
+                guard frozenIdentity.size == identity.size else { throw FeaturePrintError.sourceChanged }
+                let hash = try digest(snapshot, writing: nil, bytes: identity.size, validate: validate)
+                try validate()
+                guard try OriginalVideoDigestService.FileIdentity.read(snapshot) == frozenIdentity else {
+                    throw FeaturePrintError.sourceChanged
+                }
+                return hash
+            }) {
+                created = true
+                try validate()
+                hash = clonedHash
+            } else {
+                let output = Darwin.openat(directory, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+                guard output >= 0 else { throw FeaturePrintError.generationFailed }
+                created = true
+                defer { Darwin.close(output) }
+                hash = try digest(fd, writing: output, bytes: identity.size, validate: validate)
+                try validate()
+                guard try OriginalVideoDigestService.FileIdentity.read(fd) == identity,
+                      Darwin.fsync(output) == 0 else { throw FeaturePrintError.sourceChanged }
+            }
             return TimeStoryFrozenVideo(url: destination, contentRevision: expectedRevision, durationMs: duration,
-                mediaType: type, byteCount: offset, sha256: Data(hash.finalize()))
+                mediaType: type, byteCount: identity.size, sha256: hash)
         }
         let result: TimeStoryFrozenVideo
         if let context = try photosContext(assetID: assetID) {
@@ -826,6 +851,86 @@ extension FolderVideoAnalysisService {
         try checkCancellation()
         completed = true
         return result
+    }
+
+    private static func cloneStoryVideoBytes(
+        from source: Int32, to directory: Int32, name: String, digest: (Int32) throws -> Data
+    ) throws -> Data? {
+        var original = stat()
+        var parent = stat()
+        // Only clone plain files. The streaming path keeps filesystem metadata out of other packages.
+        guard fstat(source, &original) == 0, fstat(directory, &parent) == 0,
+              original.st_dev == parent.st_dev, original.st_flags == 0,
+              original.st_size >= Int64(OriginalVideoDigestService.chunkByteCount),
+              flistxattr(source, nil, 0, XATTR_SHOWCOMPRESSION) == 0,
+              storyCloneHasNoACL(directory)
+        else { return nil }
+        var existing = stat()
+        guard fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else { return nil }
+
+        let staging = ".story-video-\(UUID().uuidString)"
+        guard mkdirat(directory, staging, 0o700) == 0 else { return nil }
+        defer { _ = unlinkat(directory, staging, AT_REMOVEDIR) }
+        guard let privateDirectory = try DerivedImageSecureIO.openSubdirectoryIfPresent(parentFD: directory, name: staging)
+        else { return nil }
+        defer { Darwin.close(privateDirectory) }
+        let snapshotName = "snapshot"
+        guard storyCloneHasNoACL(privateDirectory),
+              fclonefileat(source, privateDirectory, snapshotName, UInt32(CLONE_NOOWNERCOPY)) == 0 else { return nil }
+        defer { _ = unlinkat(privateDirectory, snapshotName, 0) }
+        let snapshot = openat(privateDirectory, snapshotName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard snapshot >= 0 else { return nil }
+        defer { Darwin.close(snapshot) }
+        var status = stat()
+        guard fstat(snapshot, &status) == 0 else { return nil }
+        if status.st_flags != 0 {
+            // A source flag changed during cloning. Leave the clone removable.
+            guard fchflags(snapshot, 0) == 0 else { throw FeaturePrintError.generationFailed }
+            return nil
+        }
+        guard storyCloneHasOnlyCreationAttributes(snapshot),
+              fchmod(snapshot, 0o600) == 0,
+              resetStoryCloneTimes(snapshot)
+        else { return nil }
+
+        let hash = try digest(snapshot)
+        try DerivedImageSecureIO.fsyncFile(snapshot)
+        try DerivedImageSecureIO.renameatExclusive(fromDirectoryFD: privateDirectory, fromName: snapshotName,
+            toDirectoryFD: directory, toName: name)
+        return hash
+    }
+
+    private static func storyCloneHasNoACL(_ fd: Int32) -> Bool {
+        if let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
+            acl_free(UnsafeMutableRawPointer(acl))
+            return false
+        }
+        return errno == ENOENT
+    }
+
+    private static func storyCloneHasOnlyCreationAttributes(_ fd: Int32) -> Bool {
+        let count = flistxattr(fd, nil, 0, XATTR_SHOWCOMPRESSION)
+        if count == 0 { return true }
+        // macOS can attach provenance to a new file even when the validated source has no attributes.
+        let provenance = "com.apple.provenance".utf8CString
+        guard count == provenance.count else { return false }
+        var names = [CChar](repeating: 0, count: count)
+        let result = names.withUnsafeMutableBufferPointer {
+            flistxattr(fd, $0.baseAddress, $0.count, XATTR_SHOWCOMPRESSION)
+        }
+        return result == count && names.elementsEqual(provenance)
+    }
+
+    private static func resetStoryCloneTimes(_ fd: Int32) -> Bool {
+        var now = timespec()
+        guard clock_gettime(CLOCK_REALTIME, &now) == 0 else { return false }
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = UInt32(ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME | ATTR_CMN_BKUPTIME)
+        var times = [now, now, now, timespec()]
+        return times.withUnsafeMutableBytes {
+            fsetattrlist(fd, &attributes, $0.baseAddress, $0.count, 0) == 0
+        }
     }
 }
 

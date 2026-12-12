@@ -14,7 +14,7 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
-        let bytes = try Data(contentsOf: fixture)
+        let bytes = try Data(contentsOf: fixture) + Data(repeating: 0, count: OriginalVideoDigestService.chunkByteCount)
         let item = try env.seedAsset(relativePath: "clip.mp4", contents: bytes,
             mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1000)
         let base = env.makeCompletionService()
@@ -36,7 +36,24 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
         XCTAssertThrowsError(try service.freezeStoryVideo(assetID: item.assetID, expectedRevision: 2, destination: cancelled))
         XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
+
+        let writable = try FileHandle(forWritingTo: output)
+        try writable.write(contentsOf: Data([bytes[0] ^ 1]))
+        try writable.close()
+        XCTAssertNotEqual(try Data(contentsOf: output), bytes)
         XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+
+        let attribute = "com.imageall.synthetic-freeze-test"
+        let marker = Data([42])
+        XCTAssertEqual(marker.withUnsafeBytes {
+            setxattr(item.fileURL.path, attribute, $0.baseAddress, $0.count, 0, 0)
+        }, 0)
+        let withoutMetadata = env.root.appendingPathComponent("bytes-only.mp4")
+        _ = try service.freezeStoryVideo(assetID: item.assetID, expectedRevision: 1, destination: withoutMetadata)
+        XCTAssertEqual(try Data(contentsOf: withoutMetadata), bytes)
+        XCTAssertEqual(getxattr(item.fileURL.path, attribute, nil, 0, 0, 0), 1)
+        XCTAssertEqual(getxattr(withoutMetadata.path, attribute, nil, 0, 0, 0), -1)
+        XCTAssertEqual(errno, ENOATTR)
     }
 
     func testStoryPhotosFreezeUsesLocalOriginalAndRemovesFailedIdentityCopy() async throws {
@@ -46,7 +63,7 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
         let local = env.root.appendingPathComponent("photos.mp4")
-        let bytes = try Data(contentsOf: fixture)
+        let bytes = try Data(contentsOf: fixture) + Data(repeating: 0, count: OriginalVideoDigestService.chunkByteCount)
         try bytes.write(to: local)
         let id = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1000)
         let port = SyntheticVideoAnalysisSource(url: local)
