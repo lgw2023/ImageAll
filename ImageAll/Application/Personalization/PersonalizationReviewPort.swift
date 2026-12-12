@@ -367,6 +367,7 @@ protocol PersonalizationReviewPort: Sendable {
     func cancelSuggestionJob(jobID: UUID) throws
     func runPendingSuggestionJobs(maxSteps: Int?) throws -> Bool
     func runPendingSuggestionJobsAsync(maxSteps: Int?) async throws -> Bool
+    func runNextSuggestionCohortAsync() async throws -> Bool
     func nextSuggestionRetryDelayNanoseconds() throws -> UInt64?
 
     func totalPendingSuggestionCount(
@@ -739,6 +740,10 @@ extension PersonalizationReviewPort {
 
     func standardLibrarySuggestionJob() throws -> StandardLibrarySuggestionJobProjection? {
         nil
+    }
+
+    func runNextSuggestionCohortAsync() async throws -> Bool {
+        try await runPendingSuggestionJobsAsync(maxSteps: 1)
     }
 
     func runPendingSuggestionJobsAsync(maxSteps: Int?) async throws -> Bool {

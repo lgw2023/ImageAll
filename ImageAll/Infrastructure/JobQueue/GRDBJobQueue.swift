@@ -114,13 +114,32 @@ struct GRDBJobQueue: JobQueue, Sendable {
     }
 
     func claimNext(_ input: ClaimNextInput) throws -> JobLeaseToken? {
+        try claimPrefix(input, maximumCount: 1).first
+    }
+
+    func claimCompatiblePrefix(
+        _ input: ClaimNextInput,
+        maximumCount: Int,
+        accepts: @escaping @Sendable (JobRecordSnapshot, JobRecordSnapshot) -> Bool
+    ) throws -> [JobLeaseToken] {
+        guard maximumCount > 1 else { return [] }
+        guard !input.owner.isEmpty else {
+            throw JobQueueError.invalidClaimInput(reason: "owner must be non-empty")
+        }
+        return try claimPrefix(input, maximumCount: maximumCount, accepts: accepts)
+    }
+
+    private func claimPrefix(
+        _ input: ClaimNextInput,
+        maximumCount: Int,
+        accepts: (@Sendable (JobRecordSnapshot, JobRecordSnapshot) -> Bool)? = nil
+    ) throws -> [JobLeaseToken] {
         guard !input.owner.isEmpty else {
             throw JobQueueError.invalidClaimInput(reason: "owner must be non-empty")
         }
         guard input.leaseDurationMs > 0 else {
             throw JobQueueError.invalidClaimInput(reason: "leaseDurationMs must be > 0")
         }
-
         let nowMs = clock.nowMs
         guard nowMs <= Int64.max - input.leaseDurationMs else {
             throw JobQueueError.invalidClaimInput(reason: "lease expiry overflow")
@@ -146,10 +165,7 @@ struct GRDBJobQueue: JobQueue, Sendable {
                     sourceFilterSQL = "AND 0"
                     sourceArguments = []
                 } else {
-                    let placeholders = Array(
-                        repeating: "?",
-                        count: allowedSourceIDs.count
-                    ).joined(separator: ", ")
+                    let placeholders = Array(repeating: "?", count: allowedSourceIDs.count).joined(separator: ", ")
                     sourceFilterSQL = "AND source_id IN (\(placeholders))"
                     sourceArguments = allowedSourceIDs
                         .map { $0.uuidString.lowercased() }
@@ -161,69 +177,97 @@ struct GRDBJobQueue: JobQueue, Sendable {
                 sourceArguments = []
             }
 
-            guard let candidate = try Row.fetchOne(
+            let columns = accepts == nil ? "id, attempts" : "*"
+            let ready = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT id, attempts FROM job
+                SELECT \(columns) FROM job
                 WHERE state = 'pending'
                     AND not_before_ms <= ?
                     AND attempts < max_attempts
                     \(kindFilterSQL)
                     \(sourceFilterSQL)
                 ORDER BY priority DESC, not_before_ms ASC, id ASC
-                LIMIT 1
+                LIMIT ?
                 """,
-                arguments: StatementArguments(
-                    [nowMs] + kindArguments + sourceArguments
-                )
-            ) else {
-                return nil
-            }
-
-            let jobID: String = candidate["id"]
-            let previousAttempts: Int = candidate["attempts"]
-            let nextAttempts = previousAttempts + 1
-
-            try db.execute(
-                sql: """
-                UPDATE job SET
-                    state = 'running',
-                    attempts = ?,
-                    lease_owner = ?,
-                    lease_expires_at_ms = ?,
-                    last_error_code = NULL,
-                    last_error_message = NULL,
-                    updated_at_ms = ?
-                WHERE id = ?
-                    AND state = 'pending'
-                    AND attempts = ?
-                    AND attempts < max_attempts
-                    AND not_before_ms <= ?
-                """,
-                arguments: [
-                    nextAttempts,
-                    input.owner,
-                    leaseExpiresAtMs,
-                    nowMs,
-                    jobID,
-                    previousAttempts,
-                    nowMs,
-                ]
+                arguments: StatementArguments([nowMs] + kindArguments + sourceArguments + [maximumCount])
             )
-
-            guard db.changesCount == 1 else {
-                return nil
+            let selected: [Row]
+            if let accepts, ready.count > 1, let first = ready.first {
+                if let head = try? JobPersistenceMapping.snapshot(from: first) {
+                    let compatible = ready.dropFirst().prefix { row in
+                        guard let candidate = try? JobPersistenceMapping.snapshot(from: row) else { return false }
+                        return accepts(head, candidate)
+                    }
+                    selected = [first] + Array(compatible)
+                } else {
+                    selected = [first]
+                }
+            } else {
+                selected = ready
             }
 
+            // A relinquished lease must stay fenced when the queue retries that job.
+            let owner = selected.count > 1 ? input.owner + ":" + UUID().uuidString : input.owner
+            var leases: [JobLeaseToken] = []
+            for row in selected {
+                let jobID: String = row["id"]
+                let previousAttempts: Int = row["attempts"]
+                try db.execute(
+                    sql: """
+                    UPDATE job SET
+                        state = 'running',
+                        attempts = ?,
+                        lease_owner = ?,
+                        lease_expires_at_ms = ?,
+                        last_error_code = NULL,
+                        last_error_message = NULL,
+                        updated_at_ms = ?
+                    WHERE id = ?
+                        AND state = 'pending'
+                        AND attempts = ?
+                        AND attempts < max_attempts
+                        AND not_before_ms <= ?
+                    """,
+                    arguments: [previousAttempts + 1, owner, leaseExpiresAtMs, nowMs, jobID, previousAttempts, nowMs]
+                )
+                if db.changesCount == 1,
+                   let claimed = try Row.fetchOne(db, sql: "SELECT * FROM job WHERE id = ?", arguments: [jobID])
+                {
+                    leases.append(try JobPersistenceMapping.leaseToken(from: claimed))
+                }
+            }
+            return leases
+        }
+    }
+
+    func returnCohortLease(_ lease: JobLeaseToken) throws {
+        try database.pool.write { db in
+            let id = lease.jobID.uuidString.lowercased()
             guard let row = try Row.fetchOne(
                 db,
-                sql: "SELECT * FROM job WHERE id = ?",
-                arguments: [jobID]
-            ) else {
-                return nil
+                sql: "SELECT * FROM job WHERE id = ? AND state = 'running' AND lease_owner = ? AND attempts = ?",
+                arguments: [id, lease.leaseOwner, lease.attempts]
+            ) else { return }
+            let snapshot = try JobPersistenceMapping.snapshot(from: row)
+            let nowMs = clock.nowMs
+            if snapshot.controlRequest != .none {
+                _ = try submitSafeBatchInTransaction(
+                    db: db,
+                    input: SafeBatchCommitInput(lease: lease, outcome: .continue,
+                        checkpoint: snapshot.checkpoint, progress: snapshot.progress),
+                    nowMs: nowMs
+                )
+            } else {
+                try db.execute(
+                    sql: """
+                    UPDATE job SET state = 'pending', attempts = attempts - 1,
+                        lease_owner = NULL, lease_expires_at_ms = NULL, updated_at_ms = ?
+                    WHERE id = ? AND state = 'running' AND lease_owner = ? AND attempts = ?
+                    """,
+                    arguments: [nowMs, id, lease.leaseOwner, lease.attempts]
+                )
             }
-
-            return try JobPersistenceMapping.leaseToken(from: row)
         }
     }
 

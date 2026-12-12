@@ -806,6 +806,14 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
     }
 
     func runPendingSuggestionJobsAsync(maxSteps: Int? = nil) async throws -> Bool {
+        try await runSuggestionJobs(maxSteps: maxSteps, singleDispatch: false)
+    }
+
+    func runNextSuggestionCohortAsync() async throws -> Bool {
+        try await runSuggestionJobs(maxSteps: 1, singleDispatch: true)
+    }
+
+    private func runSuggestionJobs(maxSteps: Int?, singleDispatch: Bool) async throws -> Bool {
         try queue.settleRetryableJobs()
         try synchronizeTerminalFeatureTrainingRuns()
         if try queue.hasBlockingReconcileWork(nowMs: clock.nowMs) {
@@ -831,6 +839,22 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
         while true {
             if let maxSteps, steps >= maxSteps { break }
             if try queue.hasBlockingReconcileWork(nowMs: clock.nowMs) { break }
+            let maximumCohortSize = 6
+            let cohortLimit = singleDispatch ? maximumCohortSize : min(maximumCohortSize, maxSteps.map { $0 - steps } ?? maximumCohortSize)
+            if cohortLimit > 1,
+               let handler = executionCoordinator.registry.handler(forKind: PersonalLibrarySuggestionsJobFactory.kind)
+                    as? PersonalLibrarySuggestionsHandler,
+               let cohort = try await handler.executeQueuedCohort(
+                   claim, maximumCount: cohortLimit, coordinator: executionCoordinator
+               )
+            {
+                guard !cohort.isEmpty else { break }
+                for snapshot in cohort { try synchronizeFeatureTrainingRun(with: snapshot) }
+                steps += cohort.count
+                didWork = true
+                if cohort.contains(where: { $0.state == .terminalFailed }) { break }
+                continue
+            }
             guard let result = try await executionCoordinator.claimAndExecuteOnceAsync(claim) else { break }
             try synchronizeFeatureTrainingRun(with: result.snapshot)
             didWork = true
