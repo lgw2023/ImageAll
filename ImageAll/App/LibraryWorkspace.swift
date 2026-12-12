@@ -13825,7 +13825,7 @@ struct LibraryWorkspaceView: View {
                 sidebar
                     .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 300)
             } detail: {
-                keyboardEnabledContent
+                workspaceDetail
             }
             .inspector(isPresented: inspectorVisibility) {
                 workspaceInspectorColumn
@@ -14036,46 +14036,64 @@ struct LibraryWorkspaceView: View {
             && selection != .librarySlimming && selection != .contextualTagFeed && !isPhoneSourceSelected
     }
 
-    @ViewBuilder
-    private var keyboardEnabledContent: some View {
-        if selection == .timeStory {
-            content.navigationTitle("时光故事")
-        } else if selection == .galleryOverview {
-            content
-                .navigationTitle("图库总览")
-        } else if selection == .worldMap {
-            content
-                .navigationTitle("照片世界")
-        } else if selection == .contextualTagFeed {
-            content
-                .navigationTitle("智能推流")
-        } else if selection == .trainingWorkspace {
-            content
-                .navigationTitle("训练工程")
-                .searchable(
-                    text: $searchText,
-                    placement: .toolbar,
-                    prompt: "搜索文件名、路径、标签或来源"
-                )
-                .onSubmit(of: .search) {
-                    Task { await model.submitSearchText(searchText) }
+    // Build the selected destination's detail type independently of the other pages.
+    private var workspaceDetail: AnyView {
+        switch selection {
+        case .galleryOverview:
+            AnyView(GalleryOverviewView(model: model)
+                .equatable()
+                .navigationTitle("图库总览"))
+        case .timeStory:
+            AnyView(storyWorkspaceContent.navigationTitle("时光故事"))
+        case .worldMap:
+            AnyView(WorldMapWorkspaceView(
+                model: model,
+                navigationState: $worldMapNavigationState,
+                onBrowseCluster: { scope in
+                    worldMapGalleryScope = scope
+                    searchText = ""
+                    selection = .worldMapGallery
                 }
-                .onChange(of: searchText) { _, newValue in
-                    model.scheduleSearchText(newValue)
+            ).navigationTitle("照片世界"))
+        case .contextualTagFeed:
+            AnyView(ContextualTagFeedView(
+                model: model,
+                onLater: { selection = .all },
+                onShowScopeInspector: {
+                    layoutState.setInspectorPresented(true)
                 }
-        } else if selection == .librarySlimming {
-            content
-                .navigationTitle("图库瘦身")
-        } else if selection == .phoneArchive {
-            content
-                .navigationTitle("Mac 已入库归档")
-        } else {
-            libraryKeyboardEnabledContent
+            ).navigationTitle("智能推流"))
+        case .trainingWorkspace:
+            AnyView(TrainingWorkspaceView(
+                model: model,
+                onReturnToLibrary: { selection = .all }
+            )
+            .navigationTitle("训练工程")
+            .searchable(
+                text: $searchText,
+                placement: .toolbar,
+                prompt: "搜索文件名、路径、标签或来源"
+            )
+            .onSubmit(of: .search) {
+                Task { await model.submitSearchText(searchText) }
+            }
+            .onChange(of: searchText) { _, newValue in
+                model.scheduleSearchText(newValue)
+            })
+        case .librarySlimming:
+            AnyView(LibrarySlimmingWorkspaceView(
+                model: model,
+                onReturnToLibrary: { selection = .all }
+            ).navigationTitle("图库瘦身"))
+        case .phoneArchive:
+            AnyView(PhoneArchiveGalleryView().navigationTitle("Mac 已入库归档"))
+        default:
+            AnyView(libraryKeyboardEnabledContent)
         }
     }
 
     private var libraryKeyboardEnabledContent: some View {
-        content
+        libraryContent
             .navigationTitle(model.browsingTitle)
             .searchable(
                 text: $searchText,
@@ -15916,51 +15934,6 @@ struct LibraryWorkspaceView: View {
                 sourceID: scope.sourceID,
                 parentRelativePath: parentComponents.joined(separator: "/")
             )
-        }
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        if selection == .timeStory {
-            storyWorkspaceContent
-        } else if selection == .phoneArchive {
-            PhoneArchiveGalleryView()
-        } else if selection == .galleryOverview {
-            GalleryOverviewView(model: model).equatable()
-        } else if selection == .worldMap {
-            WorldMapWorkspaceView(
-                model: model,
-                navigationState: $worldMapNavigationState,
-                onBrowseCluster: { scope in
-                    worldMapGalleryScope = scope
-                    searchText = ""
-                    selection = .worldMapGallery
-                }
-            )
-        } else if selection == .contextualTagFeed {
-            ContextualTagFeedView(
-                model: model,
-                onLater: { selection = .all },
-                onShowScopeInspector: {
-                    layoutState.setInspectorPresented(true)
-                }
-            )
-        } else if selection == .trainingWorkspace {
-            TrainingWorkspaceView(
-                model: model,
-                onReturnToLibrary: {
-                    selection = .all
-                }
-            )
-        } else if selection == .librarySlimming {
-            LibrarySlimmingWorkspaceView(
-                model: model,
-                onReturnToLibrary: {
-                    selection = .all
-                }
-            )
-        } else {
-            libraryContent
         }
     }
 
