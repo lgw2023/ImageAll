@@ -556,25 +556,34 @@ clusterNavigator.addEventListener("focusout", () => {
   });
 });
 
+function applySelection(clusterID) {
+  selectedClusterID = typeof clusterID === "string"
+    && clusters.some((item) => item.id === clusterID)
+    ? clusterID
+    : null;
+  keyboardClusterID = selectedClusterID;
+}
+
 globalThis.ImageAllWorldMap = Object.freeze({
-  updateClusters(payload) {
+  updateClusters(payload, selection) {
     if (!payload || !Array.isArray(payload.clusters)) return;
     clusters = payload.clusters.slice(0, 2_000);
-    if (selectedClusterID && !clusters.some((item) => item.id === selectedClusterID)) {
-      selectedClusterID = null;
+    if (selection === undefined) {
+      if (selectedClusterID && !clusters.some((item) => item.id === selectedClusterID)) {
+        selectedClusterID = null;
+      }
+      if (keyboardClusterID && !clusters.some((item) => item.id === keyboardClusterID)) {
+        keyboardClusterID = null;
+      }
+      syncClusterNavigator();
+    } else {
+      applySelection(selection);
+      syncClusterNavigator({ preferSelected: true });
     }
-    if (keyboardClusterID && !clusters.some((item) => item.id === keyboardClusterID)) {
-      keyboardClusterID = null;
-    }
-    syncClusterNavigator();
     renderLayers();
   },
   restoreSelection(clusterID) {
-    selectedClusterID = typeof clusterID === "string"
-      && clusters.some((item) => item.id === clusterID)
-      ? clusterID
-      : null;
-    keyboardClusterID = selectedClusterID;
+    applySelection(clusterID);
     syncClusterNavigator({ preferSelected: true });
     renderLayers();
   },

@@ -1825,6 +1825,7 @@ private struct WorldMapWebView: NSViewRepresentable {
         private let onEvent: (WorldMapBridgeEvent) -> Void
         private var isReady = false
         private var revision = 0
+        private var deliveredRevision: Int?
 
         init(
             clusters: [WorldMapCluster],
@@ -1843,12 +1844,13 @@ private struct WorldMapWebView: NSViewRepresentable {
             selectedClusterID: String?,
             on webView: WKWebView
         ) {
-            guard clusters != self.clusters || selectedClusterID != self.selectedClusterID else {
+            let clustersChanged = clusters != self.clusters
+            guard clustersChanged || selectedClusterID != self.selectedClusterID else {
                 return
             }
             self.clusters = clusters
             self.selectedClusterID = selectedClusterID
-            sendClusters(to: webView)
+            sendState(includeClusters: clustersChanged, to: webView)
         }
 
         func userContentController(
@@ -1866,7 +1868,7 @@ private struct WorldMapWebView: NSViewRepresentable {
                 isReady = true
                 if let webView {
                     applyControlsTopInset(to: webView)
-                    sendClusters(to: webView)
+                    sendState(includeClusters: true, to: webView)
                 }
             }
             onEvent(event)
@@ -1902,27 +1904,31 @@ private struct WorldMapWebView: NSViewRepresentable {
                 """)
         }
 
-        private func sendClusters(to webView: WKWebView) {
+        private func sendState(includeClusters: Bool, to webView: WKWebView) {
             guard isReady else { return }
-            revision &+= 1
-            let payload = WorldMapClusterPayload(revision: revision, clusters: clusters)
-            guard let data = try? JSONEncoder().encode(payload),
-                  let json = String(data: data, encoding: .utf8),
-                  let selectionData = try? JSONEncoder().encode(selectedClusterID),
-                  let selectionJSON = String(data: selectionData, encoding: .utf8)
-            else {
+            let needsSnapshot = includeClusters || deliveredRevision != revision
+            if needsSnapshot { revision &+= 1 }
+            let snapshotRevision = needsSnapshot ? revision : nil
+            let script: String
+            do {
+                let encoder = JSONEncoder()
+                let selection = String(decoding: try encoder.encode(selectedClusterID), as: UTF8.self)
+                if let snapshotRevision {
+                    let payload = WorldMapClusterPayload(revision: snapshotRevision, clusters: clusters)
+                    let json = String(decoding: try encoder.encode(payload), as: UTF8.self)
+                    script = "window.ImageAllWorldMap.updateClusters(\(json), \(selection));"
+                } else {
+                    script = "window.ImageAllWorldMap.restoreSelection(\(selection));"
+                }
+            } catch {
                 onEvent(.renderError(message: "地图聚合数据编码失败。"))
                 return
             }
-            webView.evaluateJavaScript(
-                """
-                window.ImageAllWorldMap.updateClusters(\(json));
-                window.ImageAllWorldMap.restoreSelection(\(selectionJSON));
-                """
-            ) {
-                [onEvent] _, error in
+            webView.evaluateJavaScript(script) { [weak self, onEvent] _, error in
                 if let error {
                     onEvent(.renderError(message: "地图数据桥接失败：\(error.localizedDescription)"))
+                } else if let snapshotRevision, let self, self.revision == snapshotRevision {
+                    self.deliveredRevision = snapshotRevision
                 }
             }
         }

@@ -17337,26 +17337,39 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
         XCTAssertEqual(viewport.bearing, 18, accuracy: 0.01)
         XCTAssertEqual(viewport.pitch, 52, accuracy: 0.01)
 
-        let selectedID = try await evaluateJavaScriptString(
+        let selectionStates = try await evaluateJavaScriptString(
             """
-            window.ImageAllWorldMap.updateClusters({
-                revision: 1,
-                clusters: [{
-                    id: "restore-me",
-                    longitude: 121.4737,
-                    latitude: 31.2304,
-                    photoCount: 12,
-                    gpsCount: 9,
-                    tagCount: 3,
-                    displayName: "上海"
-                }]
-            });
-            window.ImageAllWorldMap.restoreSelection("restore-me");
-            window.ImageAllWorldMap.snapshotState().selectedClusterID;
+            (() => {
+                const renderer = window.ImageAllWorldMap;
+                const clusters = [
+                    { id: "shanghai", longitude: 121.4737, latitude: 31.2304,
+                      photoCount: 12, gpsCount: 9, tagCount: 3, displayName: "上海" },
+                    { id: "restore-me", longitude: 120.58, latitude: 31.3,
+                      photoCount: 8, gpsCount: 7, tagCount: 1, displayName: "苏州" }
+                ];
+                const state = () => {
+                    const { selectedClusterID, keyboardClusterID } = renderer.snapshotState();
+                    return [selectedClusterID, keyboardClusterID];
+                };
+                renderer.updateClusters({ revision: 1, clusters }, "restore-me");
+                const restored = state();
+                renderer.restoreSelection(null);
+                const cleared = state();
+                renderer.restoreSelection("restore-me");
+                const reselected = state();
+                renderer.updateClusters({ revision: 2, clusters: [clusters[0]] }, "restore-me");
+                return JSON.stringify([restored, cleared, reselected, state()]);
+            })();
             """,
             in: webView
         )
-        XCTAssertEqual(selectedID, "restore-me")
+        let states = try JSONDecoder().decode([[String?]].self, from: Data(XCTUnwrap(selectionStates).utf8))
+        XCTAssertEqual(states, [
+            ["restore-me", "restore-me"],
+            [nil, "shanghai"],
+            ["restore-me", "restore-me"],
+            [nil, "shanghai"],
+        ])
         XCTAssertFalse(handler.eventTypes.contains("clusterClicked"))
 
         configuration.userContentController.removeScriptMessageHandler(forName: "worldMapBridge")
