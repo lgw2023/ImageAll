@@ -108,13 +108,25 @@ final class FolderReconcileContractTests: XCTestCase {
             )
             try repository.updateSourceState(sourceID: sourceID, state: state, nowMs: 1)
         }
+        let phoneSourceID = UUID()
+        try FolderReconcileTestSupport.seedActiveFolderSource(
+            database: database, sourceID: phoneSourceID, bookmark: bookmark
+        )
+        try repository.updateSourceState(sourceID: phoneSourceID, state: .unavailable, nowMs: 1)
+        try database.pool.write { db in
+            try db.execute(
+                sql: "INSERT INTO phone_library_source (source_id, install_id, epoch, parent_path) VALUES (?, ?, ?, ?)",
+                arguments: [phoneSourceID.uuidString.lowercased(), "synthetic-phone", "synthetic", root.path]
+            )
+        }
         let bookmarkPort = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: root])
+        let streams = TestFolderEventStreamFactory()
         let monitor = FolderSourceMonitoringCoordinator(
             repository: repository,
             bookmarkPort: bookmarkPort,
             rootValidator: FolderRootValidator(),
             dirtyTrigger: FolderSourceDirtyTrigger(database: database),
-            streamFactory: TestFolderEventStreamFactory()
+            streamFactory: streams
         )
         defer { monitor.stop() }
 
@@ -129,12 +141,15 @@ final class FolderReconcileContractTests: XCTestCase {
             XCTAssertEqual(source.scanGeneration, 0)
             XCTAssertEqual(source.dirtyEpoch, 0)
         }
-        XCTAssertEqual(bookmarkPort.scopeStartCount, 2)
+        XCTAssertEqual(try FolderAuthorizationTestSupport.fetchSourceState(database, sourceID: phoneSourceID), .active)
+        XCTAssertEqual(bookmarkPort.scopeStartCount, 3)
+        XCTAssertEqual(streams.startCount, 2, "Start streams only for the ordinary folders")
         XCTAssertEqual(try activeFolderReconcileJobCount(database: database), 0)
         try monitor.synchronize(enqueueInitialReconciles: false)
-        XCTAssertEqual(bookmarkPort.scopeStartCount, 2, "Do not duplicate live scopes/watchers")
+        XCTAssertEqual(streams.startCount, 2)
+        XCTAssertEqual(bookmarkPort.scopeStartCount, 4, "Only revalidate the managed source's root")
         monitor.stop()
-        XCTAssertEqual(bookmarkPort.scopeStopCount, 2)
+        XCTAssertEqual(bookmarkPort.scopeStopCount, bookmarkPort.scopeStartCount)
     }
 
     func testFolderDirtyBatchIncrementsEpochAndCoalescesReconcileJob() throws {

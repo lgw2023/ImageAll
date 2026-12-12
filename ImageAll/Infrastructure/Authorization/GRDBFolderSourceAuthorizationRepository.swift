@@ -53,6 +53,25 @@ struct GRDBFolderSourceAuthorizationRepository: Sendable {
         }
     }
 
+    func fetchFolderMonitoringSources() throws -> [(source: StoredFolderSourceRecord, isManagedPhoneSource: Bool)] {
+        try mapPersistence {
+            try database.pool.read { db in
+                try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT source.*, phone.source_id IS NOT NULL AS managed_phone
+                    FROM source
+                    LEFT JOIN phone_library_source AS phone ON phone.source_id = source.id
+                    WHERE source.kind = 'folder'
+                    ORDER BY source.id ASC
+                    """
+                ).map { row in
+                    (source: try storedFolderSource(from: row), isManagedPhoneSource: row["managed_phone"])
+                }
+            }
+        }
+    }
+
     func connectFolder(
         sourceID: UUID,
         displayName: String,

@@ -482,10 +482,11 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
     func synchronize(enqueueInitialReconciles: Bool = true) throws {
         operationLock.lock()
         defer { operationLock.unlock() }
-        let allSources = try repository.fetchAllFolderSources().filter { $0.state != .disabled }
         var sources: [StoredFolderSourceRecord] = []
-        for source in allSources {
-            if try repository.isManagedPhoneSource(source.id) {
+        for (source, isManagedPhoneSource) in try repository.fetchFolderMonitoringSources()
+            where source.state != .disabled
+        {
+            if isManagedPhoneSource {
                 // Restore only root access on volume events. Never watch/enumerate archive contents.
                 let state: SourceState
                 do {
