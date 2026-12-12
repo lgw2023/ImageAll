@@ -126,6 +126,7 @@ struct FolderCompleteGenerationResult: Equatable, Sendable {
     let jobSnapshot: JobRecordSnapshot
     let checkpoint: FolderReconcileCheckpointV1
     let successorJobID: UUID?
+    let successorDirtyEpoch: Int?
 }
 
 struct FolderBeginGenerationInput: Sendable {
@@ -151,14 +152,17 @@ struct FolderCompleteGenerationInput: Sendable {
     struct Incremental: Sendable {
         let bookmark: Data
         let observations: [FolderReconcileAssetObservation]
-        /// The tracker accounted for this later revision separately. Only the
-        /// observations in this job's original revision are published here.
-        let knownLaterDirtyEpoch: Int?
+        /// The watcher accounted for changes through this revision.
+        let knownCurrentDirtyEpoch: Int?
+        /// A part of the original path list still needs processing.
+        let hasUnprocessedStartedPaths: Bool
 
-        init(bookmark: Data, observations: [FolderReconcileAssetObservation], knownLaterDirtyEpoch: Int? = nil) {
+        init(bookmark: Data, observations: [FolderReconcileAssetObservation], knownCurrentDirtyEpoch: Int? = nil,
+             hasUnprocessedStartedPaths: Bool = false) {
             self.bookmark = bookmark
             self.observations = observations
-            self.knownLaterDirtyEpoch = knownLaterDirtyEpoch
+            self.knownCurrentDirtyEpoch = knownCurrentDirtyEpoch
+            self.hasUnprocessedStartedPaths = hasUnprocessedStartedPaths
         }
     }
 

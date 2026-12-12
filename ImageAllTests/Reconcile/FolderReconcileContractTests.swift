@@ -405,7 +405,7 @@ final class FolderReconcileContractTests: XCTestCase {
         XCTAssertEqual(replaced.map(\.locatorState), ["current", "historical"])
         XCTAssertEqual(replaced.last?.id, initialRows[4].id)
 
-        let limit = FolderIncrementalReconcileTracker.pathLimit
+        let limit = FolderIncrementalReconcileTracker.pendingPathLimit
         let additional = try (6...(limit + 2)).map { index in
             try fixture.writeFile(root: root, relativePath: "burst/file-\(index).png",
                                   contents: bytes, modificationDate: fixedDate)
@@ -416,6 +416,11 @@ final class FolderReconcileContractTests: XCTestCase {
         XCTAssertEqual(try runJob().progress.completed, allPresent.count)
         let edits = Array(additional.prefix(32))
         let repairPath = "burst/" + edits[0].lastPathComponent
+        let writerCache: Int? = try database.pool.writeWithoutTransaction { db in
+            try db.execute(sql: "PRAGMA main.cache_size = -8192")
+            return try Int.fetchOne(db, sql: "PRAGMA main.cache_size")
+        }
+        XCTAssertEqual(writerCache, -8192)
         try database.pool.write { db in
             try db.execute(sql: "UPDATE asset SET file_name = 'stale-name.png' WHERE relative_path = ?",
                            arguments: [repairPath])
@@ -436,6 +441,7 @@ final class FolderReconcileContractTests: XCTestCase {
         sendEdits(Array(edits.dropFirst(16)) + [edits[0]])
         XCTAssertEqual(try runJob().progress.completed, edits.count)
         try database.pool.write { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "PRAGMA main.cache_size"), writerCache)
             XCTAssertEqual(try String.fetchAll(db, sql: "SELECT path FROM watched_name_write"), [repairPath])
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT file_name FROM asset WHERE relative_path = ?",
                                              arguments: [repairPath]), edits[0].lastPathComponent)
@@ -477,13 +483,69 @@ final class FolderReconcileContractTests: XCTestCase {
         XCTAssertEqual(try query.fetchSourceFolders(sourceID: sourceID), beforeCancelFolders)
 
         try requestFullScan()
-        _ = try runJob()
+        let settled = try runJob()
+        let queued = Array(allPresent.prefix(limit))
+        let waveSize = FolderIncrementalReconcileTracker.pathLimit
+        func sendWaves(_ urls: [URL]) {
+            for start in stride(from: 0, to: urls.count, by: waveSize) {
+                sendEdits(Array(urls[start..<min(start + waveSize, urls.count)]))
+            }
+        }
+        for url in queued { try (bytes + Data([10])).write(to: url) }
+        let beforeQueued = try catalogRows()
+        func checkQueuedAssets(_ updated: ArraySlice<URL>) throws {
+            let paths = Set(updated.map { String($0.path.dropFirst(root.path.count + 1)) })
+            let catalog = try catalogRows()
+            XCTAssertEqual(catalog.map(\.id), beforeQueued.map(\.id))
+            for (before, after) in zip(beforeQueued, catalog) {
+                if before.locatorState == "current", paths.contains(before.relativePath) {
+                    XCTAssertEqual(after.contentRevision, before.contentRevision + 1)
+                    XCTAssertEqual(after.sizeBytes, Int64(bytes.count + 1))
+                } else {
+                    XCTAssertEqual(after, before)
+                }
+            }
+        }
+        sendWaves(queued)
+        let firstWave = try XCTUnwrap(execution.claimAndExecuteOnce(.init(owner: "watch-queued-wave", leaseDurationMs: 60_000)))
+        XCTAssertEqual(firstWave.snapshot.state, .completed)
+        XCTAssertEqual(firstWave.snapshot.progress.completed, waveSize)
+        let queuedEpoch = try XCTUnwrap(settled.startedDirtyEpoch) + queued.count
+        XCTAssertEqual(firstWave.snapshot.startedDirtyEpoch, queuedEpoch)
+        XCTAssertFalse(try queue.isSourceReconcileClean(sourceID: sourceID))
+        try checkQueuedAssets(queued.prefix(waveSize))
+        let lastWave = try runJob()
+        XCTAssertEqual(lastWave.progress.completed, queued.count - waveSize)
+        XCTAssertEqual(lastWave.startedDirtyEpoch, queuedEpoch + 1)
+        try checkQueuedAssets(queued[...])
         let beyondBudget = allPresent.dropLast()
         for url in beyondBudget { try (bytes + Data([10, 11])).write(to: url) }
-        sendEdits(Array(beyondBudget.prefix(limit)))
-        sendEdits(Array(beyondBudget.dropFirst(limit)))
+        sendWaves(Array(beyondBudget))
         XCTAssertEqual(try runJob().progress.completed, allPresent.count)
         XCTAssertEqual(try query.fetchSourceFolders(sourceID: sourceID), beforeCancelFolders)
+
+        let beforeFailure = try catalogRows()
+        try database.pool.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER fail_watched_burst BEFORE UPDATE OF content_revision ON asset
+                WHEN OLD.relative_path = 'burst/file-37.png'
+                BEGIN
+                    SELECT RAISE(ABORT, 'watched_burst_fault');
+                END;
+                """)
+        }
+        for url in edits { try (bytes + Data([12, 13, 14])).write(to: url) }
+        sendEdits(edits)
+        XCTAssertThrowsError(try execution.claimAndExecuteOnce(ClaimNextInput(
+            owner: "watched-burst-fault", leaseDurationMs: 60_000
+        ))) { error in
+            XCTAssertTrue(String(describing: error).contains("watched_burst_fault"))
+        }
+        XCTAssertEqual(try catalogRows(), beforeFailure)
+        XCTAssertFalse(try queue.isSourceReconcileClean(sourceID: sourceID))
+        try database.pool.writeWithoutTransaction { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "PRAGMA main.cache_size"), writerCache)
+        }
     }
 
     func testFolderMonitorRootLossMarksSourceUnavailableAndStopsAccess() throws {
@@ -593,6 +655,10 @@ final class FolderReconcileContractTests: XCTestCase {
         try assertInFlightFolderEdit(.samePathWithOther)
     }
 
+    func testSmallInFlightFolderEditRereadsBeforeTheNextEventArrives() throws {
+        try assertInFlightFolderEdit(.samePathBeforeEvent)
+    }
+
     func testInFlightFolderEditPublishesNothingOnCancellationOrSuccessorWriteFailure() throws {
         try assertInFlightFolderEdit(.cancelled)
         try assertInFlightFolderEdit(.successorWriteFailed)
@@ -600,7 +666,7 @@ final class FolderReconcileContractTests: XCTestCase {
     }
 
     private enum InFlightFolderEdit {
-        case disjoint, watcherStopped, samePath, samePathWithOther, alternateSpelling, lostEvents, cancelled
+        case disjoint, watcherStopped, samePath, samePathWithOther, samePathBeforeEvent, alternateSpelling, lostEvents, cancelled
         case successorWriteFailed, samePathSuccessorWriteFailed
 
         var repeatsExactPath: Bool {
@@ -679,6 +745,8 @@ final class FolderReconcileContractTests: XCTestCase {
             if laterEvent.repeatsExactPath {
                 try append(3, to: first)
                 sendEdit(first)
+            } else if laterEvent == .samePathBeforeEvent {
+                try append(3, to: first)
             } else if laterEvent == .alternateSpelling {
                 sendEdit(root.appendingPathComponent("A.png"))
             } else {
@@ -724,6 +792,17 @@ final class FolderReconcileContractTests: XCTestCase {
 
         let completedFirst = try runJob()
         XCTAssertEqual(completedFirst.startedDirtyEpoch, laterEvent == .samePathWithOther ? 2 : 1)
+        if laterEvent == .samePathBeforeEvent {
+            XCTAssertEqual(completedFirst.progress.completed, 1)
+            XCTAssertTrue(try queue.isSourceReconcileClean(sourceID: sourceID))
+            XCTAssertNil(try execution.claimAndExecuteOnce(claim))
+            let final = try assets()
+            XCTAssertEqual(final.map(\.id), original.map(\.id))
+            XCTAssertEqual(final[0].sizeBytes, Int64(png.count + 2))
+            XCTAssertEqual(final[0].contentRevision, 2)
+            XCTAssertEqual(Array(final.dropFirst()), Array(original.dropFirst()))
+            return
+        }
         XCTAssertFalse(try queue.isSourceReconcileClean(sourceID: sourceID))
         switch laterEvent {
         case .disjoint, .watcherStopped:

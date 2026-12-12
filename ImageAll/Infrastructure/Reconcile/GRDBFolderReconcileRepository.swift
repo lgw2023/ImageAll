@@ -336,7 +336,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
     }
 
     func completeGeneration(_ input: FolderCompleteGenerationInput) throws -> FolderCompleteGenerationResult {
-        var successorJobID: UUID?
+        var successor: (jobID: UUID, dirtyEpoch: Int)?
         let nowMs = queue.clock.nowMs
         let jobCheckpoint = try makeJobCheckpoint(input.checkpoint)
 
@@ -346,9 +346,23 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
             let persistedSnapshot = try JobPersistenceMapping.snapshot(from: jobRow)
             let control = persistedSnapshot.controlRequest
             let source = control == .none ? try requireActiveFolderSource(db: db, sourceID: input.sourceID) : nil
+            var dirtyEpoch: Int? = source.map { $0["dirty_epoch"] }
 
             if let source, let incremental = input.incremental {
                 try applyIncrementalCompletion(db: db, source: source, input: input, incremental: incremental, nowMs: nowMs)
+                if incremental.hasUnprocessedStartedPaths, dirtyEpoch == input.startedDirtyEpoch {
+                    // The source still needs work even if no new event arrived
+                    // during this generation. Keep the started epoch immutable.
+                    guard input.startedDirtyEpoch < Int.max else {
+                        throw FolderReconcileRepositoryError.incrementalUnavailable
+                    }
+                    let nextEpoch = input.startedDirtyEpoch + 1
+                    try db.execute(
+                        sql: "UPDATE source SET dirty_epoch = ?, updated_at_ms = ? WHERE id = ?",
+                        arguments: [nextEpoch, nowMs, input.sourceID.uuidString.lowercased()]
+                    )
+                    dirtyEpoch = nextEpoch
+                }
             } else if source != nil {
                 try db.execute(
                     sql: """
@@ -422,18 +436,14 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 throw JobQueueError.staleLease(input.lease.jobID)
             }
 
-            if let source {
-                let currentDirtyEpoch: Int = source["dirty_epoch"]
-                if currentDirtyEpoch != input.startedDirtyEpoch {
-                    let newJobID = UUID()
-                    successorJobID = newJobID
-                    let command = try FolderReconcileJobFactory.makeEnqueueCommand(
-                        jobID: newJobID,
-                        sourceID: input.sourceID,
-                        notBeforeMs: nowMs
-                    )
-                    try JobInsertInTransaction.insertPendingJob(db, command: command, nowMs: nowMs)
-                }
+            if let dirtyEpoch, dirtyEpoch != input.startedDirtyEpoch {
+                let command = try FolderReconcileJobFactory.makeEnqueueCommand(
+                    jobID: UUID(),
+                    sourceID: input.sourceID,
+                    notBeforeMs: nowMs
+                )
+                try JobInsertInTransaction.insertPendingJob(db, command: command, nowMs: nowMs)
+                successor = (command.id, dirtyEpoch)
             }
 
             guard let updated = try JobRowReader.fetchSnapshot(db, jobID: input.lease.jobID) else {
@@ -445,7 +455,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         return FolderCompleteGenerationResult(
             jobSnapshot: snapshot,
             checkpoint: input.checkpoint,
-            successorJobID: successorJobID
+            successorJobID: successor?.jobID,
+            successorDirtyEpoch: successor?.dirtyEpoch
         )
     }
 
@@ -458,7 +469,7 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         let dirtyEpoch: Int = source["dirty_epoch"]
         let observations = incremental.observations
         let count = observations.count
-        let expectedDirtyEpoch = incremental.knownLaterDirtyEpoch ?? input.startedDirtyEpoch
+        let expectedDirtyEpoch = incremental.knownCurrentDirtyEpoch ?? input.startedDirtyEpoch
         guard input.lease.attempts == 1, bookmark == incremental.bookmark,
               generation == input.generation, dirtyEpoch == expectedDirtyEpoch,
               expectedDirtyEpoch >= input.startedDirtyEpoch,
@@ -470,29 +481,67 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
               Set(observations.map { Data($0.relativePath.utf8) }).count == count
         else { throw FolderReconcileRepositoryError.incrementalUnavailable }
 
-        // A sparse transaction can update an existing tree member, but cannot
-        // add, remove, resurrect or relocate one.
-        let indexedStates: Set<String> = ["available", "unsupported", "unreadable"]
-        for observation in observations {
-            try validateObservation(observation)
-            guard indexedStates.contains(observation.availability.rawValue),
-                  let resourceID = observation.resourceID,
-                  let existing = try fetchCurrentAsset(db: db, sourceID: input.sourceID, relativePath: observation.relativePath),
-                  indexedStates.contains(existing.availability),
-                  existing.resourceID == resourceID,
-                  let lastSeen = existing.lastSeenGeneration, lastSeen < generation,
-                  existing.contentRevision < Int.max,
-                  case .retain = resolveSamePathIdentity(existing: existing, observation: observation)
-            else { throw FolderReconcileRepositoryError.incrementalUnavailable }
+        try withObservationCacheBudget(db, observationCount: count) {
+            // A sparse transaction can update an existing tree member, but cannot
+            // add, remove, resurrect or relocate one.
+            let indexedStates: Set<String> = ["available", "unsupported", "unreadable"]
+            let statements = count > 1 ? ObservationWriteStatements(db: db) : nil
+            for observation in observations {
+                try validateObservation(observation)
+                guard indexedStates.contains(observation.availability.rawValue),
+                      let resourceID = observation.resourceID,
+                      let existing = try fetchCurrentAsset(
+                          db: db, sourceID: input.sourceID, relativePath: observation.relativePath, statements: statements
+                      ),
+                      indexedStates.contains(existing.availability),
+                      existing.resourceID == resourceID,
+                      let lastSeen = existing.lastSeenGeneration, lastSeen < generation,
+                      existing.contentRevision < Int.max,
+                      case .retain = resolveSamePathIdentity(existing: existing, observation: observation)
+                else { throw FolderReconcileRepositoryError.incrementalUnavailable }
 
-            try updateRetainedAsset(
-                db: db, assetID: existing.assetID, observation: observation, generation: generation,
-                contentRevision: existing.contentRevision + 1,
-                refreshLocation: fingerprintChanged(existing: existing, observation: observation),
-                nowMs: nowMs, invalidateDigest: true,
-                updateFileName: existing.fileName?.utf8.elementsEqual(observation.fileName.utf8) != true
-            )
+                try updateRetainedAsset(
+                    db: db, assetID: existing.assetID, observation: observation, generation: generation,
+                    contentRevision: existing.contentRevision + 1,
+                    refreshLocation: fingerprintChanged(existing: existing, observation: observation),
+                    nowMs: nowMs, invalidateDigest: true,
+                    updateFileName: existing.fileName?.utf8.elementsEqual(observation.fileName.utf8) != true,
+                    statements: statements
+                )
+            }
         }
+    }
+
+    private func withObservationCacheBudget(
+        _ db: Database,
+        observationCount: Int,
+        write: () throws -> Void
+    ) throws {
+        // A large observation write can make a warm connection's cache non-reclaimable.
+        // Scope the smaller budget to that write, on the serialized writer connection.
+        let limitKiB = 4_096
+        guard observationCount >= FolderEnumerationConfig.productionDefault.workUnitLimit,
+              let original = try Int.fetchOne(db, sql: "PRAGMA main.cache_size")
+        else {
+            try write()
+            return
+        }
+
+        let exceedsLimit: Bool
+        if original > 0, let pageSize = try Int.fetchOne(db, sql: "PRAGMA main.page_size"), pageSize > 0 {
+            exceedsLimit = original > limitKiB * 1_024 / pageSize
+        } else {
+            exceedsLimit = original < -limitKiB
+        }
+        guard exceedsLimit else {
+            try write()
+            return
+        }
+
+        try db.execute(sql: "PRAGMA main.cache_size = -\(limitKiB)")
+        let result = Result { try write() }
+        try db.execute(sql: "PRAGMA main.cache_size = \(original)")
+        try result.get()
     }
 
     func stopIncomplete(_ input: FolderStopIncompleteInput) throws -> FolderBatchCommitResult {
@@ -913,31 +962,32 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
     private func fetchCurrentAsset(
         db: Database,
         sourceID: UUID,
-        relativePath: String
+        relativePath: String,
+        statements: ObservationWriteStatements? = nil
     ) throws -> ExistingAssetRecord? {
-        guard let row = try Row.fetchOne(
-            db,
-            sql: """
-            SELECT a.id AS asset_id, a.source_id, a.relative_path, a.file_name, a.locator_state, a.availability,
-                   a.content_revision, a.last_seen_generation,
-                   f.size_bytes, f.modified_at_ns, f.resource_id,
-                   (
-                       SELECT r.state
-                       FROM recycle_entry r
-                       WHERE r.asset_id = a.id
-                       ORDER BY r.updated_at_ms DESC, r.id DESC
-                       LIMIT 1
-                   ) AS recycle_state
-            FROM asset a
-            LEFT JOIN file_fingerprint f ON f.asset_id = a.id
-            WHERE a.source_id = ? AND a.relative_path = ?
-                AND a.locator_kind = 'file' AND a.locator_state = 'current'
-            """,
-            arguments: [sourceID.uuidString.lowercased(), relativePath]
-        ) else {
-            return nil
+        let sql = """
+        SELECT a.id AS asset_id, a.source_id, a.relative_path, a.file_name, a.locator_state, a.availability,
+               a.content_revision, a.last_seen_generation,
+               f.size_bytes, f.modified_at_ns, f.resource_id,
+               (
+                   SELECT r.state
+                   FROM recycle_entry r
+                   WHERE r.asset_id = a.id
+                   ORDER BY r.updated_at_ms DESC, r.id DESC
+                   LIMIT 1
+               ) AS recycle_state
+        FROM asset a
+        LEFT JOIN file_fingerprint f ON f.asset_id = a.id
+        WHERE a.source_id = ? AND a.relative_path = ?
+            AND a.locator_kind = 'file' AND a.locator_state = 'current'
+        """
+        let arguments: StatementArguments = [sourceID.uuidString.lowercased(), relativePath]
+        let row: Row? = if let statements {
+            try Row.fetchOne(statements.prepare(sql), arguments: arguments)
+        } else {
+            try Row.fetchOne(db, sql: sql, arguments: arguments)
         }
-        return ExistingAssetRecord(row: row)
+        return row.map(ExistingAssetRecord.init(row:))
     }
 
     private func insertNewAsset(
@@ -996,7 +1046,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         refreshLocation: Bool,
         nowMs: Int64,
         invalidateDigest: Bool = false,
-        updateFileName: Bool = true
+        updateFileName: Bool = true,
+        statements: ObservationWriteStatements? = nil
     ) throws {
         let previousVideoVersion: Int
         if observation.mediaKind == .video {
@@ -1027,7 +1078,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
             nowMs,
             assetID.uuidString.lowercased(),
         ]
-        try db.execute(
+        try executeObservationWrite(
+            db, statements: statements,
             sql: """
             UPDATE asset SET
                 \(fileNameAssignment)
@@ -1048,7 +1100,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
             """,
             arguments: arguments
         )
-        try upsertFingerprint(db: db, assetID: assetID, observation: observation, invalidateDigest: invalidateDigest)
+        try upsertFingerprint(db: db, assetID: assetID, observation: observation,
+                              invalidateDigest: invalidateDigest, statements: statements)
         // A stable fingerprint means this is the same content. Preserve any
         // richer Photos or manually resolved location row, including place_id,
         // instead of replacing it with the folder decoder's best-effort facts.
@@ -1058,7 +1111,8 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 db: db,
                 assetID: assetID,
                 observation: observation,
-                nowMs: nowMs
+                nowMs: nowMs,
+                statements: statements
             )
         }
     }
@@ -1305,13 +1359,28 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         )
     }
 
+    private func executeObservationWrite(
+        _ db: Database,
+        statements: ObservationWriteStatements?,
+        sql: String,
+        arguments: StatementArguments
+    ) throws {
+        if let statements {
+            try statements.prepare(sql).execute(arguments: arguments)
+        } else {
+            try db.execute(sql: sql, arguments: arguments)
+        }
+    }
+
     private func upsertFingerprint(
         db: Database,
         assetID: UUID,
         observation: FolderReconcileAssetObservation,
-        invalidateDigest: Bool = false
+        invalidateDigest: Bool = false,
+        statements: ObservationWriteStatements? = nil
     ) throws {
-        try db.execute(
+        try executeObservationWrite(
+            db, statements: statements,
             sql: """
             INSERT INTO file_fingerprint (asset_id, size_bytes, modified_at_ns, resource_id, sha256)
             VALUES (?, ?, ?, ?, NULL)
@@ -1378,10 +1447,12 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
         db: Database,
         assetID: UUID,
         observation: FolderReconcileAssetObservation,
-        nowMs: Int64
+        nowMs: Int64,
+        statements: ObservationWriteStatements? = nil
     ) throws {
         let location = observation.location?.isValid == true ? observation.location : nil
-        try db.execute(
+        try executeObservationWrite(
+            db, statements: statements,
             sql: """
             INSERT INTO asset_location (
                 asset_id, latitude, longitude, altitude_m, source_kind, updated_at_ms
@@ -1402,6 +1473,25 @@ struct GRDBFolderReconcileRepository: FolderReconcileBatchPort, Sendable {
                 nowMs,
             ]
         )
+    }
+}
+
+/// Keeps the fixed observation statements for one incremental transaction.
+private final class ObservationWriteStatements {
+    private let db: Database
+    private var prepared: [String: Statement] = [:]
+
+    init(db: Database) {
+        self.db = db
+    }
+
+    func prepare(_ sql: String) throws -> Statement {
+        if let statement = prepared[sql] {
+            return statement
+        }
+        let statement = try db.makeStatement(sql: sql)
+        prepared[sql] = statement
+        return statement
     }
 }
 

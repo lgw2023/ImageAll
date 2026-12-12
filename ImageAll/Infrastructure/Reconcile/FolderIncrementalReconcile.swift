@@ -41,8 +41,9 @@ struct FolderIncrementalRoot: Equatable, Sendable {
 /// Only a full scan inside the current watcher session can establish coverage.
 /// Paths are hints for the exact automatically enqueued job, never recovery state.
 final class FolderIncrementalReconcileTracker: @unchecked Sendable {
-    // Keep one settled edit burst within the same bound as a full-scan asset batch.
     static let pathLimit = FolderEnumerationConfig.productionDefault.assetBatchLimit
+    // A source can accumulate a second wave while another source is reconciling.
+    static let pendingPathLimit = 2 * pathLimit
 
     struct Session: Equatable, Sendable {
         let id: UUID
@@ -66,6 +67,8 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
     private struct FollowUp {
         let dirtyEpoch: Int
         let containsOverlappingPaths: Bool
+        // Some paths present at beginGeneration will be handled by the successor.
+        let includesStartedPaths: Bool
         // An oversized wave still leaves the in-flight paths valid, but its
         // successor needs a full scan once the bounded path list is exhausted.
         let paths: [String]?
@@ -156,7 +159,7 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
                 for eventPath in eventPaths {
                     guard let path = session.root.relativePath(for: eventPath) else { return true }
                     if !paths.contains(where: { $0.utf8.elementsEqual(path.utf8) }) {
-                        guard paths.count < Self.pathLimit else { return true }
+                        guard paths.count < Self.pendingPathLimit else { return true }
                         paths.append(path)
                     }
                 }
@@ -186,7 +189,7 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
             }
 
             if paths?.contains(where: { $0.utf8.elementsEqual(path.utf8) }) == false {
-                if paths?.count == Self.pathLimit {
+                if paths?.count == Self.pendingPathLimit - inFlight.paths.count {
                     paths = nil
                 } else {
                     paths?.append(path)
@@ -195,7 +198,9 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
         }
         guard paths != nil || !containsOverlappingPaths else { return }
         plans[sourceID] = inFlight
-        followUps[sourceID] = FollowUp(dirtyEpoch: dirtyEpoch, containsOverlappingPaths: containsOverlappingPaths, paths: paths)
+        followUps[sourceID] = FollowUp(dirtyEpoch: dirtyEpoch,
+            containsOverlappingPaths: containsOverlappingPaths,
+            includesStartedPaths: previous?.includesStartedPaths ?? false, paths: paths)
     }
 
     func plan(sourceID: UUID, session: Session?, jobID: UUID, begin: FolderBeginGenerationResult) -> Plan? {
@@ -203,13 +208,37 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
             guard let plan = plans[sourceID], plan.session == session, plan.jobID == jobID,
                   plan.dirtyEpoch == begin.startedDirtyEpoch, plan.generationBeforeScan == begin.generation - 1,
                   begin.checkpoint.attempt == 1 else { return nil }
-            return plan
+            guard plan.paths.count > Self.pathLimit else { return plan }
+
+            let prefix = Plan(jobID: plan.jobID, session: plan.session,
+                generationBeforeScan: plan.generationBeforeScan, dirtyEpoch: plan.dirtyEpoch,
+                paths: Array(plan.paths.prefix(Self.pathLimit)))
+            let existingFollowUp = followUps[sourceID]
+            var remainder: [String]? = Array(plan.paths.dropFirst(Self.pathLimit))
+            if let existingFollowUp {
+                // An exact event may repeat a path in the remainder.
+                remainder = existingFollowUp.paths.map { paths in
+                    var pending = Array(plan.paths.dropFirst(Self.pathLimit))
+                    for path in paths where !pending.contains(where: { $0.utf8.elementsEqual(path.utf8) }) {
+                        pending.append(path)
+                    }
+                    return pending
+                }
+            }
+            let overlapsPrefix = existingFollowUp?.containsOverlappingPaths == true &&
+                existingFollowUp?.paths?.contains { path in
+                    prefix.paths.contains { $0.utf8.elementsEqual(path.utf8) }
+                } == true
+            plans[sourceID] = prefix
+            followUps[sourceID] = FollowUp(dirtyEpoch: existingFollowUp?.dirtyEpoch ?? plan.dirtyEpoch,
+                containsOverlappingPaths: overlapsPrefix, includesStartedPaths: true, paths: remainder)
+            return prefix
         }
     }
 
     func finishIncremental(
         sourceID: UUID, plan: Plan, unstablePaths: [String],
-        commit: (_ knownLaterDirtyEpoch: Int?, _ deferredPaths: [String]?) throws -> FolderCompleteGenerationResult
+        commit: (_ epoch: Int?, _ deferredPaths: [String]?, _ hasUnprocessedStartedPaths: Bool) throws -> FolderCompleteGenerationResult
     ) throws -> FolderCompleteGenerationResult? {
         try lock.withLock {
             guard plans[sourceID] == plan else { return nil }
@@ -221,17 +250,29 @@ final class FolderIncrementalReconcileTracker: @unchecked Sendable {
             guard unstablePaths.allSatisfy({ path in
                 deferredPaths?.contains(where: { $0.utf8.elementsEqual(path.utf8) }) == true
             }) else { return nil }
-            let result = try commit(followUp?.dirtyEpoch, deferredPaths)
+            let result = try commit(followUp?.dirtyEpoch, deferredPaths, followUp?.includesStartedPaths == true)
             guard result.jobSnapshot.state == .completed else { return result }
             if let successor = result.successorJobID {
-                if let followUp, let paths = followUp.paths {
+                if let paths = followUp?.paths, let successorDirtyEpoch = result.successorDirtyEpoch {
                     plans[sourceID] = Plan(jobID: successor, session: plan.session,
-                        generationBeforeScan: result.checkpoint.generation, dirtyEpoch: followUp.dirtyEpoch, paths: paths)
+                        generationBeforeScan: result.checkpoint.generation, dirtyEpoch: successorDirtyEpoch, paths: paths)
                 }
             } else if followUp == nil {
                 coverage[sourceID] = Coverage(generation: result.checkpoint.generation, dirtyEpoch: result.checkpoint.startedDirtyEpoch)
             }
             return result
+        }
+    }
+
+    func shouldRetryUnstableRead(sourceID: UUID, plan: Plan, unstablePaths: [String]) -> Bool {
+        guard !unstablePaths.isEmpty else { return false }
+        return lock.withLock {
+            guard plans[sourceID] == plan else { return false }
+            let followUp = followUps[sourceID]
+            let deferredPaths = followUp?.containsOverlappingPaths == true ? followUp?.paths : nil
+            return unstablePaths.contains { path in
+                deferredPaths?.contains(where: { $0.utf8.elementsEqual(path.utf8) }) != true
+            }
         }
     }
 

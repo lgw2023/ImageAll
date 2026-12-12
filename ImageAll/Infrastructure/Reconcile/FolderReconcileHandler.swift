@@ -303,6 +303,9 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                     sourceID: sourceID, session: watcher, jobID: lease.jobID, begin: begin
                 ), let read = try readIncrementalObservations(
                     plan: plan, rootURL: rootURL, classifier: classifier,
+                    retryUnstable: { paths in
+                        incrementalTracker.shouldRetryUnstableRead(sourceID: sourceID, plan: plan, unstablePaths: paths)
+                    },
                     atWorkBoundary: {
                         // Renew the lease and honor pause/cancel without publishing a partial burst.
                         let flushed = try flushBatch(
@@ -319,7 +322,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                     do {
                         let result = try incrementalTracker.finishIncremental(
                             sourceID: sourceID, plan: plan, unstablePaths: read.unstablePaths
-                        ) { knownLaterDirtyEpoch, deferredPaths in
+                        ) { epoch, deferredPaths, hasUnprocessedStartedPaths in
                             let observations = deferredPaths.map { paths in
                                 read.observations.filter { observation in
                                     !paths.contains { $0.utf8.elementsEqual(observation.relativePath.utf8) }
@@ -337,7 +340,8 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                                 startedDirtyEpoch: begin.startedDirtyEpoch, checkpoint: checkpoint,
                                 leaseDurationMs: context.leaseDurationMs,
                                 incremental: .init(bookmark: bookmark, observations: observations,
-                                                   knownLaterDirtyEpoch: knownLaterDirtyEpoch)
+                                                   knownCurrentDirtyEpoch: epoch,
+                                                   hasUnprocessedStartedPaths: hasUnprocessedStartedPaths)
                             ))
                         }
                         if let result {
@@ -585,6 +589,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
 
     private func readIncrementalObservations(
         plan: FolderIncrementalReconcileTracker.Plan, rootURL: URL, classifier: FolderMediaClassifier,
+        retryUnstable: (([String]) -> Bool)?,
         atWorkBoundary: () throws -> Bool
     ) throws -> (observations: [FolderReconcileAssetObservation], unstablePaths: [String])? {
         let root = plan.session.root
@@ -633,6 +638,12 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                 FolderIncrementalFileIdentity(root: root, relativePath: path) == identities[offset]
             }
             if !matches { unstablePaths.append(path) }
+        }
+        // A write can race the first read before its event is delivered.
+        // Give small batches one more read with the same identity checks.
+        if !needsBoundaries, retryUnstable?(unstablePaths) == true {
+            return try readIncrementalObservations(plan: plan, rootURL: rootURL, classifier: classifier,
+                                                  retryUnstable: nil, atWorkBoundary: atWorkBoundary)
         }
         return (observations, unstablePaths)
     }
