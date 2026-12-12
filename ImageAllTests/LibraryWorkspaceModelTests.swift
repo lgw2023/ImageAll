@@ -10,6 +10,66 @@ import XCTest
 
 @MainActor
 final class LibraryWorkspaceModelTests: XCTestCase {
+    func testToolbarMenuBuildsCurrentEntriesWhenRequested() throws {
+        _ = NSApplication.shared
+        let coordinator = LibraryDeferredToolbarMenu.Coordinator()
+        var builds = 0
+        var selected = false
+        coordinator.entries = {
+            builds += 1
+            return [
+                .action(selected ? "已选示例筛选" : "示例筛选", selected: selected, help: "测试筛选操作") {
+                    selected.toggle()
+                },
+            ]
+        }
+
+        let menu = coordinator.popupMenu
+        XCTAssertEqual(builds, 0)
+        XCTAssertEqual(menu.items.count, 1)
+        coordinator.menuNeedsUpdate(menu)
+
+        XCTAssertEqual(builds, 1)
+        let first = try XCTUnwrap(menu.items.last)
+        XCTAssertEqual(first.title, "示例筛选")
+        XCTAssertEqual(first.toolTip, "测试筛选操作")
+        XCTAssertNotNil(first.image)
+        menu.performActionForItem(at: 1)
+        XCTAssertTrue(selected)
+        XCTAssertEqual(builds, 1)
+
+        coordinator.menuNeedsUpdate(menu)
+        XCTAssertEqual(builds, 2)
+        XCTAssertEqual(menu.items.count, 2)
+        XCTAssertEqual(menu.items.last?.title, "已选示例筛选")
+    }
+
+    func testToolbarOverflowInstallsMenuForControlWithoutWindow() throws {
+        let context = LibraryToolbarMenuOverflowContext()
+        let coordinator = LibraryDeferredToolbarMenu.Coordinator()
+        var builds = 0
+        coordinator.entries = {
+            builds += 1
+            return [.action("无标签") {}]
+        }
+        let button = LibraryDeferredToolbarMenu.MenuButton(frame: .zero, pullsDown: true)
+        button.overflow = context
+        button.coordinator = coordinator
+        let hostedView = NSView()
+        hostedView.addSubview(button)
+        let toolbarItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("DeferredFilter"))
+        toolbarItem.view = hostedView
+        XCTAssertNil(button.window)
+
+        context.installOverflowMenus(in: [toolbarItem])
+
+        let menu = try XCTUnwrap(toolbarItem.menuFormRepresentation?.submenu)
+        XCTAssertEqual(builds, 0)
+        menu.delegate?.menuNeedsUpdate?(menu)
+        XCTAssertEqual(builds, 1)
+        XCTAssertEqual(menu.items.map(\.title), ["无标签"])
+    }
+
     func testLicensedSceneReviewInIndependentProcessWhenRequested() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["IMAGEALL_SCENE_REVIEW_EVIDENCE"],

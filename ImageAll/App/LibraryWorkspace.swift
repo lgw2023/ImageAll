@@ -13788,6 +13788,7 @@ struct LibraryWorkspaceView: View {
     @State private var showSelectedAssetDeleteConfirmation = false
     @State private var mediaImportSource: LibrarySourceSummary?
     @State private var commandPresenter = LibraryCommandPresenter()
+    @State private var toolbarMenuOverflow = LibraryToolbarMenuOverflowContext()
     @State private var showsKeyboardShortcuts = false
     @State private var gridColumnCount = 1
     @State private var gridPageItemCount = 1
@@ -13837,6 +13838,12 @@ struct LibraryWorkspaceView: View {
         }
         .frame(minWidth: 640, minHeight: 560)
         .background(alignment: .top) {
+            if showsBrowseToolbar {
+                LibraryToolbarMenuOverflowAnchor(overflow: toolbarMenuOverflow)
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             if showsBrowseToolbar {
                 LibraryCommandShortcut { commandPresenter.toggle() }
                     .frame(width: 1, height: 1)
@@ -17330,140 +17337,124 @@ struct LibraryWorkspaceView: View {
     }
 
     private var filterMenu: some View {
-        Menu {
-            if model.selectedMediaKind == .video {
-                Menu("视频时长") {
-                    ForEach(VideoDurationFilter.allCases, id: \.self) { value in
-                        Button { Task { await model.setVideoDurationFilter(value) } } label: {
-                            Label(value.title, systemImage: model.videoDurationFilter == value ? "checkmark" : "circle")
-                        }
-                    }
-                }
-                Menu("画面方向") {
-                    ForEach(VideoOrientationFilter.allCases, id: \.self) { value in
-                        Button { Task { await model.setVideoOrientationFilter(value) } } label: {
-                            Label(value.title, systemImage: model.videoOrientationFilter == value ? "checkmark" : "circle")
-                        }
-                    }
-                }
-                Divider()
-            }
-            Button {
-                Task { await model.setTagPresence(.any) }
-            } label: {
-                Label(model.selectedMediaKind == .video ? "全部视频" : "全部照片", systemImage: model.tagPresence == .any ? "checkmark" : "circle")
-            }
-            .persistentHelp("取消“无标签”条件，显示当前范围内有标签和无标签的媒体。")
-            Button {
-                Task { await model.setTagPresence(.untagged) }
-            } label: {
-                Label("无标签", systemImage: model.tagPresence == .untagged ? "checkmark" : "circle")
-            }
-            .persistentHelp("只显示尚未设置任何人工标签决定的媒体。")
-
-            if !model.tags.isEmpty {
-                Divider()
-                ForEach(model.tags, id: \.id) { tag in
-                    Menu(tag.displayName) {
-                        tagFilterButton(tag: tag, decision: .accepted, title: "已确认")
-                        tagFilterButton(tag: tag, decision: .rejected, title: "已拒绝")
-                        Button("不筛选此标签") {
-                            Task { await model.setTagDecisionFilter(tagID: tag.id, decision: nil) }
-                        }
-                        .persistentHelp("移除“\(tag.displayName)”的确认或拒绝筛选条件。")
-                    }
-                }
-            }
-
-            if model.selectedTagFilterIDs.count >= 1 {
-                Divider()
-                Button {
-                    Task { await model.setTagMatchMode(.all) }
-                } label: {
-                    Label("全部标签（ALL）", systemImage: model.tagMatchMode == .all ? "checkmark" : "circle")
-                }
-                .persistentHelp("媒体必须同时符合全部已选标签条件才会显示。")
-                Button {
-                    Task { await model.setTagMatchMode(.any) }
-                } label: {
-                    Label("任一标签（ANY）", systemImage: model.tagMatchMode == .any ? "checkmark" : "circle")
-                }
-                .persistentHelp("媒体符合任意一个已选标签条件就会显示。")
-            }
-
-            if model.hasActiveTagFilters {
-                Divider()
-                Button("清除标签筛选") {
-                    Task { await model.clearTagFilters() }
-                }
-                .persistentHelp("清除全部标签条件，但保留状态和文件格式筛选。")
-            }
-
-            Divider()
-            Menu("可用状态") {
-                Button {
-                    Task { await model.clearAvailabilityFilters() }
-                } label: {
-                    Label(
-                        "默认（隐藏缺失）",
-                        systemImage: model.selectedAvailabilities.isEmpty ? "checkmark" : "circle"
-                    )
-                }
-                .persistentHelp("清除媒体可用状态条件；普通浏览隐藏已确认缺失的文件。")
-                Divider()
-                availabilityFilterButton(.available, title: "可用")
-                availabilityFilterButton(.missing, title: "文件缺失")
-                availabilityFilterButton(.unreadable, title: "不可读取")
-                availabilityFilterButton(.unsupported, title: "格式不支持")
-            }
-            if model.selectedMediaKind == .image {
-                Menu("文件格式") {
-                    Button {
-                        Task { await model.clearMediaTypeFilters() }
-                    } label: {
-                        Label(
-                            "全部格式",
-                            systemImage: model.selectedMediaTypes.isEmpty ? "checkmark" : "circle"
-                        )
-                    }
-                    .persistentHelp("清除文件格式条件，显示所有支持格式。")
-                    Divider()
-                    ForEach(Self.mediaFormatFilterOptions, id: \.title) { option in
-                        Button {
-                            Task { await model.toggleMediaTypeFilterGroup(option.mediaTypes) }
-                        } label: {
-                            Label(
-                                option.title,
-                                systemImage: model.isMediaTypeFilterGroupSelected(option.mediaTypes)
-                                    ? "checkmark"
-                                    : "circle"
-                            )
-                        }
-                        .persistentHelp("切换“\(option.title)”格式组是否包含在当前筛选中。")
-                    }
-                }
-            }
-        } label: {
-            switch toolbarDisplayModeSettings.displayMode {
-            case .iconOnly:
-                Image(
-                    systemName: activeFilterCount == 0
-                        ? "line.3.horizontal.decrease.circle"
-                        : "line.3.horizontal.decrease.circle.fill"
-                )
-            case .iconAndTitle:
-                Label(
-                    filterMenuTitle,
-                    systemImage: activeFilterCount == 0
-                        ? "line.3.horizontal.decrease.circle"
-                        : "line.3.horizontal.decrease.circle.fill"
-                )
-            }
-        }
+        LibraryDeferredToolbarMenu(
+            title: toolbarDisplayModeSettings.displayMode == .iconAndTitle ? filterMenuTitle : "筛选",
+            symbol: activeFilterCount == 0 ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill",
+            displayMode: toolbarDisplayModeSettings.displayMode,
+            overflow: toolbarMenuOverflow,
+            entries: { filterMenuEntries }
+        )
         .libraryToolbarHelp(
             "筛选",
             detail: "按标签、状态、格式筛选媒体；视频还可筛选时长和画面方向。"
         )
+    }
+
+    private var filterMenuEntries: [LibraryToolbarMenuEntry] {
+        var entries: [LibraryToolbarMenuEntry] = []
+        if model.selectedMediaKind == .video {
+            entries += [
+                .submenu("视频时长", entries: VideoDurationFilter.allCases.map { value in
+                    .action(value.title, selected: model.videoDurationFilter == value) {
+                        Task { await model.setVideoDurationFilter(value) }
+                    }
+                }),
+                .submenu("画面方向", entries: VideoOrientationFilter.allCases.map { value in
+                    .action(value.title, selected: model.videoOrientationFilter == value) {
+                        Task { await model.setVideoOrientationFilter(value) }
+                    }
+                }),
+                .divider,
+            ]
+        }
+        entries += [
+            .action(
+                model.selectedMediaKind == .video ? "全部视频" : "全部照片",
+                selected: model.tagPresence == .any,
+                help: "取消“无标签”条件，显示当前范围内有标签和无标签的媒体。"
+            ) {
+                Task { await model.setTagPresence(.any) }
+            },
+            .action(
+                "无标签", selected: model.tagPresence == .untagged,
+                help: "只显示尚未设置任何人工标签决定的媒体。"
+            ) {
+                Task { await model.setTagPresence(.untagged) }
+            },
+        ]
+        if !model.tags.isEmpty {
+            entries.append(.divider)
+            entries += model.tags.map { tag in
+                .submenu(tag.displayName, entries: [
+                    tagFilterEntry(tag: tag, decision: .accepted, title: "已确认"),
+                    tagFilterEntry(tag: tag, decision: .rejected, title: "已拒绝"),
+                    .action("不筛选此标签", help: "移除“\(tag.displayName)”的确认或拒绝筛选条件。") {
+                        Task { await model.setTagDecisionFilter(tagID: tag.id, decision: nil) }
+                    },
+                ])
+            }
+        }
+        if !model.selectedTagFilterIDs.isEmpty {
+            entries += [
+                .divider,
+                .action(
+                    "全部标签（ALL）", selected: model.tagMatchMode == .all,
+                    help: "媒体必须同时符合全部已选标签条件才会显示。"
+                ) {
+                    Task { await model.setTagMatchMode(.all) }
+                },
+                .action(
+                    "任一标签（ANY）", selected: model.tagMatchMode == .any,
+                    help: "媒体符合任意一个已选标签条件就会显示。"
+                ) {
+                    Task { await model.setTagMatchMode(.any) }
+                },
+            ]
+        }
+        if model.hasActiveTagFilters {
+            entries += [
+                .divider,
+                .action("清除标签筛选", help: "清除全部标签条件，但保留状态和文件格式筛选。") {
+                    Task { await model.clearTagFilters() }
+                },
+            ]
+        }
+        entries += [
+            .divider,
+            .submenu("可用状态", entries: [
+                .action(
+                    "默认（隐藏缺失）", selected: model.selectedAvailabilities.isEmpty,
+                    help: "清除媒体可用状态条件；普通浏览隐藏已确认缺失的文件。"
+                ) {
+                    Task { await model.clearAvailabilityFilters() }
+                },
+                .divider,
+                availabilityFilterEntry(.available, title: "可用"),
+                availabilityFilterEntry(.missing, title: "文件缺失"),
+                availabilityFilterEntry(.unreadable, title: "不可读取"),
+                availabilityFilterEntry(.unsupported, title: "格式不支持"),
+            ]),
+        ]
+        if model.selectedMediaKind == .image {
+            let formats = Self.mediaFormatFilterOptions.map { option in
+                LibraryToolbarMenuEntry.action(
+                    option.title, selected: model.isMediaTypeFilterGroupSelected(option.mediaTypes),
+                    help: "切换“\(option.title)”格式组是否包含在当前筛选中。"
+                ) {
+                    Task { await model.toggleMediaTypeFilterGroup(option.mediaTypes) }
+                }
+            }
+            entries.append(.submenu("文件格式", entries: [
+                .action(
+                    "全部格式", selected: model.selectedMediaTypes.isEmpty,
+                    help: "清除文件格式条件，显示所有支持格式。"
+                ) {
+                    Task { await model.clearMediaTypeFilters() }
+                },
+                .divider,
+            ] + formats))
+        }
+        return entries
     }
 
     private var filterMenuTitle: String {
@@ -17507,44 +17498,47 @@ struct LibraryWorkspaceView: View {
     }
 
     private var sortMenu: some View {
-        Menu {
-            sortButton(.newest, title: "最新优先")
-            sortButton(.oldest, title: "最早优先")
-            Divider()
-            sortButton(.embeddedTimeNewest, title: "媒体内嵌时间：新到旧")
-            sortButton(.embeddedTimeOldest, title: "媒体内嵌时间：旧到新")
-            sortButton(.fileModifiedNewest, title: "文件修改时间：新到旧")
-            sortButton(.fileModifiedOldest, title: "文件修改时间：旧到新")
-            Divider()
-            sortButton(.fileNameAscending, title: "文件名升序")
-            Divider()
-            sortButton(.fileSizeLargest, title: "文件大小：大到小")
-            sortButton(.fileSizeSmallest, title: "文件大小：小到大")
-            if model.selectedMediaKind == .video {
-                sortButton(.durationLongest, title: "视频时长：长到短")
-                sortButton(.durationShortest, title: "视频时长：短到长")
-            }
-        } label: {
-            switch toolbarDisplayModeSettings.displayMode {
-            case .iconOnly:
-                Image(systemName: "arrow.up.arrow.down")
-            case .iconAndTitle:
-                Label(sortTitle(model.sort), systemImage: "arrow.up.arrow.down")
-            }
-        }
+        LibraryDeferredToolbarMenu(
+            title: toolbarDisplayModeSettings.displayMode == .iconAndTitle ? sortTitle(model.sort) : "排序",
+            symbol: "arrow.up.arrow.down",
+            displayMode: toolbarDisplayModeSettings.displayMode,
+            overflow: toolbarMenuOverflow,
+            entries: { sortMenuEntries }
+        )
         .libraryToolbarHelp(
             "排序",
             detail: "按时间、文件名或大小排序，视频还可按时长排序；未知值位于末尾。"
         )
     }
 
-    private func sortButton(_ sort: AssetPageSort, title: String) -> some View {
-        Button {
-            Task { await model.setSort(sort) }
-        } label: {
-            Label(title, systemImage: model.sort == sort ? "checkmark" : "circle")
+    private var sortMenuEntries: [LibraryToolbarMenuEntry] {
+        var entries: [LibraryToolbarMenuEntry] = [
+            sortEntry(.newest, title: "最新优先"),
+            sortEntry(.oldest, title: "最早优先"),
+            .divider,
+            sortEntry(.embeddedTimeNewest, title: "媒体内嵌时间：新到旧"),
+            sortEntry(.embeddedTimeOldest, title: "媒体内嵌时间：旧到新"),
+            sortEntry(.fileModifiedNewest, title: "文件修改时间：新到旧"),
+            sortEntry(.fileModifiedOldest, title: "文件修改时间：旧到新"),
+            .divider,
+            sortEntry(.fileNameAscending, title: "文件名升序"),
+            .divider,
+            sortEntry(.fileSizeLargest, title: "文件大小：大到小"),
+            sortEntry(.fileSizeSmallest, title: "文件大小：小到大"),
+        ]
+        if model.selectedMediaKind == .video {
+            entries += [
+                sortEntry(.durationLongest, title: "视频时长：长到短"),
+                sortEntry(.durationShortest, title: "视频时长：短到长"),
+            ]
         }
-        .persistentHelp("按“\(title)”重新排列当前媒体列表。")
+        return entries
+    }
+
+    private func sortEntry(_ sort: AssetPageSort, title: String) -> LibraryToolbarMenuEntry {
+        .action(title, selected: model.sort == sort, help: "按“\(title)”重新排列当前媒体列表。") {
+            Task { await model.setSort(sort) }
+        }
     }
 
     private func sortTitle(_ sort: AssetPageSort) -> String {
@@ -17604,35 +17598,24 @@ struct LibraryWorkspaceView: View {
         return "正在列出 \(progress.sourceDisplayName) 的\(prefix)…\(sourcePosition)"
     }
 
-    private func availabilityFilterButton(
-        _ availability: AssetAvailability,
-        title: String
-    ) -> some View {
-        Button {
+    private func availabilityFilterEntry(_ availability: AssetAvailability, title: String) -> LibraryToolbarMenuEntry {
+        .action(
+            title, selected: model.selectedAvailabilities.contains(availability),
+            help: "切换“\(title)”可用状态是否包含在当前筛选中。"
+        ) {
             Task { await model.toggleAvailabilityFilter(availability) }
-        } label: {
-            Label(
-                title,
-                systemImage: model.selectedAvailabilities.contains(availability) ? "checkmark" : "circle"
-            )
         }
-        .persistentHelp("切换“\(title)”可用状态是否包含在当前筛选中。")
     }
 
-    private func tagFilterButton(
-        tag: TagListItem,
-        decision: PersistableTagDecision,
-        title: String
-    ) -> some View {
-        Button {
+    private func tagFilterEntry(
+        tag: TagListItem, decision: PersistableTagDecision, title: String
+    ) -> LibraryToolbarMenuEntry {
+        .action(
+            title, selected: model.tagFilterDecision(for: tag.id) == decision,
+            help: "只显示“\(tag.displayName)”标签被标记为“\(title)”的照片。"
+        ) {
             Task { await model.setTagDecisionFilter(tagID: tag.id, decision: decision) }
-        } label: {
-            Label(
-                title,
-                systemImage: model.tagFilterDecision(for: tag.id) == decision ? "checkmark" : "circle"
-            )
         }
-        .persistentHelp("只显示“\(tag.displayName)”标签被标记为“\(title)”的照片。")
     }
 
     private var activeFilterCount: Int {
