@@ -88,9 +88,17 @@ ImageAllTests.TagCatalogTransactionTests/testVersionedUndoAllowsUnrelatedEditsAn
 | Mac 瘦身防误删 | [源码接线检查](../scripts/test_native_library_slimming_delete_safety.py)不能证明焦点。参考[原生合成窗口准备](VIDEO-MAC-ACCEPTANCE.md)，只用可丢弃素材确认默认动作是可恢复回收；永久删除确认的初始焦点、Return、数字键盘 Enter 和 Escape 都不应直接删除；回收可以恢复，失败不降级成永久删除。 |
 | iPhone 持久交接 | [合成导入入口](../scripts/mobile/run_import_task_e2e.py)与[历史导入证据](MAIN-IMPORT-WEB-ACCEPTANCE-20261123.md)可帮助准备。分开记录模拟演练和实体 USB；只用隔离 Mac 与专用测试手机或模拟器、捏造媒体与会话。覆盖暂时断线、Mac 确认接手、手机可离开、Mac 独立完成，观察无重复发布、零未授权清理。不得使用日常连接手机或现有目录当 fixture，也不要调用需要实际设备配置的入口来替代隔离。 |
 
+### 收尾验收：同一候选的两条原生门槛
+
+1. **合成图库导入 → Web 浏览、打标、撤销。** 在上述隔离环境中，参考[合成导入入口](../scripts/mobile/run_import_task_e2e.py)的无设备模式和[内置 Web 历史验收](MAIN-IMPORT-WEB-ACCEPTANCE-20261123.md)。把捏造媒体导入独立目录库，由同一候选的 Swift 测试 Host 与内置 `/web-v2/gallery` 浏览同一批已发布资产：能打开预览，打标后重新读取确实生效，撤销并刷新后恢复原决定。用 Host 的权威读回核对变更前、打标后、撤销后三个状态，同时核对发布数量、身份无重复及合成来源无意外写入。单独通过导入和替身浏览器用例不等于这条闭环通过。
+2. **Swift Host 写入成功、HTTP 回执丢失 → 同 ID 重试。** 只在隔离测试 Host 中，于业务已写入且成功结果已落盘后丢弃首次 HTTP 响应；以同一合成目录库和回执账本新建 Host、store 和 facade，重发同一 `operationID` 和同一逻辑请求。应重放已持久化结果，核对响应标识、`replayed`（接口提供时）及写入次数或版本无二次变化。另测只保留了操作登记、结果无法确认的分支：必须明确告知未确认并引导刷新核对，不重写，不把旧撤销凭证过期解释为已执行。标签决定与撤销的旧路径并非写入和回执的单一事务，不能假定回执未落盘仍可跨重启防重。[账本测试](../ImageAllTests/Remote/RemoteIdempotencyStoreTests.swift)和上面的来源维护故障 XCTest 只是分层参考，不能替代实际 Host 与客户端链路。
+
+两条各自记录结论。没有能安全跑完该链路的入口或没有实际运行时，记 `NOT_RUN`，不得改用普通 App 或生产 Host，也不得用同一个 facade 的重放、替身浏览器或历史记录代替。
+
 ## 记录
 
 逐项记录候选提交、Mac/Xcode 版本、测试产物摘要、执行的选择器及实际运行数、通过/失败/跳过、
 合成 fixture 根与安全边界确认。缺项写 `NOT_RUN`，跳过不能算通过。云端的 Web、源码解析或
 SQLite 探针不能替代原生 GRDB、Foundation 文件替换、SwiftUI 焦点或 iPhone 实机结果。
+收尾两项另记执行入口、合成批次和请求标识、HTTP 回执状态、目录读回摘要、写入或版本差量以及对应证据；未运行注明阻塞。
 不把真实照片、文件名、书签、凭据或逐项真实路径写进证据。
