@@ -2181,6 +2181,69 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         XCTAssertEqual(commands.lastClusterReviewDisposition, .ignored)
     }
 
+    func testSourceMaintenanceWithUnwritableResponseDoesNotRunAgainAfterRestart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ledger = directory.appendingPathComponent("idempotency.json")
+        let backup = directory.appendingPathComponent("reserved.json")
+        let sourceID = UUID()
+        let request = RemoteLibrarySlimmingSourceMaintenanceRequest(
+            operationID: UUID(), action: .refreshCatalog, mediaKind: .image, sourceIDs: [sourceID]
+        )
+        let commands = RemoteLibrarySlimmingCommandPortStub(
+            setup: .init(
+                mediaKind: .image,
+                sources: [],
+                thresholds: .factory,
+                factoryThresholds: .factory,
+                sourceSimilarityIndexAvailable: false,
+                sourceSimilarityIndexStatuses: [:]
+            ),
+            receipt: .init(operationID: UUID(), jobID: UUID(), acceptedAtMs: 0, memberCount: 0),
+            onMaintain: {
+                // Keep the committed reservation, then obstruct just the response write.
+                try FileManager.default.moveItem(at: ledger, to: backup)
+                try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: false)
+            }
+        )
+        func make() -> RemoteCatalogFacade {
+            RemoteCatalogFacade(
+                catalog: RemoteCatalogServingStub(), review: EmptyPersonalizationReviewPort(),
+                librarySlimmingCommands: commands, idempotency: .init(storageURL: ledger),
+                hostAppVersion: "test", listenPort: 8787
+            )
+        }
+        func assertUnconfirmed(_ facade: RemoteCatalogFacade, request: RemoteLibrarySlimmingSourceMaintenanceRequest) async throws {
+            do {
+                _ = try await facade.maintainLibrarySlimmingSources(request)
+                XCTFail("expected uncertain outcome, not a confirmed response")
+            } catch let error as RemoteAPIError {
+                XCTAssertEqual(error.code, .conflict)
+                XCTAssertTrue(error.message.contains("来源维护结果未确认"))
+            }
+            XCTAssertEqual(commands.sourceMaintenanceCount, 1)
+        }
+
+        let first = make()
+        try await assertUnconfirmed(first, request: request)
+        try FileManager.default.removeItem(at: ledger)
+        try FileManager.default.moveItem(at: backup, to: ledger)
+        let reopened = make()
+        try await assertUnconfirmed(reopened, request: request)
+
+        let differentPayload = RemoteLibrarySlimmingSourceMaintenanceRequest(
+            operationID: request.operationID, action: .refreshCatalog, mediaKind: .image, sourceIDs: [UUID()]
+        )
+        do {
+            _ = try await reopened.maintainLibrarySlimmingSources(differentPayload)
+            XCTFail("pending operation ID was accepted with a different payload")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+            XCTAssertTrue(error.message.contains("操作 ID 已用于其他"))
+        }
+        XCTAssertEqual(commands.sourceMaintenanceCount, 1)
+    }
+
     func testLibrarySlimmingSetupLaunchActionsAndThresholdsAreMappedIdempotently() async throws {
         let sourceID = UUID(uuidString: "51000000-0000-0000-0000-000000000001")!
         let operationID = UUID(uuidString: "52000000-0000-0000-0000-000000000002")!
@@ -5232,6 +5295,7 @@ private final class RemoteLibrarySlimmingCommandPortStub:
     private let storedRemovalSnapshot: LibrarySlimmingRemovalCommandSnapshot?
     private let storedRemovalReceipt: LibrarySlimmingRemovalCommandRequestSnapshot?
     private let storedHiddenAssetIDs: Set<UUID>
+    private let onMaintain: (@Sendable () throws -> Void)?
     private var storedLaunchCount = 0
     private var storedThresholdUpdateCount = 0
     private var storedSourceMaintenanceCount = 0
@@ -5273,7 +5337,8 @@ private final class RemoteLibrarySlimmingCommandPortStub:
         recycleReceipt: LibrarySlimmingRecycleCommandRequestSnapshot? = nil,
         removalSnapshot: LibrarySlimmingRemovalCommandSnapshot? = nil,
         removalReceipt: LibrarySlimmingRemovalCommandRequestSnapshot? = nil,
-        hiddenAssetIDs: Set<UUID> = []
+        hiddenAssetIDs: Set<UUID> = [],
+        onMaintain: (@Sendable () throws -> Void)? = nil
     ) {
         storedSetup = setup
         storedReceipt = receipt
@@ -5282,6 +5347,7 @@ private final class RemoteLibrarySlimmingCommandPortStub:
         storedRemovalSnapshot = removalSnapshot
         storedRemovalReceipt = removalReceipt
         storedHiddenAssetIDs = hiddenAssetIDs
+        self.onMaintain = onMaintain
     }
 
     func setup(mediaKind: MediaKind) async throws -> LibrarySlimmingCommandSetupSnapshot {
@@ -5296,6 +5362,7 @@ private final class RemoteLibrarySlimmingCommandPortStub:
             storedSourceMaintenanceCount += 1
             storedLastSourceMaintenance = command
         }
+        try onMaintain?()
         return storedSetup
     }
 

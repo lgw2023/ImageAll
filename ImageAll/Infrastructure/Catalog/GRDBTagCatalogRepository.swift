@@ -719,6 +719,11 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
                 try validateAssetsExist(db, assetIDs: uniqueAssetIDs)
 
                 let priorStates = try fetchPriorStates(db, tagID: tagID, assetIDs: uniqueAssetIDs)
+                // DELETE has no trigger when the decision was already absent. An
+                // explicit clear still supersedes an older undo for this pair.
+                try advanceClearedDecisionRevisions(
+                    db, tagID: tagID, assetIDs: priorStates.filter { $0.priorState == .unknown }.map(\.assetID)
+                )
                 for chunk in uniqueAssetIDs.chunked(size: CatalogQuerySQLHelpers.sqliteBindChunkSize) {
                     let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
                     var arguments = StatementArguments()
@@ -739,7 +744,9 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
                     assetIDs: uniqueAssetIDs,
                     nowMs: timestampMs
                 )
-                return TagMutationResult(priorStates: priorStates)
+                return TagMutationResult(priorStates: try versionedPriorStates(
+                    db, tagID: tagID, priorStates: priorStates
+                ))
             }
         }
     }
@@ -818,7 +825,7 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
                     tagID: tag.id,
                     displayName: tag.displayName,
                     normalizedName: tag.normalizedName,
-                    priorStates: priorStates
+                    priorStates: try versionedPriorStates(db, tagID: tag.id, priorStates: priorStates)
                 )
             }
         }
@@ -846,12 +853,29 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
             throw CatalogQueryError.selectionTooLarge
         }
 
-        let tagState = try fetchTagState(db, tagID: snapshot.tagID)
-        guard tagState == .active else {
-            throw CatalogQueryError.archivedTag
+        let verifiesRevision = snapshot.priorStates.contains { $0.expectedRevision != nil }
+        do {
+            guard try fetchTagState(db, tagID: snapshot.tagID) == .active else {
+                throw CatalogQueryError.archivedTag
+            }
+            try validateAssetsExist(db, assetIDs: uniqueAssetIDs)
+        } catch let error as CatalogQueryError
+            where verifiesRevision && (error == .notFound || error == .archivedTag) {
+            throw CatalogQueryError.tagUndoConflict
         }
-        try validateAssetsExist(db, assetIDs: uniqueAssetIDs)
+        if verifiesRevision {
+            guard snapshot.isVersioned, uniqueAssetIDs.count == assetIDs.count else {
+                throw CatalogQueryError.tagUndoConflict
+            }
+            let current = try decisionRevisions(db, tagID: snapshot.tagID, assetIDs: uniqueAssetIDs)
+            guard snapshot.priorStates.allSatisfy({ prior in
+                prior.expectedRevision == current[prior.assetID]
+            }) else {
+                throw CatalogQueryError.tagUndoConflict
+            }
+        }
 
+        // Validate the entire batch before changing any decision or derived location.
         for chunk in snapshot.priorStates.chunked(size: CatalogQuerySQLHelpers.sqliteBindChunkSize) {
             for prior in chunk {
                 switch prior.priorState {
@@ -866,6 +890,9 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
                             CatalogQuerySQLHelpers.lowercaseUUID(snapshot.tagID),
                         ]
                     )
+                    if verifiesRevision, db.changesCount == 0 {
+                        try advanceClearedDecisionRevisions(db, tagID: snapshot.tagID, assetIDs: [prior.assetID])
+                    }
                 case .accepted, .rejected:
                     let decision = prior.priorState == .accepted ? "accepted" : "rejected"
                     try db.execute(
@@ -939,7 +966,64 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
             assetIDs: uniqueAssetIDs,
             nowMs: timestampMs
         )
-        return TagMutationResult(priorStates: priorStates)
+        return TagMutationResult(priorStates: try versionedPriorStates(
+            db, tagID: tagID, priorStates: priorStates
+        ))
+    }
+
+    private func versionedPriorStates(
+        _ db: Database, tagID: UUID, priorStates: [TagMutationPriorState]
+    ) throws -> [TagMutationPriorState] {
+        let revisions = try decisionRevisions(db, tagID: tagID, assetIDs: priorStates.map(\.assetID))
+        // Each tracked command either writes a decision, deletes one (leaving its
+        // revision), or explicitly advances the revision for an already-empty pair.
+        return try priorStates.map { prior in
+            guard let revision = revisions[prior.assetID] else {
+                throw CatalogQueryError.persistenceFailure
+            }
+            return TagMutationPriorState(
+                assetID: prior.assetID, priorState: prior.priorState, expectedRevision: revision
+            )
+        }
+    }
+
+    private func decisionRevisions(
+        _ db: Database, tagID: UUID, assetIDs: [UUID]
+    ) throws -> [UUID: Int64] {
+        var revisions: [UUID: Int64] = [:]
+        for chunk in assetIDs.chunked(size: CatalogQuerySQLHelpers.sqliteBindChunkSize) {
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let arguments = StatementArguments(
+                [CatalogQuerySQLHelpers.lowercaseUUID(tagID)] + chunk.map(CatalogQuerySQLHelpers.lowercaseUUID)
+            )
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT asset_id, revision FROM asset_tag_decision_revision
+                WHERE tag_id = ? AND asset_id IN (\(placeholders))
+                """, arguments: arguments)
+            for row in rows {
+                guard let assetID = UUID(uuidString: row["asset_id"]) else {
+                    throw CatalogQueryError.persistenceFailure
+                }
+                revisions[assetID] = row["revision"]
+            }
+        }
+        return revisions
+    }
+
+    private func advanceClearedDecisionRevisions(
+        _ db: Database, tagID: UUID, assetIDs: [UUID]
+    ) throws {
+        for chunk in assetIDs.chunked(size: CatalogQuerySQLHelpers.sqliteBindChunkSize) {
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let arguments = StatementArguments(
+                [CatalogQuerySQLHelpers.lowercaseUUID(tagID)] + chunk.map(CatalogQuerySQLHelpers.lowercaseUUID)
+            )
+            try db.execute(sql: """
+                INSERT INTO asset_tag_decision_revision (asset_id, tag_id, revision)
+                SELECT id, ?, 1 FROM asset WHERE id IN (\(placeholders))
+                ON CONFLICT(asset_id, tag_id) DO UPDATE SET revision = revision + 1
+                """, arguments: arguments)
+        }
     }
 
     private func writeDecisionChunks(
@@ -1754,11 +1838,15 @@ struct ContextualTagFeedService: ContextualTagFeedPort, Sendable {
                 }
             }
 
-            try GRDBTagCatalogRepository(database: database).restorePriorStates(
-                in: db,
-                snapshot: undo.snapshot,
-                timestampMs: timestampMs
-            )
+            do {
+                try GRDBTagCatalogRepository(database: database).restorePriorStates(
+                    in: db,
+                    snapshot: undo.snapshot,
+                    timestampMs: timestampMs
+                )
+            } catch CatalogQueryError.tagUndoConflict {
+                throw ContextualTagFeedError.feedChanged
+            }
             try db.execute(
                 sql: """
                 UPDATE contextual_tag_feed

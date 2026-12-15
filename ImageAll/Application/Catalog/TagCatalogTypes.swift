@@ -158,6 +158,14 @@ struct TagSelectionAggregate: Sendable, Equatable {
 struct TagMutationPriorState: Sendable, Equatable {
     let assetID: UUID
     let priorState: TagDecisionQueryState
+    /// Revision observed in the same transaction after the original command.
+    let expectedRevision: Int64?
+
+    init(assetID: UUID, priorState: TagDecisionQueryState, expectedRevision: Int64? = nil) {
+        self.assetID = assetID
+        self.priorState = priorState
+        self.expectedRevision = expectedRevision
+    }
 }
 
 struct TagMutationResult: Sendable, Equatable {
@@ -178,4 +186,8 @@ struct TagCreateAndApplyResult: Sendable, Equatable {
 struct TagMutationPriorStateSnapshot: Sendable, Equatable {
     let tagID: UUID
     let priorStates: [TagMutationPriorState]
+
+    var isVersioned: Bool {
+        !priorStates.isEmpty && priorStates.allSatisfy { $0.expectedRevision != nil }
+    }
 }

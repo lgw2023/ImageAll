@@ -592,6 +592,81 @@ final class TagCatalogTransactionTests: XCTestCase {
         XCTAssertTrue(cleared.priorStates.contains { $0.priorState == .accepted || $0.priorState == .rejected })
     }
 
+    func testVersionedUndoPreservesNewDecisionAcrossWritersAndRefusesEntireBatch() throws {
+        let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+        let otherWriter = GRDBTagCatalogRepository(database: fixture.database)
+        let tagID = fixture.ids.tagWork
+        let ids = [fixture.ids.assetOldest, fixture.ids.assetNoTime]
+        let now = DatabaseTestSupport.timestampMs
+        let accepted = try fixture.tags.batchAccept(tagID: tagID, assetIDs: ids, timestampMs: now)
+        let undo = TagMutationPriorStateSnapshot(tagID: tagID, priorStates: accepted.priorStates)
+        XCTAssertTrue(undo.isVersioned)
+
+        // A concurrent client changes just one item. No item may be restored.
+        _ = try otherWriter.batchReject(tagID: tagID, assetIDs: [ids[1]], timestampMs: now)
+        XCTAssertThrowsError(try fixture.tags.restorePriorStates(undo, timestampMs: now)) { error in
+            XCTAssertEqual(error as? CatalogQueryError, .tagUndoConflict)
+        }
+        let decision = try CatalogQueryTestSupport.decisionStates(
+            database: fixture.database, tagID: tagID, assetIDs: ids
+        )
+        XCTAssertEqual(decision[ids[0]], .accepted)
+        XCTAssertEqual(decision[ids[1]], .rejected)
+
+        // Change it back in the same millisecond. Matching value/time is not
+        // enough; the intervening revision still invalidates the whole undo.
+        _ = try otherWriter.batchAccept(tagID: tagID, assetIDs: [ids[1]], timestampMs: now)
+        XCTAssertThrowsError(try fixture.tags.restorePriorStates(undo, timestampMs: now)) { error in
+            XCTAssertEqual(error as? CatalogQueryError, .tagUndoConflict)
+        }
+        XCTAssertEqual(try CatalogQueryTestSupport.decisionStates(
+            database: fixture.database, tagID: tagID, assetIDs: ids
+        ), [ids[0]: .accepted, ids[1]: .accepted])
+    }
+
+    func testVersionedUndoTreatsExplicitClearOfAlreadyUnknownAsNewerDecision() throws {
+        let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+        let tagID = fixture.ids.tagWork
+        let assetID = fixture.ids.assetOldest
+        let now = DatabaseTestSupport.timestampMs
+        _ = try fixture.tags.batchAccept(tagID: tagID, assetIDs: [assetID], timestampMs: now)
+        let clear = try fixture.tags.batchClear(tagID: tagID, assetIDs: [assetID], timestampMs: now)
+        let repeatedClear = try fixture.tags.batchClear(tagID: tagID, assetIDs: [assetID], timestampMs: now)
+
+        let before = try XCTUnwrap(clear.priorStates.first?.expectedRevision)
+        XCTAssertEqual(repeatedClear.priorStates.first?.expectedRevision, before + 1)
+        let oldUndo = TagMutationPriorStateSnapshot(tagID: tagID, priorStates: clear.priorStates)
+        XCTAssertThrowsError(try fixture.tags.restorePriorStates(oldUndo, timestampMs: now)) { error in
+            XCTAssertEqual(error as? CatalogQueryError, .tagUndoConflict)
+        }
+        let current = TagMutationPriorStateSnapshot(tagID: tagID, priorStates: repeatedClear.priorStates)
+        try fixture.tags.restorePriorStates(current, timestampMs: now)
+        XCTAssertEqual(try CatalogQueryTestSupport.decisionStates(
+            database: fixture.database, tagID: tagID, assetIDs: [assetID]
+        )[assetID], .unknown)
+        XCTAssertThrowsError(try fixture.tags.restorePriorStates(current, timestampMs: now)) { error in
+            XCTAssertEqual(error as? CatalogQueryError, .tagUndoConflict)
+        }
+    }
+
+    func testVersionedUndoAllowsUnrelatedEditsAndRestoresOriginalDecision() throws {
+        let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+        let tagID = fixture.ids.tagWork
+        let assetID = fixture.ids.assetOldest
+        let unrelatedID = fixture.ids.assetNoTime
+        let now = DatabaseTestSupport.timestampMs
+        _ = try fixture.tags.batchReject(tagID: tagID, assetIDs: [assetID], timestampMs: now)
+        let accepted = try fixture.tags.batchAccept(tagID: tagID, assetIDs: [assetID], timestampMs: now)
+        _ = try fixture.tags.batchAccept(tagID: tagID, assetIDs: [unrelatedID], timestampMs: now)
+        try fixture.tags.restorePriorStates(
+            TagMutationPriorStateSnapshot(tagID: tagID, priorStates: accepted.priorStates),
+            timestampMs: now
+        )
+        XCTAssertEqual(try CatalogQueryTestSupport.decisionStates(
+            database: fixture.database, tagID: tagID, assetIDs: [assetID, unrelatedID]
+        ), [assetID: .rejected, unrelatedID: .accepted])
+    }
+
     func testBatchMissingAssetFailsWholeOperationWithoutWrites() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         let missing = UUID()

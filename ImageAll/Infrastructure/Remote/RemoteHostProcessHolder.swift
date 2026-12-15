@@ -364,6 +364,11 @@ enum RemoteHostProcessHolder {
         private var configurationGeneration = 0
         private var isApplyingRuntimeConfiguration = false
         private var deviceRevocation: Task<RemotePairingStore.RevocationResult, Error>?
+        // Commands accepted by an old listener may finish during reconfiguration.
+        // Both listener generations share one writer for the receipt ledger.
+        private lazy var idempotency = RemoteIdempotencyStore(
+            storageURL: RemoteHostProcessHolder.remoteHostDirectory().appendingPathComponent("idempotency.json")
+        )
 
         func attach(_ attachment: Attachment, enabled: Bool) async {
             self.attachment = attachment
@@ -401,7 +406,8 @@ enum RemoteHostProcessHolder {
 
             do {
                 let runtime = try RemoteHostProcessHolder.makeRuntime(
-                    attachment: attachment, retainedSyncStore: localLibrarySyncStore
+                    attachment: attachment, retainedSyncStore: localLibrarySyncStore,
+                    idempotency: idempotency
                 )
                 server = runtime.server
                 localLibrarySyncStore = runtime.localLibrarySyncStore
@@ -872,7 +878,9 @@ enum RemoteHostProcessHolder {
     // MARK: - Internals
 
     private static func makeRuntime(
-        attachment: Attachment, retainedSyncStore: RemoteLocalLibrarySyncStore?
+        attachment: Attachment,
+        retainedSyncStore: RemoteLocalLibrarySyncStore?,
+        idempotency: RemoteIdempotencyStore
     ) throws -> Runtime {
         let defaults = UserDefaults.standard
         let identity = RemoteHostIdentity.loadOrCreate(defaults: defaults)
@@ -927,9 +935,6 @@ enum RemoteHostProcessHolder {
             }
         }
         let accessAccountStore = makeAccessAccountStore()
-        let idempotency = RemoteIdempotencyStore(
-            storageURL: remoteHostDirectory().appendingPathComponent("idempotency.json")
-        )
         let eventBroker = RemoteEventBroker()
         let facade = RemoteCatalogFacade(
             catalog: attachment.catalog,

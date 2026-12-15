@@ -138,6 +138,7 @@ enum LibraryWorkspaceNotice: Equatable, Sendable {
     case duplicateTagGroup
     case systemTagGroupProtected
     case tagMutationFailed
+    case tagUndoConflict
     case tagSelectionRefreshFailed
     case sourceActionFailed
     case assetAbsolutePathsCopied(copiedCount: Int, unavailableCount: Int)

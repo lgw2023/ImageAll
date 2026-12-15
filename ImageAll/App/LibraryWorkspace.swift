@@ -9652,8 +9652,12 @@ final class LibraryWorkspaceModel: ObservableObject {
         do {
             notice = nil
             try await Self.offMain { try service.restoreTagMutation(undo.snapshot) }
-            restoreGridDecision(undo)
-            lastTagMutation = nil
+            if lastTagMutation?.snapshot == undo.snapshot {
+                restoreGridDecision(undo)
+                lastTagMutation = nil
+            } else {
+                await reloadLoadedAssetWindow()
+            }
             await enqueueAutomaticPersonalModelRebuildIfReady()
             if mutationAffectsCurrentFilter(tagID: undo.snapshot.tagID) {
                 await reloadLoadedAssetWindow()
@@ -9662,6 +9666,12 @@ final class LibraryWorkspaceModel: ObservableObject {
             if currentContextualTagFeed != nil {
                 await refreshContextualTagFeedInspector()
             }
+        } catch CatalogQueryError.tagUndoConflict {
+            if lastTagMutation?.snapshot == undo.snapshot { lastTagMutation = nil }
+            await reloadLoadedAssetWindow()
+            await refreshReviewState()
+            await refreshInspector()
+            notice = .tagUndoConflict
         } catch {
             notice = .tagMutationFailed
             return
@@ -12854,6 +12864,12 @@ extension LibraryWorkspaceModel {
             await enqueueAutomaticPersonalModelRebuildIfReady()
             await refreshReviewState(reloadActiveQueue: false)
             await refreshInspector()
+        } catch CatalogQueryError.tagUndoConflict {
+            if lastReviewMutation?.snapshot == undo.snapshot { lastReviewMutation = nil }
+            await refreshReviewState()
+            await refreshInspector()
+            reviewFeedback = "相关决定已更改，没有撤销任何一项。"
+            notice = .tagUndoConflict
         } catch {
             reviewFeedback = lastReviewMutation == nil
                 ? "人工决定已撤销，建议恢复读取失败，请刷新重试。"
@@ -17844,6 +17860,7 @@ struct LibraryWorkspaceView: View {
         case .duplicateTagGroup: "已有同名分组。"
         case .systemTagGroupProtected: "系统默认分组不可删除。"
         case .tagMutationFailed: "标签操作未保存，请重试。"
+        case .tagUndoConflict: "相关标签决定已经变化，已保留当前决定；没有撤销任何一项。"
         case .tagSelectionRefreshFailed: "标签已保存，但当前选择刷新失败；请重新选择照片后继续。"
         case .sourceActionFailed: "来源操作未完成。原照片没有被修改，请重试。"
         case let .assetAbsolutePathsCopied(copiedCount, unavailableCount):

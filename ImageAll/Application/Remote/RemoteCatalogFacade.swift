@@ -1271,6 +1271,10 @@ actor RemoteCatalogFacade {
             throw RemoteAPIError(code: .notFound, message: "图库瘦身来源维护当前不可用")
         }
         let sourceIDs = Array(Set(request.sourceIDs)).sorted(by: Self.uuidLessThan)
+        guard !sourceIDs.isEmpty,
+              request.action != .initializeSimilarityIndex || sourceIDs.count == 1 else {
+            throw RemoteAPIError(code: .badRequest, message: "图库瘦身分析范围无效")
+        }
         let key = RemoteIdempotencyStore.MutationKey(
             kind: "librarySlimmingSourceMaintenance",
             subject: [request.mediaKind.rawValue, sourceIDs.map(\.uuidString).joined(separator: ",")]
@@ -1279,41 +1283,42 @@ actor RemoteCatalogFacade {
             action: request.action.rawValue
         )
         do {
-            if let prior: RemoteLibrarySlimmingSourceMaintenanceResponse = try await idempotency.replay(
+            let (response, replayed) = try await idempotency.performWithDurableReceipt(
                 operationID: request.operationID,
                 key: key
             ) {
+                let setup = try await librarySlimmingCommands.maintainSources(
+                    LibrarySlimmingSourceMaintenanceCommand(
+                        action: request.action == .refreshCatalog
+                            ? .refreshCatalog : .initializeSimilarityIndex,
+                        mediaKind: Self.mapMediaKind(request.mediaKind),
+                        sourceIDs: sourceIDs
+                    )
+                )
                 return RemoteLibrarySlimmingSourceMaintenanceResponse(
-                    operationID: prior.operationID,
-                    action: prior.action,
-                    mediaKind: prior.mediaKind,
-                    sourceIDs: prior.sourceIDs,
-                    setup: prior.setup,
-                    replayed: true
+                    operationID: request.operationID,
+                    action: request.action,
+                    mediaKind: request.mediaKind,
+                    sourceIDs: sourceIDs,
+                    setup: Self.mapLibrarySlimmingSetup(setup, mediaKind: request.mediaKind),
+                    replayed: false
                 )
             }
-            let setup = try await librarySlimmingCommands.maintainSources(
-                LibrarySlimmingSourceMaintenanceCommand(
-                    action: request.action == .refreshCatalog
-                        ? .refreshCatalog : .initializeSimilarityIndex,
-                    mediaKind: Self.mapMediaKind(request.mediaKind),
-                    sourceIDs: sourceIDs
-                )
+            return RemoteLibrarySlimmingSourceMaintenanceResponse(
+                operationID: response.operationID,
+                action: response.action,
+                mediaKind: response.mediaKind,
+                sourceIDs: response.sourceIDs,
+                setup: response.setup,
+                replayed: replayed
             )
-            let response = RemoteLibrarySlimmingSourceMaintenanceResponse(
-                operationID: request.operationID,
-                action: request.action,
-                mediaKind: request.mediaKind,
-                sourceIDs: sourceIDs,
-                setup: Self.mapLibrarySlimmingSetup(setup, mediaKind: request.mediaKind),
-                replayed: false
+        } catch RemoteIdempotencyStore.DurableReceiptError.unavailable {
+            throw RemoteAPIError(code: .internalError, message: "无法保存来源维护请求，本次未执行。")
+        } catch RemoteIdempotencyStore.DurableReceiptError.outcomeUnknown {
+            throw RemoteAPIError(
+                code: .conflict,
+                message: "来源维护结果未确认。请先在 Mac 查看来源或任务状态，不要重复发起。"
             )
-            try await idempotency.record(
-                operationID: request.operationID,
-                key: key,
-                response: response
-            )
-            return response
         } catch {
             throw Self.mapLibrarySlimmingCommandError(error)
         }
@@ -2326,6 +2331,11 @@ actor RemoteCatalogFacade {
                 restoredAssetCount: restoredAssetCount,
                 replayed: replayed
             )
+        } catch CatalogQueryError.tagUndoConflict {
+            throw RemoteAPIError(
+                code: .conflict,
+                message: "这批标签已被其他操作更改，没有撤销任何一项。请刷新后查看当前决定。"
+            )
         } catch is RemoteIdempotencyStore.IdempotencyError {
             throw RemoteAPIError(code: .conflict, message: "operationID was already used for a different mutation")
         }
@@ -2360,6 +2370,11 @@ actor RemoteCatalogFacade {
                 operationID: request.operationID,
                 restoredAssetCount: restoredAssetCount,
                 replayed: replayed
+            )
+        } catch CatalogQueryError.tagUndoConflict {
+            throw RemoteAPIError(
+                code: .conflict,
+                message: "这批标签已被其他操作更改，没有撤销任何一项。请刷新后查看当前决定。"
             )
         } catch is RemoteIdempotencyStore.IdempotencyError {
             throw RemoteAPIError(

@@ -3546,6 +3546,8 @@ struct ProductionLibraryWorkspaceService:
     }
 
     func restoreTagMutation(_ snapshot: TagMutationPriorStateSnapshot) throws {
+        // A UI or remote undo must always carry the original write revisions.
+        guard snapshot.isVersioned else { throw CatalogQueryError.tagUndoConflict }
         try tags.restorePriorStates(snapshot, timestampMs: clock.nowMs)
     }
 
