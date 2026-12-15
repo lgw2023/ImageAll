@@ -5,7 +5,9 @@ import { APIError } from '@/api/errors';
 import {
   freezeGalleryTagDecision,
   galleryTagDecisionScopeKey,
+  galleryTagReceiptFeedback,
   isGalleryTagDecisionRetryable,
+  nextGalleryTagUndoID,
 } from './galleryTagSubmission';
 
 describe('gallery tag decision retry', () => {
@@ -51,5 +53,55 @@ describe('gallery tag decision retry', () => {
   it('does not retry cancellation or a Host error explicitly marked terminal', () => {
     expect(isGalleryTagDecisionRetryable(new DOMException('cancelled', 'AbortError'))).toBe(false);
     expect(isGalleryTagDecisionRetryable(new APIError(500, 'terminal'))).toBe(false);
+  });
+});
+
+describe('gallery tag receipts', () => {
+  const request = { operationID: 'operation-A', assetIDs: ['one', 'ONE', 'two'] };
+  const complete = {
+    operationID: 'OPERATION-A',
+    appliedAssetCount: 2,
+    replayed: false,
+    undoID: 'undo-A',
+  };
+
+  it('recognizes a full receipt for the unique asset IDs and accepts the fresh undo token', () => {
+    const feedback = galleryTagReceiptFeedback(complete, request);
+    expect(feedback.complete).toBe(true);
+    expect(feedback.message).toBe('已更新 2 项标签决定。');
+    expect(nextGalleryTagUndoID('older', feedback, true)).toBe('undo-A');
+  });
+
+  it('reports a short count as not fully confirmed but preserves the reported undo for its effects', () => {
+    const feedback = galleryTagReceiptFeedback({ ...complete, appliedAssetCount: 1 }, request);
+    expect(feedback.complete).toBe(false);
+    expect(feedback.message).toContain('仅确认处理 1/2 项');
+    expect(nextGalleryTagUndoID('older', feedback, true)).toBe('undo-A');
+  });
+
+  it.each([
+    { ...complete, appliedAssetCount: 0 },
+    { ...complete, appliedAssetCount: 3 },
+    { ...complete, operationID: 'different' },
+  ])(
+    'does not report a success or replace undo for an empty or inconsistent receipt',
+    (response) => {
+      const feedback = galleryTagReceiptFeedback(response, request);
+      expect(feedback.complete).toBe(false);
+      expect(feedback.message).not.toContain('已更新');
+      expect(feedback.message).toContain('重新读取');
+      expect(nextGalleryTagUndoID('existing', feedback, true)).toBe('existing');
+    },
+  );
+
+  it('never lets a replay erase or replace an existing undo token', () => {
+    for (const undoID of [null, 'undo-A']) {
+      const feedback = galleryTagReceiptFeedback({ ...complete, replayed: true, undoID }, request);
+      expect(feedback.message).toContain('先前处理');
+      expect(nextGalleryTagUndoID('undo-B', feedback, true)).toBe('undo-B');
+    }
+    const feedback = galleryTagReceiptFeedback({ ...complete, replayed: true }, request);
+    expect(nextGalleryTagUndoID(null, feedback, true)).toBe('undo-A');
+    expect(nextGalleryTagUndoID(null, feedback, false)).toBeNull();
   });
 });

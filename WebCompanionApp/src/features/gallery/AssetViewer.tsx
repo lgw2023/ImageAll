@@ -38,6 +38,8 @@ import { AssetDeletionDialog } from './AssetDeletionDialog';
 import { InlineTagCreateForm } from './InlineTagCreateForm';
 import { resolveAssetViewerShortcut } from './assetViewerShortcuts';
 import { useLocalSuggestions } from './useLocalSuggestions';
+import { useViewerTagDecision } from './useViewerTagDecision';
+import type { FrozenGalleryTagDecision, GalleryTagDecisionResult } from './galleryTagSubmission';
 
 type AssetViewerProps = {
   assetID: string;
@@ -46,7 +48,7 @@ type AssetViewerProps = {
   onFavorite: (assetID: string, isFavorite: boolean) => Promise<void>;
   onCreateTag: (name: string, assetIDs: string[], operationID: string) => Promise<void>;
   onDelete: (assetID: string) => Promise<void>;
-  onTagDecision: (tagID: string, assetIDs: string[], action: TagDecisionAction) => Promise<boolean>;
+  onTagDecision: (request: FrozenGalleryTagDecision) => Promise<GalleryTagDecisionResult>;
   previousAsset: AssetSummary | null;
   nextAsset: AssetSummary | null;
   onNavigate: (assetID: string) => void;
@@ -186,6 +188,7 @@ export function AssetViewer({
     onCompleted: handleCloudPreviewCompleted,
   });
   const localSuggestions = useLocalSuggestions(assetID);
+  const viewerTagDecision = useViewerTagDecision({ assetID, disabled: mutationPending, submit: onTagDecision });
   const videoStandardCapability = useQuery({
     queryKey: ['library-suggestions', 'video'],
     enabled:
@@ -307,14 +310,15 @@ export function AssetViewer({
     }
   }
 
-  async function applyInspectorTagDecision(
+  function applyInspectorTagDecision(
     tagID: string,
     action: TagDecisionAction,
     target: InspectorTagFocusTarget,
   ) {
-    setTagFocusRequest({ tagID, target, expectedDecision: decisionAfterAction[action] });
-    const applied = await onTagDecision(tagID, [assetID], action);
-    if (!applied) setTagFocusRequest(null);
+    setTagFocusRequest(null);
+    return viewerTagDecision.apply(tagID, action, () => {
+      setTagFocusRequest({ tagID, target, expectedDecision: decisionAfterAction[action] });
+    });
   }
 
   function moveTagGroupFocus(groupID: string, event: React.KeyboardEvent<HTMLButtonElement>) {
@@ -676,7 +680,7 @@ export function AssetViewer({
                             data-suggestion-index={index}
                             disabled={mutationPending || connection.phase !== 'online'}
                             onClick={() =>
-                              void onTagDecision(suggestion.tagID, [detail.data.assetID], 'accept')
+                              void viewerTagDecision.apply(suggestion.tagID, 'accept')
                             }
                             type="button"
                           >
@@ -689,7 +693,7 @@ export function AssetViewer({
                             data-suggestion-index={index}
                             disabled={mutationPending || connection.phase !== 'online'}
                             onClick={() =>
-                              void onTagDecision(suggestion.tagID, [detail.data.assetID], 'reject')
+                              void viewerTagDecision.apply(suggestion.tagID, 'reject')
                             }
                             type="button"
                           >
@@ -786,12 +790,9 @@ export function AssetViewer({
                                 className="button"
                                 disabled={mutationPending || connection.phase !== 'online'}
                                 onClick={() => {
-                                  void onTagDecision(
-                                    suggestion.tagID ?? '',
-                                    [detail.data.assetID],
-                                    'accept',
-                                  ).then((applied) => {
-                                    if (applied) localSuggestions.dismiss(suggestion.id);
+                                  if (!suggestion.tagID) return;
+                                  void viewerTagDecision.apply(suggestion.tagID, 'accept', () => {
+                                    localSuggestions.dismiss(suggestion.id);
                                   });
                                 }}
                                 type="button"
@@ -803,12 +804,9 @@ export function AssetViewer({
                                 className="button"
                                 disabled={mutationPending || connection.phase !== 'online'}
                                 onClick={() => {
-                                  void onTagDecision(
-                                    suggestion.tagID ?? '',
-                                    [detail.data.assetID],
-                                    'reject',
-                                  ).then((applied) => {
-                                    if (applied) localSuggestions.dismiss(suggestion.id);
+                                  if (!suggestion.tagID) return;
+                                  void viewerTagDecision.apply(suggestion.tagID, 'reject', () => {
+                                    localSuggestions.dismiss(suggestion.id);
                                   });
                                 }}
                                 type="button"
@@ -952,6 +950,21 @@ export function AssetViewer({
                   })}
                 </div>
               </section>
+              {viewerTagDecision.feedback ? (
+                <div className="viewer-local-message">
+                  <p role="status">{viewerTagDecision.feedback.message}</p>
+                  {viewerTagDecision.feedback.retry ? (
+                    <button
+                      className="button"
+                      disabled={mutationPending || connection.phase !== 'online'}
+                      onClick={() => void viewerTagDecision.retry()}
+                      type="button"
+                    >
+                      重试本图标签决定
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
               <p aria-live="polite" className="viewer-local-message">
                 {localMessage}
               </p>

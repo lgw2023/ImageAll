@@ -1,7 +1,7 @@
 'use strict';
 
 const CACHE_PREFIX = 'imageall-web-v2-shell-';
-const CACHE_NAME = `${CACHE_PREFIX}b1c7f530ce8ae4fe`;
+const CACHE_NAME = `${CACHE_PREFIX}125f552f10c99a5e`;
 async function requestMediaAuthorization(clientId) {
   const client = clientId ? await self.clients.get(clientId) : null;
   if (!client) return null;

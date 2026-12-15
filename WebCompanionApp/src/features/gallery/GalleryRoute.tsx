@@ -5,7 +5,7 @@ import {
   requiresVideoQuery,
 } from '@/api/contracts/videoQuery';
 import { resolvedMediaKind } from '@/api/contracts/mediaKind';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import {
   useInfiniteQuery,
@@ -52,7 +52,9 @@ import { GalleryToolbar, type GalleryFilters } from './GalleryToolbar';
 import { GallerySelectionInspector } from './GallerySelectionInspector';
 import {
   galleryTagDecisionScopeKey,
+  galleryTagReceiptFeedback,
   isGalleryTagDecisionRetryable,
+  nextGalleryTagUndoID,
   type FrozenGalleryTagDecision,
   type GalleryTagDecisionResult,
 } from './galleryTagSubmission';
@@ -476,21 +478,44 @@ export function GalleryRoute() {
     },
   });
 
+  const tagFeedbackScope = useMemo(
+    () => ({
+      historyKey: location.key,
+      assetId,
+      selectionSignature,
+      selectedIDs,
+      effectiveSelectedTagID,
+    }),
+    [location.key, assetId, selectionSignature, selectedIDs, effectiveSelectedTagID],
+  );
+  const activeTagFeedbackScope = useRef<typeof tagFeedbackScope | null>(null);
+  useLayoutEffect(() => {
+    activeTagFeedbackScope.current = tagFeedbackScope;
+    return () => {
+      activeTagFeedbackScope.current = null;
+    };
+  }, [tagFeedbackScope]);
+
   const tagMutation = useMutation({
-    mutationFn: ({
-      tagID,
-      assetIDs,
-      action,
-      operationID,
-    }: {
+    mutationFn: async (request: {
       tagID: string;
       assetIDs: string[];
       action: TagDecisionAction;
-      operationID?: string;
-    }) => applyTagDecision(tagID, assetIDs, action, operationID),
-    onSuccess: (response, variables) => {
-      setUndoID(response.undoID);
-      setStatusMessage(`已更新 ${String(response.appliedAssetCount)} 项标签决定。`);
+      operationID: string;
+      feedbackScope: typeof tagFeedbackScope;
+    }) => {
+      const { tagID, assetIDs, action, operationID } = request;
+      return galleryTagReceiptFeedback(
+        await applyTagDecision(tagID, assetIDs, action, operationID),
+        request,
+      );
+    },
+    onSuccess: (feedback, variables) => {
+      const isCurrentScope = activeTagFeedbackScope.current === variables.feedbackScope;
+      setUndoID((current) => nextGalleryTagUndoID(current, feedback, isCurrentScope));
+      if (feedback.complete && isCurrentScope) setStatusMessage(feedback.message);
+      // A receipt does not identify which rows changed (or their current decisions).
+      // Refresh even after an empty, suspect or out-of-scope receipt.
       void queryClient.invalidateQueries({ queryKey: ['assets'] });
       void queryClient.invalidateQueries({ queryKey: ['tag-selection'] });
       for (const id of variables.assetIDs) {
@@ -522,7 +547,13 @@ export function GalleryRoute() {
   });
 
   const undoFeedbackScope = useMemo(
-    () => ({ historyKey: location.key, assetId, selectionSignature, selectedIDs, effectiveSelectedTagID }),
+    () => ({
+      historyKey: location.key,
+      assetId,
+      selectionSignature,
+      selectedIDs,
+      effectiveSelectedTagID,
+    }),
     [location.key, assetId, selectionSignature, selectedIDs, effectiveSelectedTagID],
   );
   const undoMutation = useGalleryTagUndo({
@@ -776,13 +807,22 @@ export function GalleryRoute() {
   ): Promise<GalleryTagDecisionResult> {
     setStatusMessage('');
     try {
-      await tagMutation.mutateAsync({
+      const feedback = await tagMutation.mutateAsync({
         tagID,
         assetIDs,
         action,
-        ...(operationID ? { operationID } : {}),
+        operationID: operationID ?? crypto.randomUUID(),
+        feedbackScope: tagFeedbackScope,
       });
-      return { applied: true };
+      if (!feedback.complete) {
+        // Some rows may already be committed; surface the receipt but don't resubmit.
+        return { applied: false, message: feedback.message, retryable: false };
+      }
+      return {
+        applied: true,
+        freshlyConfirmed:
+          feedback.undoAction === 'replace' && activeTagFeedbackScope.current === tagFeedbackScope,
+      };
     } catch (error) {
       return {
         applied: false,
@@ -799,8 +839,9 @@ export function GalleryRoute() {
     operationID?: string,
   ) {
     const result = await submitGalleryTagDecision(tagID, assetIDs, action, operationID);
-    if (!result.applied) setStatusMessage(result.message);
-    return result.applied;
+    if (!result.applied && activeTagFeedbackScope.current === tagFeedbackScope)
+      setStatusMessage(result.message);
+    return result.applied && result.freshlyConfirmed === true;
   }
 
   async function createAndApplyTag(name: string, assetIDs: string[], operationID: string) {
@@ -1157,7 +1198,14 @@ export function GalleryRoute() {
           onDismissStatus={() => setStatusMessage('')}
           onFavorite={(id, isFavorite) => applyFavorite([id], isFavorite)}
           onNavigate={navigateViewer}
-          onTagDecision={applyDecision}
+          onTagDecision={(request) =>
+            submitGalleryTagDecision(
+              request.tagID,
+              [...request.assetIDs],
+              request.action,
+              request.operationID,
+            )
+          }
           onUndo={undoLastTagDecision}
           previousAsset={previousViewerAsset}
           statusMessage={statusMessage}

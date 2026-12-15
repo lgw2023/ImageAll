@@ -158,6 +158,66 @@ test('workspace inspector retries a failed tag decision with the same operation 
   expect(submitted[0]?.operationID).toBe(submitted[1]?.operationID);
 });
 
+test('gallery replay keeps the newer batch tag undo ticket', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'Uses the inspector and grid together');
+  await installSyntheticAuthenticatedHost(page);
+  const newerUndo = '67ae59af-fec4-4dc3-a384-b39d26edc37a';
+  const commands: { operationID: string; assetIDs: string[]; action: string }[] = [];
+  await page.route('**/v1/tag-decisions/batch', (route) => {
+    const request = route.request().postDataJSON() as (typeof commands)[number];
+    commands.push(request);
+    if (commands.length === 1) {
+      return route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        json: { message: '标签回执未收到' },
+      });
+    }
+    const replayed = request.operationID === commands[0]?.operationID;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      json: {
+        operationID: request.operationID,
+        appliedAssetCount: request.assetIDs.length,
+        replayed,
+        undoID: replayed ? null : newerUndo,
+      },
+    });
+  });
+  await page.goto('gallery');
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '选择 IMG_0002.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '显示检视器' }).click();
+  const inspector = page.getByRole('complementary', { name: '检视器' });
+  await inspector.getByRole('button', { name: /^标签 风景，/ }).click();
+  const retry = inspector.getByRole('button', { name: '重试标签决定' });
+  await expect(retry).toBeEnabled();
+
+  await page
+    .getByRole('region', { name: '批量选择操作' })
+    .getByRole('button', { name: '拒绝', exact: true })
+    .click();
+  await expect(page.getByRole('button', { name: '撤销', exact: true })).toBeVisible();
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  expect(commands).toHaveLength(3);
+  expect(commands[2]).toEqual(commands[0]);
+  expect(commands[1]?.operationID).not.toBe(commands[0]?.operationID);
+
+  const undoButton = page.getByRole('button', { name: '撤销', exact: true });
+  await expect(undoButton).toBeVisible();
+  await expect(
+    inspector.getByText('Mac 已确认先前处理 2 项标签决定（未重复提交）。'),
+  ).toBeVisible();
+
+  const undo = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === '/v1/tag-decisions/undo',
+  );
+  await undoButton.click();
+  expect((await undo).postDataJSON()).toMatchObject({ undoID: newerUndo });
+});
+
 test('workspace inspector expires a failed tag action when the selection changes', async ({
   page,
 }, testInfo) => {
@@ -468,7 +528,9 @@ test('single-photo inspector tag body supports Mac click, right-click, and keybo
     }),
   );
   await page.route('**/v1/tag-decisions/batch', (route) => {
-    const body = route.request().postDataJSON() as (typeof actions)[number];
+    const body = route.request().postDataJSON() as (typeof actions)[number] & {
+      operationID: string;
+    };
     actions.push(body);
     decisions.set(
       body.tagID,
@@ -478,7 +540,7 @@ test('single-photo inspector tag body supports Mac click, right-click, and keybo
       status: 200,
       contentType: 'application/json',
       json: {
-        operationID: '2cba0aa1-e0c3-4421-bb0f-4f7edab5c3b0',
+        operationID: body.operationID,
         appliedAssetCount: 1,
         replayed: false,
         undoID: '9de47499-1ca0-4cc2-84bc-a881018e8b0c',
@@ -1465,12 +1527,15 @@ test('viewer exposes all Host pending suggestions and applies a decision in plac
     }),
   );
   await page.route('**/v1/tag-decisions/batch', (route) => {
-    decisionBody = route.request().postDataJSON() as typeof decisionBody;
+    const body = route.request().postDataJSON() as NonNullable<typeof decisionBody> & {
+      operationID: string;
+    };
+    decisionBody = body;
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
       json: {
-        operationID: '2cba0aa1-e0c3-4421-bb0f-4f7edab5c3b0',
+        operationID: body.operationID,
         appliedAssetCount: 1,
         replayed: false,
         undoID: '9de47499-1ca0-4cc2-84bc-a881018e8b0c',
@@ -1548,12 +1613,15 @@ test('viewer runs Host local models for the current photo and decides personal r
     });
   });
   await page.route('**/v1/tag-decisions/batch', (route) => {
-    decisionBody = route.request().postDataJSON() as typeof decisionBody;
+    const body = route.request().postDataJSON() as NonNullable<typeof decisionBody> & {
+      operationID: string;
+    };
+    decisionBody = body;
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
       json: {
-        operationID: '2cba0aa1-e0c3-4421-bb0f-4f7edab5c3b0',
+        operationID: body.operationID,
         appliedAssetCount: 1,
         replayed: false,
         undoID: '9de47499-1ca0-4cc2-84bc-a881018e8b0c',
