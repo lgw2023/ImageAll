@@ -84,15 +84,16 @@ function renderReview({
 }: {
   queue?: (url: URL) => Response | Promise<Response>;
   overview?: (url: URL) => Response | Promise<Response>;
-  post?: (path: string) => Response;
+  post?: (path: string, body: string) => Response;
 } = {}) {
   const writes = vi.fn();
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const url = new URL(href, 'https://imageall.test');
     if (init?.method === 'POST') {
+      if (typeof init.body !== 'string') throw new Error('Missing POST body');
       writes(url.pathname, init.body);
-      return post(url.pathname);
+      return post(url.pathname, init.body);
     }
     if (url.pathname === '/v1/review/queue') return queue(url);
     if (url.pathname === '/v1/review/overview') return overview(url);
@@ -109,6 +110,7 @@ function renderReview({
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/review/queue?tag=' + tagA]}>
+        <Link to={'/review/queue?tag=' + tagA + '&source=' + sourceB}>只切换来源</Link>
         <Link to={'/review/queue?tag=' + tagB + '&source=' + sourceB}>切换测试范围</Link>
         <ReviewRoute />
       </MemoryRouter>
@@ -362,4 +364,215 @@ describe('ReviewRoute mutation receipts', () => {
     expect(await screen.findByRole('button', { name: '接受 old.jpg' })).toBeEnabled();
     expect(writes).toHaveBeenCalledTimes(2);
   });
+});
+
+type DecisionRequest = {
+  tagID: string;
+  assetIDs: string[];
+  action: 'accept' | 'reject';
+  operationID: string;
+};
+
+function reviewCommand(body: string): DecisionRequest {
+  return JSON.parse(body) as DecisionRequest;
+}
+
+function appliedReceipt(command: DecisionRequest, replayed: boolean) {
+  return Response.json({
+    operationID: command.operationID,
+    appliedAssetCount: command.assetIDs.length,
+    replayed,
+    undoID: undoReceiptID,
+  });
+}
+
+function selectReviewRow(name: string) {
+  fireEvent.click(screen.getByRole('checkbox', { name: '选择 ' + name }));
+}
+
+function acceptSelected() {
+  fireEvent.click(screen.getByRole('button', { name: /^接受$/ }));
+}
+
+describe('explicit review decision retry', () => {
+  it('retries the frozen batch after a lost post-commit response and honors the latest queue', async () => {
+    const hostWrites = new Map<string, DecisionRequest>();
+    const { writes } = renderReview({
+      // A newer Host read still shows one item; a historical receipt must not hide it.
+      queue: () => queueResult(hostWrites.size ? [newItem] : [oldItem, newItem]),
+      overview: () => overviewResult(tagA, 2),
+      post: (path, body) => {
+        expect(path).toBe(decisionPath);
+        const command = reviewCommand(body);
+        if (hostWrites.has(command.operationID)) return appliedReceipt(command, true);
+        hostWrites.set(command.operationID, command);
+        throw new TypeError('synthetic loss after Host commit');
+      },
+    });
+    await screen.findByRole('checkbox', { name: '选择 old.jpg' });
+    selectReviewRow('old.jpg');
+    selectReviewRow('new.jpg');
+    acceptSelected();
+    const retry = await screen.findByRole('button', { name: '重试同一决定' });
+    expect(screen.getByText(/Mac 未确认“接受 2 项”的结果/)).toBeVisible();
+    expect(writes).toHaveBeenCalledTimes(1);
+
+    // Current selection changed, but the explicit retry must preserve both original IDs.
+    selectReviewRow('old.jpg');
+    expect(screen.getByText('已选择 1 项')).toBeVisible();
+    fireEvent.click(retry);
+    expect(await screen.findByText(/Mac 已确认该请求处理 2 项建议/)).toBeVisible();
+    await waitFor(() => expect(screen.queryByText('old.jpg')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: '接受 new.jpg' })).toBeEnabled();
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(writes.mock.calls[1]).toEqual(writes.mock.calls[0]);
+    expect(hostWrites.size).toBe(1);
+  });
+
+  it.each([
+    [408, 'timeout'],
+    [503, 'server unavailable'],
+    [200, 'unusable JSON reply'],
+  ])('reuses a canonical set on an uncertain HTTP %i outcome', async (status, note) => {
+    let count = 0;
+    const { writes } = renderReview({
+      queue: () => queueResult([oldItem, newItem]),
+      overview: () => overviewResult(tagA, 2),
+      post: (_path, body) => {
+        count += 1;
+        if (count === 1) {
+          if (status === 200) {
+            return new Response('{"op', {
+              status,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return Response.json({ message: note }, { status });
+        }
+        return appliedReceipt(reviewCommand(body), false);
+      },
+    });
+    await screen.findByRole('checkbox', { name: '选择 old.jpg' });
+    selectReviewRow('new.jpg');
+    selectReviewRow('old.jpg');
+    acceptSelected();
+    expect(await screen.findByRole('button', { name: '重试同一决定' })).toBeEnabled();
+    expect(writes).toHaveBeenCalledTimes(1);
+
+    // Repeating the action from the selection bar also works regardless of click order.
+    selectReviewRow('new.jpg');
+    selectReviewRow('old.jpg');
+    selectReviewRow('old.jpg');
+    selectReviewRow('new.jpg');
+    acceptSelected();
+    expect(await screen.findByText(/Mac 已确认该请求处理 2 项建议/)).toBeVisible();
+    expect(writes.mock.calls[1]).toEqual(writes.mock.calls[0]);
+
+    // A later, intentional action after the valid receipt gets a new request ID.
+    await waitFor(() =>
+      expect(screen.getByRole('checkbox', { name: '选择 old.jpg' })).toBeEnabled(),
+    );
+    selectReviewRow('old.jpg');
+    selectReviewRow('new.jpg');
+    acceptSelected();
+    expect(await screen.findByText('已处理 2 项建议。')).toBeVisible();
+    expect(writes).toHaveBeenCalledTimes(3);
+    const lastBody = writes.mock.calls[2]?.[1] as string;
+    const firstBody = writes.mock.calls[0]?.[1] as string;
+    expect(reviewCommand(lastBody).operationID).not.toBe(reviewCommand(firstBody).operationID);
+  });
+
+  it('clears a request after definitive 4xx rejection and does not offer retry of that ID', async () => {
+    let count = 0;
+    const { writes } = renderReview({
+      queue: () => queueResult([oldItem]),
+      post: (_path, body) => {
+        count += 1;
+        return count === 1
+          ? Response.json({ code: 'badRequest', message: '明确拒绝本次决定' }, { status: 400 })
+          : appliedReceipt(reviewCommand(body), false);
+      },
+    });
+    const name = '接受 old.jpg';
+    fireEvent.click(await screen.findByRole('button', { name }));
+    expect(await screen.findByText('明确拒绝本次决定')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '重试同一决定' })).not.toBeInTheDocument();
+    expect(writes).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name }));
+    expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+    expect(writes).toHaveBeenCalledTimes(2);
+    const first = reviewCommand(writes.mock.calls[0]?.[1] as string);
+    const second = reviewCommand(writes.mock.calls[1]?.[1] as string);
+    expect(second.operationID).not.toBe(first.operationID);
+  });
+
+  it('does not reuse a request for a different action, asset set, source scope, or tag', async () => {
+    const { writes } = renderReview({
+      queue: () => queueResult([oldItem, newItem]),
+      post: () => unavailable('未确认'),
+    });
+    async function choose(name: string) {
+      const before = writes.mock.calls.length;
+      const button = await screen.findByRole('button', { name });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      await waitFor(() => expect(writes).toHaveBeenCalledTimes(before + 1));
+      expect(await screen.findByRole('button', { name: '重试同一决定' })).toBeEnabled();
+    }
+    await choose('接受 old.jpg');
+    await choose('拒绝 old.jpg');
+    await choose('接受 new.jpg');
+    fireEvent.click(screen.getByRole('link', { name: '只切换来源' }));
+    await choose('接受 old.jpg');
+    fireEvent.click(screen.getByRole('link', { name: '切换测试范围' }));
+    await choose('接受 old.jpg');
+
+    const commands = writes.mock.calls.map(([, body]) => reviewCommand(body as string));
+    expect(new Set(commands.map((c) => c.operationID)).size).toBe(5);
+    expect(commands.map((c) => c.tagID)).toEqual([tagA, tagA, tagA, tagA, tagB]);
+    expect(commands.map((c) => c.action)).toEqual([
+      'accept',
+      'reject',
+      'accept',
+      'accept',
+      'accept',
+    ]);
+    expect(commands.map((c) => c.assetIDs)).toEqual([
+      [oldItem.assetID],
+      [oldItem.assetID],
+      [newItem.assetID],
+      [oldItem.assetID],
+      [oldItem.assetID],
+    ]);
+  });
+});
+
+it('does not replay an old accept after a newer confirmed decision on the same asset', async () => {
+  let posts = 0;
+  let queueFails = false;
+  const { client, writes } = renderReview({
+    queue: () => (queueFails ? unavailable('重新读取失败') : queueResult([oldItem])),
+    post: (_path, body) => {
+      posts += 1;
+      if (posts === 1) return unavailable('原接受结果未确认');
+      return appliedReceipt(reviewCommand(body), false);
+    },
+  });
+  fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
+  expect(await screen.findByRole('button', { name: '重试同一决定' })).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: '拒绝 old.jpg' }));
+  expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+  expect(screen.queryByText('old.jpg')).not.toBeInTheDocument();
+
+  // An authoritative refresh returns the item after a later Host-side change.
+  queueFails = true;
+  void client.invalidateQueries({ queryKey: ['review-queue'] });
+  expect(await screen.findByRole('alert')).toHaveTextContent('审查队列刷新失败');
+  queueFails = false;
+  fireEvent.click(screen.getByRole('button', { name: '重试刷新' }));
+  fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(3));
+  const commands = writes.mock.calls.map(([, body]) => reviewCommand(body as string));
+  expect(commands.map((c) => c.action)).toEqual(['accept', 'reject', 'accept']);
+  expect(new Set(commands.map((c) => c.operationID)).size).toBe(3);
 });

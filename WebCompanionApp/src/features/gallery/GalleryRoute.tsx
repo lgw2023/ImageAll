@@ -54,6 +54,11 @@ import { GallerySelectionInspector } from './GallerySelectionInspector';
 import { SelectionBar } from './SelectionBar';
 import { useThumbnailRecovery } from './useThumbnailRecovery';
 import { VirtualAssetGrid } from './VirtualAssetGrid';
+import {
+  freezeSelectionDeletion,
+  isCurrentSelectionDeletion,
+  type FrozenSelectionDeletion,
+} from './selectionDeletion';
 
 type GalleryLocationState = {
   fromGallery?: boolean;
@@ -293,7 +298,18 @@ export function GalleryRoute() {
   const [statusMessage, setStatusMessage] = useState('');
   const [undoID, setUndoID] = useState<string | null>(null);
   const [boxSelectionMode, setBoxSelectionMode] = useState(false);
-  const [selectionDeletionRequested, setSelectionDeletionRequested] = useState(false);
+  const [selectionDeletion, setSelectionDeletion] = useState<FrozenSelectionDeletion | null>(null);
+  // Even navigation to another history entry with the same filter should not
+  // carry a destructive confirmation. It can always be explicitly reopened.
+  const selectionDeletionScope = `${location.key}:${selectionSignature}`;
+  const activeSelectionDeletion =
+    selectionDeletion &&
+    isCurrentSelectionDeletion(selectionDeletion, selectionDeletionScope, selectedIDs)
+      ? selectionDeletion
+      : null;
+  if (selectionDeletion && !activeSelectionDeletion) {
+    setSelectionDeletion(null);
+  }
   const thumbnailRecovery = useThumbnailRecovery();
 
   useEffect(() => {
@@ -796,10 +812,15 @@ export function GalleryRoute() {
     else void navigate(favoritesOnly ? '/gallery/favorites' : '/gallery', { replace: true });
   }
 
+  function requestSelectionDeletion() {
+    if (assetId || deletionMutation.isPending) return;
+    setSelectionDeletion(freezeSelectionDeletion(selectionDeletionScope, selectedIDs));
+  }
+
   const applyDecisionRef = useRef(applyDecision);
   const inspectorActionsRef = useRef({
     clear: clearSelection,
-    delete: () => setSelectionDeletionRequested(true),
+    delete: requestSelectionDeletion,
     favorite: applyFavorite,
     open: openAsset,
   });
@@ -807,7 +828,7 @@ export function GalleryRoute() {
     applyDecisionRef.current = applyDecision;
     inspectorActionsRef.current = {
       clear: clearSelection,
-      delete: () => setSelectionDeletionRequested(true),
+      delete: requestSelectionDeletion,
       favorite: applyFavorite,
       open: openAsset,
     };
@@ -1045,7 +1066,7 @@ export function GalleryRoute() {
               setStatusMessage(errorMessage(error));
             })
           }
-          onDelete={() => setSelectionDeletionRequested(true)}
+          onDelete={requestSelectionDeletion}
           onSelectedTagChange={setSelectedTagID}
           onTagDecision={(action) =>
             void applyDecision(effectiveSelectedTagID, selectedAssetIDs, action)
@@ -1057,12 +1078,16 @@ export function GalleryRoute() {
         />
       ) : null}
 
-      {selectionDeletionRequested && selectedAssetIDs.length > 0 ? (
+      {activeSelectionDeletion ? (
         <AssetDeletionDialog
-          fileName={`${String(selectedAssetIDs.length)} 个所选项目`}
-          onCancel={() => setSelectionDeletionRequested(false)}
+          fileName={`${String(activeSelectionDeletion.assetIDs.length)} 个所选项目`}
+          onCancel={() => {
+            setSelectionDeletion((current) =>
+              current === activeSelectionDeletion ? null : current,
+            );
+          }}
           onConfirm={async () => {
-            await deletionMutation.mutateAsync(selectedAssetIDs);
+            await deletionMutation.mutateAsync([...activeSelectionDeletion.assetIDs]);
           }}
         />
       ) : null}

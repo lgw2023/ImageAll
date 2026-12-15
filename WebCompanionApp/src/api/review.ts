@@ -39,10 +39,11 @@ export function applyReviewDecision(
   tagID: string,
   assetIDs: string[],
   action: ReviewDecisionAction,
+  operationID: string,
 ) {
   return requestJSON('/v1/review/decisions/batch', reviewDecisionResponseSchema, {
     method: 'POST',
-    body: JSON.stringify({ operationID: crypto.randomUUID(), tagID, assetIDs, action }),
+    body: JSON.stringify({ operationID, tagID, assetIDs, action }),
   });
 }
 

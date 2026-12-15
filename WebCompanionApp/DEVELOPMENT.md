@@ -76,7 +76,10 @@ python3 scripts/verify_web_release.py --browser-smoke --browser-executable /abso
 若端口被占用会失败，不停止占用者。测试中图片和 Host 请求都用合成夹具，核对退出后立即
 锁定、退出失败后不自动恢复旧会话、重新认证后重取图库，以及 PWA 不缓存私有内容、媒体授权
 不跨标签共享。浏览器启动或测试失败会让门禁非零退出；不下载浏览器、不连接真实 Mac Host，
-也不代替 Safari 或真实设备验收。浏览器模式只适用于含此验收配置的候选提交。
+也不代替 Safari 或真实设备验收。三个场景均为必跑：退出隔离、PWA 离线公共壳、PWA
+媒体授权。门禁按合成 spec 和稳定的 `@release-…` 标签核对，每个场景必须恰好执行一次并
+实际通过。即使 Playwright 退出 0，缺项、跳过、重复或没有有效报告也会失败。浏览器模式
+只适用于含此验收配置与三个场景标签的候选提交。
 
 需要留下诊断回执时，显式指定一个**尚不存在**的目录；父目录必须已存在、不经过符号链接，
 并位于源码工作区和受保护媒体卷之外。可与 `--browser-executable` 同用：
@@ -87,7 +90,9 @@ python3 scripts/verify_web_release.py --browser-smoke --browser-evidence /canoni
 
 只在进入合成浏览器阶段时创建该目录。即使 Playwright 失败也尽量记录
 `browser-result.json`，其中只有提交号、浏览器测试命令退出码，以及两份指定合成用例的文件名、
-行号和状态。用例启动前失败时可能没有逐项记录，`reportAvailable` 会说明是否收到可用报告。
+行号和状态。`requiredCases` 区分缺项、重复和未通过；`gatePassed` 才是整个浏览器门禁的
+结论，不能只看 `runnerExitCode`。用例启动前失败时可能没有逐项记录，`reportAvailable`
+会说明是否收到可用报告。
 退出失败仍为非零。不保留原始报告、错误栈、请求、截图、trace 或浏览器资料；详细报错请查本次
 终端。未指定该参数时不写外部目录。
 

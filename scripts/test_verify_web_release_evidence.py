@@ -35,37 +35,55 @@ class BrowserEvidenceTests(unittest.TestCase):
         self.assertNotIn(str(self.root), text)
         return json.loads(text)
 
-    def write_raw(self, env, *, outcome, status):
+    def spec(self, marker, name, *, outcome="expected", status="passed"):
+        return {"file": f"{self.cwd}/{name}", "line": 42, "title": SECRET, "tags": [marker],
+                "tests": [{"expectedStatus": "passed", "status": outcome,
+                           "results": [{"status": status, "error": SECRET}]}]}
+
+    def required_specs(self):
+        return [
+            self.spec("release-session-isolation", "session-isolation.spec.ts"),
+            self.spec("release-pwa-offline-shell", "pwa.spec.ts"),
+            self.spec("release-pwa-media-authorization", "pwa.spec.ts"),
+        ]
+
+    def write_raw(self, env, specs, *, runner_error=False):
         report = Path(env[REPORT_ENV])
         self.assertEqual(report.parent, self.cwd.parent)
         report.write_text(json.dumps({
             "config": {"credential": SECRET},
-            "errors": [{"message": SECRET}] if status == "failed" else [],
-            "suites": [{"suites": [{"specs": [
-                {"file": f"{self.cwd}/pwa.spec.ts", "line": 7, "title": SECRET,
-                 "tests": [{"status": outcome, "results": [{"status": status, "error": SECRET}]}]},
-                {"file": "non-release.spec.ts", "line": 8,
-                 "tests": [{"status": "expected", "results": [{"status": "passed"}]}]},
-            ]}]}],
+            "errors": [{"message": SECRET}] if runner_error else [],
+            "suites": [{"suites": [{"specs": specs + [self.spec("unmarked-extra", "pwa.spec.ts")]}]}],
         }), encoding="utf-8")
 
-    def test_success_reports_only_allowlisted_case(self):
-        with patch("verify_web_release.run", side_effect=lambda *_, env, **__:
-                   self.write_raw(env, outcome="expected", status="passed")):
+    def successful_runner(self, specs, *, runner_error=False):
+        def run(*_, env, **__):
+            self.write_raw(env, specs, runner_error=runner_error)
+        return patch("verify_web_release.run", side_effect=run)
+
+    def test_success_reports_only_required_cases(self):
+        with self.successful_runner(self.required_specs()):
             verify_browser(self.cwd, None, COMMIT, self.result)
         result = self.read_result()
         self.assertEqual(result["commit"], COMMIT)
         self.assertEqual(result["runnerExitCode"], 0)
         self.assertTrue(result["reportAvailable"])
-        self.assertEqual(result["tests"], [
-            {"spec": "pwa.spec.ts", "line": 7, "outcome": "expected", "status": "passed"},
-        ])
+        self.assertTrue(result["gatePassed"])
+        self.assertTrue(result["requiredCases"]["complete"])
+        self.assertEqual(
+            {row["scenario"] for row in result["tests"]},
+            {"release-session-isolation", "release-pwa-offline-shell", "release-pwa-media-authorization"},
+        )
+        self.assertTrue(all(row["passed"] and row["status"] == "passed" for row in result["tests"]))
 
     def test_failure_records_case_but_does_not_change_original_failure(self):
         failure = subprocess.CalledProcessError(1, ["npm"])
+        specs = self.required_specs()
+        specs[0] = self.spec("release-session-isolation", "session-isolation.spec.ts",
+                             outcome="unexpected", status="failed")
 
         def fail(*_, env, **__):
-            self.write_raw(env, outcome="unexpected", status="failed")
+            self.write_raw(env, specs, runner_error=True)
             raise failure
 
         with patch("verify_web_release.run", side_effect=fail), self.assertRaises(
@@ -76,7 +94,66 @@ class BrowserEvidenceTests(unittest.TestCase):
         result = self.read_result()
         self.assertEqual(result["runnerExitCode"], 1)
         self.assertEqual(result["runnerErrorCount"], 1)
-        self.assertEqual(result["tests"][0]["status"], "failed")
+        self.assertFalse(result["gatePassed"])
+        self.assertEqual(result["requiredCases"]["notPassed"], ["release-session-isolation"])
+
+    def assert_runner_zero_fails_gate(self, specs, message, *, runner_error=False):
+        with self.successful_runner(specs, runner_error=runner_error):
+            with self.assertRaisesRegex(ValueError, message):
+                verify_browser(self.cwd, None, COMMIT, self.result)
+        result = self.read_result()
+        self.assertEqual(result["runnerExitCode"], 0)
+        self.assertFalse(result["gatePassed"])
+        self.assertFalse(result["requiredCases"]["complete"])
+        return result["requiredCases"]
+
+    def test_missing_case_fails_even_without_evidence_export(self):
+        with self.successful_runner(self.required_specs()[:-1]):
+            with self.assertRaisesRegex(ValueError, "missing: release-pwa-media-authorization"):
+                verify_browser(self.cwd, None, COMMIT)
+        self.assertFalse(self.result.exists())
+
+    def test_skip_with_runner_exit_zero_is_not_passed(self):
+        specs = self.required_specs()
+        specs[0] = self.spec("release-session-isolation", "session-isolation.spec.ts",
+                             outcome="skipped", status="skipped")
+        cases = self.assert_runner_zero_fails_gate(specs, "not passed: release-session-isolation")
+        self.assertEqual(cases["notPassed"], ["release-session-isolation"])
+
+    def test_duplicate_case_does_not_substitute_for_missing_case(self):
+        specs = self.required_specs()[:-1]
+        cases = self.assert_runner_zero_fails_gate(specs + [specs[1]], "duplicate: release-pwa-offline-shell")
+        self.assertEqual(cases["missing"], ["release-pwa-media-authorization"])
+        self.assertEqual(cases["duplicate"], ["release-pwa-offline-shell"])
+
+    def test_duplicate_case_fails_even_with_all_cases_present(self):
+        specs = self.required_specs()
+        cases = self.assert_runner_zero_fails_gate(specs + [specs[0]], "duplicate: release-session-isolation")
+        self.assertEqual(cases["missing"], [])
+        self.assertEqual(cases["duplicate"], ["release-session-isolation"])
+
+    def test_duplicated_attempts_do_not_count_as_one_passing_execution(self):
+        specs = self.required_specs()
+        specs[0]["tests"][0]["results"].append({"status": "passed"})
+        cases = self.assert_runner_zero_fails_gate(specs, "not passed: release-session-isolation")
+        self.assertEqual(cases["notPassed"], ["release-session-isolation"])
+
+    def test_empty_duplicate_marker_record_does_not_hide_invalid_coverage(self):
+        specs = self.required_specs()
+        cases = self.assert_runner_zero_fails_gate(
+            specs + [{**specs[0], "tests": []}], "invalid scenario markers",
+        )
+        self.assertEqual(cases["invalidMarkerCount"], 1)
+
+    def test_wrong_spec_cannot_claim_required_marker(self):
+        specs = self.required_specs()
+        specs[0]["file"] = "pwa.spec.ts"
+        cases = self.assert_runner_zero_fails_gate(specs, "invalid scenario markers")
+        self.assertEqual(cases["invalidMarkerCount"], 1)
+        self.assertEqual(cases["missing"], ["release-session-isolation"])
+
+    def test_runner_errors_do_not_pass_when_all_cases_passed(self):
+        self.assert_runner_zero_fails_gate(self.required_specs(), "runner errors", runner_error=True)
 
     def test_startup_failure_without_playwright_report_is_explicit(self):
         with patch("verify_web_release.run", side_effect=subprocess.CalledProcessError(1, ["npm"])):
@@ -86,12 +163,19 @@ class BrowserEvidenceTests(unittest.TestCase):
         self.assertFalse(result["reportAvailable"])
         self.assertEqual(result["tests"], [])
         self.assertEqual(result["runnerExitCode"], 1)
+        self.assertFalse(result["gatePassed"])
 
-    def test_default_browser_smoke_ignores_ambient_report_path(self):
+    def test_missing_report_cannot_pass_even_if_playwright_returns_zero(self):
+        with patch("verify_web_release.run"), self.assertRaisesRegex(ValueError, "no usable Playwright report"):
+            verify_browser(self.cwd, None, COMMIT)
+
+    def test_browser_smoke_uses_a_temporary_report_ignoring_ambient_path(self):
         with patch.dict(os.environ, {REPORT_ENV: str(self.result)}):
-            with patch("verify_web_release.run") as runner:
+            with self.successful_runner(self.required_specs()) as runner:
                 verify_browser(self.cwd, None, COMMIT)
-        self.assertNotIn(REPORT_ENV, runner.call_args.kwargs["env"])
+        self.assertEqual(
+            Path(runner.call_args.kwargs["env"][REPORT_ENV]), self.cwd.parent / "playwright-browser-raw.json",
+        )
         self.assertFalse(self.result.exists())
 
     def test_existing_and_symlinked_destinations_are_refused(self):

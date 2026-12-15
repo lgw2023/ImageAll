@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 
 import { installSyntheticAuthenticatedHost } from './syntheticHost';
 
-test('logout locks immediately, does not auto-restore on failure, and fetches a fresh workspace on re-authentication', async ({
+test('logout locks immediately, does not auto-restore on failure, and fetches a fresh workspace on re-authentication @release-session-isolation', async ({
   page,
 }) => {
   await installSyntheticAuthenticatedHost(page);

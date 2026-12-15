@@ -14,7 +14,7 @@ from pathlib import Path
 _previous_bytecode = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
-    from web_browser_evidence import new_directory, write_receipt
+    from web_browser_evidence import new_directory, read_summary, require_complete, write_receipt
 finally:
     sys.dont_write_bytecode = _previous_bytecode
 
@@ -77,10 +77,11 @@ def verify_browser(cwd, executable, commit, evidence=None):
     if executable is not None:
         env["IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE"] = str(executable)
     report = cwd.parent / "playwright-browser-raw.json"
+    # The temporary report is mandatory for a smoke run, not just for export.
+    env["IMAGEALL_RELEASE_PLAYWRIGHT_JSON"] = str(report)
     if evidence is not None:
         evidence = new_directory(evidence, ROOT)
         evidence.mkdir(mode=0o700, exist_ok=False)
-        env["IMAGEALL_RELEASE_PLAYWRIGHT_JSON"] = str(report)
 
     exit_code = None
     print("Checking the rebuilt Web bundle in Chromium against a synthetic Host.", flush=True)
@@ -91,17 +92,18 @@ def verify_browser(cwd, executable, commit, evidence=None):
         exit_code = error.returncode
         raise
     finally:
+        summary = read_summary(report)
         if evidence is not None:
             try:
-                available = write_receipt(evidence, report, commit, exit_code)
+                write_receipt(evidence, summary, commit, exit_code)
             except (OSError, ValueError):
                 if exit_code == 0:
                     raise
                 print("Warning: could not write browser evidence", file=sys.stderr, flush=True)
             else:
                 print(f"Browser evidence: {evidence / 'browser-result.json'}", flush=True)
-                if exit_code == 0 and not available:
-                    raise ValueError("Browser run succeeded but produced no usable evidence report")
+        if exit_code == 0:
+            require_complete(summary)
 
 
 def verify(ref, *, browser_smoke=False, browser_executable=None, browser_evidence=None):

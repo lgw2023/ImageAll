@@ -239,6 +239,51 @@ test('workspace inspector exposes the frozen selection favorite and delete actio
   await expect(inspector.getByRole('heading', { name: '工作区状态' })).toBeVisible();
 });
 
+test('gallery history invalidates an unsubmitted deletion before another selection', async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'chromium-desktop',
+    'Uses the desktop gallery and inspector together',
+  );
+  await installSyntheticAuthenticatedHost(page);
+  const removalRequests: string[][] = [];
+  await page.route('**/v1/library-slimming/removals', (route) => {
+    if (route.request().method() === 'POST') {
+      const { assetIDs } = route.request().postDataJSON() as { assetIDs: string[] };
+      removalRequests.push(assetIDs);
+    }
+    return route.fallback(); // The synthetic Host handles every request.
+  });
+  await page.goto('gallery');
+
+  const searchbox = page.getByRole('searchbox', { name: '搜索文件名或相对路径' });
+  await searchbox.fill('IMG_0001');
+  await searchbox.press('Enter');
+  await expect(page).toHaveURL(/\?q=IMG_0001/);
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg' }).click();
+  await page.getByRole('button', { name: '显示检视器' }).click();
+  const inspector = page.getByRole('complementary', { name: '检视器' });
+  const deleteTrigger = inspector.getByRole('button', { name: '删除所选 1 项' });
+  await deleteTrigger.click();
+  const confirmation = page.getByRole('alertdialog', { name: '删除 1 个所选项目？' });
+  await expect(confirmation).toBeVisible();
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/gallery$/);
+  await expect(confirmation).toBeHidden();
+  await page.getByRole('button', { name: '选择 IMG_0002.jpg' }).click();
+  await expect(page.getByText('已选择 1 项')).toBeVisible();
+  await expect(deleteTrigger).toBeVisible();
+  await expect(confirmation).toHaveCount(0);
+  expect(removalRequests).toEqual([]);
+
+  await deleteTrigger.click();
+  await confirmation.getByRole('button', { name: '提交给 Mac 确认删除' }).click();
+  await expect(confirmation).toBeHidden();
+  expect(removalRequests).toEqual([[assetIDs[1]]]);
+});
+
 test('single-photo inspector groups tags by the Host catalog order', async ({ page }, testInfo) => {
   await installSyntheticAuthenticatedHost(page);
   const landscapeTagID = '55220ca2-8800-4cea-a6b9-9f9e148d2adc';

@@ -4,7 +4,7 @@ test.use({ serviceWorkers: 'allow' });
 
 import { installSyntheticAuthenticatedHost } from './syntheticHost';
 
-test('PWA caches only the public shell, upgrades cleanly, and exposes no private offline data', async ({
+test('PWA caches only the public shell, upgrades cleanly, and exposes no private offline data @release-pwa-offline-shell', async ({
   context,
   page,
 }, testInfo) => {
@@ -106,7 +106,7 @@ test('PWA caches only the public shell, upgrades cleanly, and exposes no private
   }
 });
 
-test('private media authorization is scoped to the requesting page', async ({
+test('private media authorization is scoped to the requesting page @release-pwa-media-authorization', async ({
   context,
   page,
 }, testInfo) => {
