@@ -10,6 +10,14 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+# Running the gate must not write __pycache__ into the checked-out source.
+_previous_bytecode = sys.dont_write_bytecode
+try:
+    sys.dont_write_bytecode = True
+    from web_browser_evidence import new_directory, write_receipt
+finally:
+    sys.dont_write_bytecode = _previous_bytecode
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = Path("WebCompanionApp")
 BUNDLE = Path("ImageAll/Resources/WebCompanionV2")
@@ -60,18 +68,43 @@ def verify_manifests(directory, hashes):
     print(f"Verified {len(seen)} asset digests and {len(paths)} offline references.", flush=True)
 
 
-def verify_browser(cwd, executable):
+def verify_browser(cwd, executable, commit, evidence=None):
     if not (cwd / "playwright.release.config.ts").is_file():
         raise ValueError("This commit does not contain the optional release browser configuration")
     env = os.environ.copy()
     env.pop("IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE", None)
+    env.pop("IMAGEALL_RELEASE_PLAYWRIGHT_JSON", None)
     if executable is not None:
         env["IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE"] = str(executable)
+    report = cwd.parent / "playwright-browser-raw.json"
+    if evidence is not None:
+        evidence = new_directory(evidence, ROOT)
+        evidence.mkdir(mode=0o700, exist_ok=False)
+        env["IMAGEALL_RELEASE_PLAYWRIGHT_JSON"] = str(report)
+
+    exit_code = None
     print("Checking the rebuilt Web bundle in Chromium against a synthetic Host.", flush=True)
-    run("npm", "run", "test:e2e", "--", "--config=playwright.release.config.ts", cwd=cwd, env=env)
+    try:
+        run("npm", "run", "test:e2e", "--", "--config=playwright.release.config.ts", cwd=cwd, env=env)
+        exit_code = 0
+    except subprocess.CalledProcessError as error:
+        exit_code = error.returncode
+        raise
+    finally:
+        if evidence is not None:
+            try:
+                available = write_receipt(evidence, report, commit, exit_code)
+            except (OSError, ValueError):
+                if exit_code == 0:
+                    raise
+                print("Warning: could not write browser evidence", file=sys.stderr, flush=True)
+            else:
+                print(f"Browser evidence: {evidence / 'browser-result.json'}", flush=True)
+                if exit_code == 0 and not available:
+                    raise ValueError("Browser run succeeded but produced no usable evidence report")
 
 
-def verify(ref, *, browser_smoke=False, browser_executable=None):
+def verify(ref, *, browser_smoke=False, browser_executable=None, browser_evidence=None):
     commit = run("git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}",
                  capture=True).strip()
     print(f"Checking ImageAll Web at {commit}", flush=True)
@@ -112,7 +145,7 @@ def verify(ref, *, browser_smoke=False, browser_executable=None):
                     print(f"  {label}: {path}", file=sys.stderr)
             raise ValueError("Built Web assets differ from the tracked bundle")
         if browser_smoke:
-            verify_browser(cwd, browser_executable)
+            verify_browser(cwd, browser_executable, commit, browser_evidence)
         print(f"PASS: {len(generated)} bundled files match {commit} byte-for-byte.", flush=True)
 
 
@@ -123,7 +156,11 @@ def main():
                         help="also run synthetic session and PWA checks in Chromium")
     parser.add_argument("--browser-executable", type=Path, metavar="PATH",
                         help="installed Chrome/Chromium to use instead of Playwright's Chromium")
+    parser.add_argument("--browser-evidence", type=Path, metavar="NEW_DIRECTORY",
+                        help="save an allowlisted browser result JSON outside the checkout")
     args = parser.parse_args()
+    if args.browser_evidence is not None and not args.browser_smoke:
+        parser.error("--browser-evidence requires --browser-smoke")
     if args.browser_executable is not None and not args.browser_smoke:
         parser.error("--browser-executable requires --browser-smoke")
     try:
@@ -132,7 +169,11 @@ def main():
             browser_executable = browser_executable.expanduser().resolve(strict=True)
             if not browser_executable.is_file() or not os.access(browser_executable, os.X_OK):
                 raise ValueError(f"Chromium executable is not an executable file: {browser_executable}")
-        verify(args.ref, browser_smoke=args.browser_smoke, browser_executable=browser_executable)
+        browser_evidence = None
+        if args.browser_evidence is not None:
+            browser_evidence = new_directory(args.browser_evidence, ROOT)
+        verify(args.ref, browser_smoke=args.browser_smoke, browser_executable=browser_executable,
+               browser_evidence=browser_evidence)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, tarfile.TarError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

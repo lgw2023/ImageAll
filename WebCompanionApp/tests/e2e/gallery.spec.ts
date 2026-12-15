@@ -963,6 +963,48 @@ test('gallery supports select-all, modifier selection, context menus, and explic
   await expect(page.getByText('已选择 2 项')).toBeVisible();
 });
 
+test('cancelled gallery box selection clears the drag without selecting or swallowing the next click', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'Tests mouse pointer capture');
+  await installSyntheticAuthenticatedHost(page);
+  await page.goto('gallery');
+  const first = page.getByRole('button', { name: '查看 IMG_0001.jpg' });
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg', exact: true }).click();
+  await expect(page.getByText('已选择 1 项')).toBeVisible();
+  const boxToggle = page.getByRole('button', { name: '框选' });
+  await boxToggle.click();
+  const grid = page.getByRole('grid', { name: '照片网格' });
+  await grid.evaluate((element: HTMLElement) => {
+    window.addEventListener(
+      'pointerdown',
+      (event) => {
+        element.dataset.testPointerId = String(event.pointerId);
+      },
+      { capture: true, once: true },
+    );
+  });
+  const box = await first.boundingBox();
+  if (!box) throw new Error('first asset is not visible');
+  await page.mouse.move(box.x + 4, box.y + 4);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
+  const rectangle = grid.locator('.asset-selection-rectangle');
+  await expect(rectangle).toBeVisible();
+  await grid.evaluate((element: HTMLElement) => {
+    const pointerId = Number(element.dataset.testPointerId);
+    if (!Number.isInteger(pointerId)) throw new Error('captured pointer not observed');
+    element.dispatchEvent(new PointerEvent('pointercancel', { pointerId, bubbles: true }));
+  });
+  await expect(rectangle).toBeHidden();
+  await page.mouse.up();
+  await expect(page.getByText('已选择 1 项')).toBeVisible();
+
+  await boxToggle.click();
+  await first.click();
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+});
+
 test('viewer preloads adjacent items and supports keyboard navigation and image zoom', async ({
   page,
 }) => {

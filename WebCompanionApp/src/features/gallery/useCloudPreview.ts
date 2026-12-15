@@ -10,7 +10,7 @@ import type { CloudPreviewSnapshot } from '@/api/contracts/asset';
 import { APIError, errorMessage } from '@/api/errors';
 
 export type CloudPreviewState = {
-  status: 'available' | 'downloading' | 'cancelling' | 'failed';
+  status: 'available' | 'starting' | 'downloading' | 'cancelling' | 'failed';
   progress: number;
   message: string;
 };
@@ -33,7 +33,7 @@ type UseCloudPreviewOptions = {
 const initialState: CloudPreviewState = {
   status: 'available',
   progress: 0,
-  message: '这张照片目前只在 iCloud 中。只会在你确认后获取当前预览。',
+  message: '只在你确认后获取浏览预览。预览可见不代表原件已下载。',
 };
 
 function cloudFailureMessage(error: unknown, fallback: string): string {
@@ -51,10 +51,13 @@ export function useCloudPreview({
   const generationRef = useRef(0);
   const activeOperationRef = useRef<ActiveOperation | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const pollRequestRef = useRef<AbortController | null>(null);
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
     pollTimerRef.current = null;
+    pollRequestRef.current?.abort();
+    pollRequestRef.current = null;
   }, []);
 
   const isCurrent = useCallback(
@@ -70,17 +73,25 @@ export function useCloudPreview({
   const poll = useCallback(
     (requestedAssetID: string, generation: number) => {
       stopPolling();
+      const controller = new AbortController();
+      pollRequestRef.current = controller;
       pollTimerRef.current = window.setTimeout(() => {
-        void fetchCloudPreviewSnapshot(requestedAssetID)
-          .then((snapshot) => applySnapshotRef.current(snapshot, generation))
+        pollTimerRef.current = null;
+        void fetchCloudPreviewSnapshot(requestedAssetID, controller.signal)
+          .then((snapshot) => {
+            if (!controller.signal.aborted) applySnapshotRef.current(snapshot, generation);
+          })
           .catch((error: unknown) => {
-            if (!isCurrent(requestedAssetID, generation)) return;
+            if (controller.signal.aborted || !isCurrent(requestedAssetID, generation)) return;
             activeOperationRef.current = null;
             setState({
               status: 'failed',
               progress: 0,
               message: cloudFailureMessage(error, '无法读取 iCloud 预览进度，请重试。'),
             });
+          })
+          .finally(() => {
+            if (pollRequestRef.current === controller) pollRequestRef.current = null;
           });
       }, 320);
     },
@@ -156,22 +167,32 @@ export function useCloudPreview({
       generationRef.current += 1;
       const operation = activeOperationRef.current;
       activeOperationRef.current = null;
-      if (supportsLifecycle && operation?.status === 'downloading') {
+      if (
+        supportsLifecycle &&
+        (operation?.status === 'starting' || operation?.status === 'downloading')
+      ) {
         void cancelCloudPreview(operation.assetID, operation.operationID).catch(() => undefined);
       }
     },
     [assetID, stopPolling, supportsLifecycle],
   );
 
+  const isBusy =
+    state.status === 'starting' || state.status === 'downloading' || state.status === 'cancelling';
+  const canCancel = supportsLifecycle && state.status === 'downloading';
+  const progress =
+    supportsLifecycle && state.status !== 'starting' && isBusy ? state.progress : undefined;
+
   const start = useCallback(async () => {
-    if (!active || !online || state.status === 'downloading' || state.status === 'cancelling')
-      return;
+    if (!active || !online || isBusy) return;
     stopPolling();
     const generation = ++generationRef.current;
     setState({
-      status: 'downloading',
+      status: 'starting',
       progress: 0,
-      message: '正在请 Mac 获取当前照片的 iCloud 预览。',
+      message: supportsLifecycle
+        ? '正在请 Mac 获取当前照片的 iCloud 预览。'
+        : '正在等待 Mac 返回浏览预览。本次获取没有进度百分比，不能从查看器取消。',
     });
     if (!supportsLifecycle) {
       try {
@@ -195,7 +216,7 @@ export function useCloudPreview({
       assetID,
       operationID,
       generation,
-      status: 'downloading',
+      status: 'starting',
     };
     try {
       applySnapshot(await startCloudPreview(assetID, operationID), generation);
@@ -212,10 +233,10 @@ export function useCloudPreview({
     active,
     applySnapshot,
     assetID,
+    isBusy,
     isCurrent,
     onCompleted,
     online,
-    state.status,
     stopPolling,
     supportsLifecycle,
   ]);
@@ -243,5 +264,5 @@ export function useCloudPreview({
     }
   }, [applySnapshot, isCurrent, poll, stopPolling, supportsLifecycle]);
 
-  return { state, start, cancel };
+  return { state, isBusy, canCancel, progress, start, cancel };
 }

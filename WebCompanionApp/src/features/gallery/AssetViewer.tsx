@@ -469,31 +469,31 @@ export function AssetViewer({
                   <CloudDownload aria-hidden="true" size={32} />
                   <strong>预览仍在 iCloud</strong>
                   <p>{cloudPreview.state.message}</p>
-                  {cloudPreview.state.status === 'downloading' ||
-                  cloudPreview.state.status === 'cancelling' ? (
+                  {cloudPreview.isBusy ? (
                     <div className="viewer-cloud-progress">
                       <progress
                         aria-label="iCloud 预览下载进度"
                         max="1"
-                        value={cloudPreview.state.progress}
+                        value={cloudPreview.progress}
                       />
-                      <span aria-live="polite">
-                        {Math.round(cloudPreview.state.progress * 100)}%
-                      </span>
+                      {cloudPreview.progress !== undefined ? (
+                        <span aria-live="polite">{Math.round(cloudPreview.progress * 100)}%</span>
+                      ) : null}
                     </div>
                   ) : null}
-                  {cloudPreview.state.status === 'downloading' ||
-                  cloudPreview.state.status === 'cancelling' ? (
-                    <button
-                      className="button"
-                      disabled={cloudPreview.state.status === 'cancelling'}
-                      onClick={() => void cloudPreview.cancel()}
-                      type="button"
-                    >
-                      {cloudPreview.state.status === 'cancelling'
-                        ? '正在停止…'
-                        : '取消获取 iCloud 预览'}
-                    </button>
+                  {cloudPreview.isBusy ? (
+                    cloudPreview.canCancel || cloudPreview.state.status === 'cancelling' ? (
+                      <button
+                        className="button"
+                        disabled={cloudPreview.state.status === 'cancelling'}
+                        onClick={() => void cloudPreview.cancel()}
+                        type="button"
+                      >
+                        {cloudPreview.state.status === 'cancelling'
+                          ? '正在停止…'
+                          : '取消获取 iCloud 预览'}
+                      </button>
+                    ) : null
                   ) : (
                     <button
                       className="button"

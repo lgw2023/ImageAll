@@ -78,6 +78,19 @@ python3 scripts/verify_web_release.py --browser-smoke --browser-executable /abso
 不跨标签共享。浏览器启动或测试失败会让门禁非零退出；不下载浏览器、不连接真实 Mac Host，
 也不代替 Safari 或真实设备验收。浏览器模式只适用于含此验收配置的候选提交。
 
+需要留下诊断回执时，显式指定一个**尚不存在**的目录；父目录必须已存在、不经过符号链接，
+并位于源码工作区和受保护媒体卷之外。可与 `--browser-executable` 同用：
+
+```sh
+python3 scripts/verify_web_release.py --browser-smoke --browser-evidence /canonical/private/path/new-browser-run
+```
+
+只在进入合成浏览器阶段时创建该目录。即使 Playwright 失败也尽量记录
+`browser-result.json`，其中只有提交号、浏览器测试命令退出码，以及两份指定合成用例的文件名、
+行号和状态。用例启动前失败时可能没有逐项记录，`reportAvailable` 会说明是否收到可用报告。
+退出失败仍为非零。不保留原始报告、错误栈、请求、截图、trace 或浏览器资料；详细报错请查本次
+终端。未指定该参数时不写外部目录。
+
 ### 复测 10k 图库性能
 
 这是串行合成性能测试，与上面的三项发布冒烟检查分开。在**独立网页工作区**内，从

@@ -2,6 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 const baseURL = 'http://127.0.0.1:4175/web-v2/';
 const executablePath = process.env.IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE;
+const evidenceReport = process.env.IMAGEALL_RELEASE_PLAYWRIGHT_JSON;
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -11,7 +12,7 @@ export default defineConfig({
   workers: 1,
   forbidOnly: true,
   retries: 0,
-  reporter: 'list',
+  reporter: evidenceReport ? [['list'], ['json', { outputFile: evidenceReport }]] : 'list',
   use: {
     baseURL,
     serviceWorkers: 'block',

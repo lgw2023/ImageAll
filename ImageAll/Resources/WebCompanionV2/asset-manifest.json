@@ -21,9 +21,9 @@
   ],
   "assets": [
     {
-      "path": "assets/ActivityRoute-C8Y3ADA_.js",
+      "path": "assets/ActivityRoute-vO20-djx.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "c559023b611fb4b8c2184d801bd5a0a9a2ab876958aabc6953a952a0aa024cc8",
+      "sha256": "bc20053a2d263963ae36ccd78ccb38a460de8a2775db1685e444061ed5a46ed2",
       "cachePolicy": "immutable"
     },
     {
@@ -57,15 +57,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/GalleryOverviewRoute-DDHwtyh7.js",
+      "path": "assets/GalleryOverviewRoute-BuMnGZ0h.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "9bc961dc96e457fba952c46cfe345bb688c6fa9e15bb5b61fdd95e71c2bad9ee",
+      "sha256": "8df28ad0ac255b3966263f4e399332d71e73f0124c94d8e9c94200c03917d65d",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/GalleryRoute-D1qzytfT.js",
+      "path": "assets/GalleryRoute-Dnyz9ngj.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "adf7e75ed0ba7fbdee234d75ed329be24f74503894b579bd4fbb93ac11a4e976",
+      "sha256": "bfac6cb0f1ef377ef7521094780b3d01d158602a08bd0cc52dde1cd32fc4fb5a",
       "cachePolicy": "immutable"
     },
     {
@@ -75,9 +75,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/index-Dfar_Sn0.js",
+      "path": "assets/index-BJC0L8oU.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "a3b78a5284658d032e0e8e58ac8f1fd51e5efab66008f07ad64230ad7b2f4506",
+      "sha256": "cc024aa029aec9746fe7d95d945c0f4821a597724b069429a301e584dda7b26a",
       "cachePolicy": "immutable"
     },
     {
@@ -117,9 +117,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/ReviewRoute-CwIbYGwm.js",
+      "path": "assets/ReviewRoute-NHvnEPm3.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "ce56bdb5a7416068d4655d596c2131919e75867d8882c79a14fabd4913f822f3",
+      "sha256": "636c30150f862e6cc6ffc0cd40a290eeee7dbde2e3c7b0200404874f6b0e7550",
       "cachePolicy": "immutable"
     },
     {
@@ -129,9 +129,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SettingsRoute-Bplyxv6l.js",
+      "path": "assets/SettingsRoute-C8oTUVbt.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "9273ecb458796cf70765df04b462ba28e00c21c5cd8556b159707127205cd9d1",
+      "sha256": "134d167f53410607539c18302fca942ef1938af43a5e03c199833d551998496e",
       "cachePolicy": "immutable"
     },
     {
@@ -153,15 +153,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SlimmingRoute-Cw3A9aF6.js",
+      "path": "assets/SlimmingRoute-DPXGMYfl.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "8a0b643a89b584fc41dda05e40bfd011d4364eb7059621a562a8219af9f27bf4",
+      "sha256": "b0fc380c9d4ca89bebeb9195c2db8c9688f3896337241f6455e220906200f8b8",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SourcesRoute-c0cWcnho.js",
+      "path": "assets/SourcesRoute-DT7vqTtm.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "de7835532b539b87ab800f1d6593cbfc39e73d52618a40c9312eb5d2abcb2faa",
+      "sha256": "99b863f5021a652ed807cfac2832034ba91ad7255b0d7d1825ad9714767d785a",
       "cachePolicy": "immutable"
     },
     {
@@ -171,15 +171,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/StorageRoute-2kObDDU1.js",
+      "path": "assets/StorageRoute-BlSGuk9Y.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "6941c4570e1d8e342ab0964cd8bb4ca2a8bfd06ea3d7a49cd301dd6959fc1e46",
+      "sha256": "2e45036fb387eebff6f24458ed0dc3b8530e621111910a1784a247f8ccda2c80",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/TagLibraryRoute-Cjq7snLU.js",
+      "path": "assets/TagLibraryRoute-GsyKhZmn.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "002270b5489ffcf4d5f08db0b179203375eca9696e1a951d679d811d1f278623",
+      "sha256": "600bd5de58c8abdbaa49bfb15d30163d0ea30da2b44a3b75f2d2cf2f4922634f",
       "cachePolicy": "immutable"
     },
     {
@@ -195,9 +195,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/TrainingRoute-DyYLQmqA.js",
+      "path": "assets/TrainingRoute-B6kGFQ4f.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "17f55481aaddf813e6c545d2a660c0af6e475e6f38a501b4f6f84147c750e196",
+      "sha256": "0aea1a64bf2902d8342d4f357d4dd51a368fdfebf3183030843a74d8d22f8b31",
       "cachePolicy": "immutable"
     },
     {
@@ -207,9 +207,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/useCloudPreview-Bj7DFH0W.js",
+      "path": "assets/useCloudPreview-CtQByycH.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "f28dd584d9934f9d9785e67595db7d9f45fe91f403534f2866965f38b6a0486b",
+      "sha256": "90d063f090d604c7f60e032b5a11bca008e792cdb815bc067c2993d232aa727f",
       "cachePolicy": "immutable"
     },
     {
@@ -219,9 +219,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/WorldMapRoute-BTMPClWn.js",
+      "path": "assets/WorldMapRoute-B7M8oak4.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "260106a1ea873e8ad0042821259b4de0bd67d68b40b6ccd756b0bd82088e872d",
+      "sha256": "cbb0a1815a9088bac19628ca4141f5ca17c3e2107e4564db99b5dad0d7838bf3",
       "cachePolicy": "immutable"
     },
     {
@@ -233,7 +233,7 @@
     {
       "path": "index.html",
       "mimeType": "text/html; charset=utf-8",
-      "sha256": "589710eef4609cc69505a83822a2fa4d7fca42090e1dfdda00d680101c57d710",
+      "sha256": "c647a4463bc5626cfd1b16ca95093f5cf0419e179e30ff491037264ef0db9451",
       "cachePolicy": "no-store"
     },
     {
@@ -245,13 +245,13 @@
     {
       "path": "offline-assets.json",
       "mimeType": "application/json; charset=utf-8",
-      "sha256": "6c2199d92187771f3f24247945658c36d0ae5a032af625674aa235f758f11c78",
+      "sha256": "16bbc5ef2c12c9763cdba0adef8e93df68375aeb89d12f8d7f5350c28cc8d7da",
       "cachePolicy": "no-store"
     },
     {
       "path": "service-worker.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "6ab2f4502417e152e174ce52c2e2ed727a6861a1dcde6bb33f16c1543def4529",
+      "sha256": "aa83f882e6a3a0e6574d7e3be6ad23a9cfbc50c5f232d62ca66c8362b5a12180",
       "cachePolicy": "no-store"
     }
   ]
