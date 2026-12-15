@@ -3516,6 +3516,10 @@ struct ProductionLibraryWorkspaceService:
         )
     }
 
+    func fetchSlimmingMemberSourceNames(assetIDs: [UUID]) throws -> [UUID: String] {
+        try query.fetchSlimmingMemberSourceNames(assetIDs: assetIDs)
+    }
+
     func fetchInspectorDetail(assetID: UUID) throws -> AssetInspectorDetail {
         try query.fetchInspectorDetail(assetID: assetID)
     }

@@ -3,6 +3,13 @@ import GRDB
 
 struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
     let database: CatalogDatabase
+    private struct EmptySearch: Sendable {
+        let text: String
+        let mediaKinds: [MediaKind]
+        let sort: AssetPageSort
+    }
+
+    private let emptySearch = CatalogReadSnapshotCache<EmptySearch?>()
     private let galleryOverviewCache = CatalogReadSnapshotCache<GalleryOverviewSnapshot>()
 
     /// Only the current PhotoKit video revision may accept observations from its
@@ -205,7 +212,28 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         }
 
         return try CatalogQueryErrorMapping.perform {
-            try database.pool.read { try fetchAssetPage(request, in: $0) }
+            try database.pool.read { db in
+                let filter = request.filter
+                guard request.cursor == nil, let text = literalSearchText(filter),
+                      !text.utf8.contains(where: { $0 == 37 || $0 == 95 || $0 == 92 }),
+                      let version = try CatalogReadSnapshotCache<EmptySearch?>.readVersion(on: db)
+                else { return try fetchAssetPage(request, in: db) }
+
+                // Escaped LIKE patterns need not remain prefixes across combining marks.
+                // Only a complete empty first page can prove a longer literal is empty.
+                let previous = try emptySearch.fetch(from: db, version: version, matching: { _ in true }) { _ in nil }
+                if let previous, previous.sort == request.sort, previous.mediaKinds == filter.mediaKinds,
+                   text.utf8.starts(with: previous.text.utf8) {
+                    return AssetPageResult(items: [], nextCursor: nil)
+                }
+                let page = try fetchAssetPage(request, in: db)
+                if page.items.isEmpty, page.nextCursor == nil {
+                    _ = try emptySearch.fetch(from: db, version: version, matching: { _ in false }) { _ in
+                        EmptySearch(text: text, mediaKinds: filter.mediaKinds, sort: request.sort)
+                    }
+                }
+                return page
+            }
         }
     }
 
@@ -257,23 +285,32 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         let favoriteCandidates = try boundedFavoriteCandidates(in: db, filter: request.filter)
         var canUseOrderedIndex = request.filter.folderScope == nil && favoriteCandidates == nil
         let ordering = indexedAssetOrdering(for: request.sort)
+        var shortSearchOverflow = false
         let whereClause = try buildWhereClause(
             db: db, filter: request.filter, arguments: &filterArguments,
             canUseOrderedIndex: &canUseOrderedIndex,
             probeShortSearch: request.cursor == nil && ordering != nil,
-            favoriteCandidates: favoriteCandidates
+            favoriteCandidates: favoriteCandidates,
+            onShortSearchOverflow: { shortSearchOverflow = true }
         )
-        let canSeekLiteralPage = request.cursor != nil && isUnscopedShortSearch(request.filter)
+        if let ordering, shortSearchOverflow || (request.cursor != nil && literalSearchText(request.filter) != nil),
+           let page = try orderedSearchPage(
+               db, request: request, ordering: ordering, whereClause: whereClause, arguments: filterArguments
+           ) {
+            return page
+        }
+        let canSeekLiteralPage = request.cursor != nil && request.filter.mediaKinds.isEmpty
+            && literalSearchText(request.filter) != nil
         let orderedIndex = canUseOrderedIndex || canSeekLiteralPage ? ordering : nil
         // A media-kind or source index may still scan the entire scope even
         // with the small rowid list. NOT INDEXED leaves the rowid lookup available.
         let assetTable = favoriteCandidates == nil ? "asset" : "asset NOT INDEXED"
         let fromClause = orderedIndex.map { "FROM asset INDEXED BY \($0.index)" } ?? "FROM \(assetTable)"
-        if let numericRows = try fetchNumericPageRows(
+        if let page = try fetchNumericPage(
             db: db, request: request, whereClause: whereClause, arguments: filterArguments,
             assetTable: assetTable
         ) {
-            return makePageResult(rows: numericRows, sort: request.sort, limit: request.limit)
+            return page
         }
         let select = """
         SELECT \(assetPageColumns(numericValue: numericSortValueSQL(for: request.sort)))
@@ -356,13 +393,56 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         }
     }
 
-    private func isUnscopedShortSearch(_ filter: AssetPageFilter) -> Bool {
-        // Without a trigram there is no FTS-driven alternative to visiting
-        // names and paths. On a later unscoped page, seek to the cursor first.
-        guard filter == AssetPageFilter(searchText: filter.searchText),
-              let text = CatalogQuerySQLHelpers.normalizedSearchText(filter.searchText)
-        else { return false }
-        return !text.utf8.contains(0) && CatalogQuerySQLHelpers.trigramLiteralPhrase(text) == nil
+    private func literalSearchText(_ filter: AssetPageFilter) -> String? {
+        guard let text = CatalogQuerySQLHelpers.normalizedSearchText(filter.searchText),
+              filter == AssetPageFilter(mediaKinds: filter.mediaKinds, searchText: filter.searchText),
+              text.unicodeScalars.count < 3, !text.utf8.contains(0) else { return nil }
+        return text
+    }
+
+    /// Read a bounded prefix in index order. If it is too sparse, let the original
+    /// query finish the page in this same snapshot, without advancing its cursor.
+    private func orderedSearchPage(
+        _ db: Database, request: AssetPageRequest, ordering: IndexedAssetOrdering,
+        whereClause: String, arguments: StatementArguments
+    ) throws -> AssetPageResult? {
+        let ranges: [AssetCursorRange]
+        if let cursor = request.cursor {
+            guard let remaining = indexedCursorRanges(cursor, ordering: ordering) else { return nil }
+            ranges = remaining
+        } else {
+            ranges = [.init(predicate: "1", order: ordering.fullOrder, arguments: [])]
+        }
+        let cap = min(request.limit * 4, CatalogQuerySQLHelpers.sqliteBindChunkSize)
+        var ids: [Int64] = []
+        for range in ranges {
+            let remaining = cap - ids.count
+            guard remaining > 0 else { break }
+            ids += try Int64.fetchAll(db, sql: """
+                SELECT asset.rowid FROM asset INDEXED BY \(ordering.index)
+                WHERE asset.locator_state = 'current' AND \(range.predicate)
+                ORDER BY \(range.order) LIMIT ?
+                """, arguments: range.arguments + [remaining])
+        }
+        guard !ids.isEmpty else { return AssetPageResult(items: [], nextCursor: nil) }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT \(assetPageColumns(numericValue: "NULL"))
+            FROM asset NOT INDEXED
+            CROSS JOIN source ON source.id = asset.source_id
+            WHERE asset.rowid IN (\(placeholders)) AND \(whereClause)
+            ORDER BY \(ordering.fullOrder) LIMIT ?
+            """, arguments: StatementArguments(ids) + arguments + [request.limit])
+        var items: [AssetGridItemProjection] = []
+        while let row = try rows.next() {
+            let item = makePageItem(from: row)
+            items.append(item)
+            if items.count == request.limit {
+                let cursor = makeCursor(from: row, sort: request.sort, assetID: item.assetID)
+                return AssetPageResult(items: items, nextCursor: cursor)
+            }
+        }
+        return ids.count < cap ? AssetPageResult(items: items, nextCursor: nil) : nil
     }
 
     func fetchGalleryOverview() throws -> GalleryOverviewSnapshot {
@@ -498,6 +578,65 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         )
     }
 
+    // The selected asset usually has decisions for only a small fraction of tags.
+    // Read both sets in the detail transaction without joining every tag to a decision.
+    private func inspectorTags(_ db: Database, assetID: UUID) throws -> [InspectorTagState] {
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT tag_id, decision FROM asset_tag_decision WHERE asset_id = ?
+            """, arguments: [CatalogQuerySQLHelpers.lowercaseUUID(assetID)])
+        var decisions: [String: TagDecisionQueryState] = [:]
+        while let row = try rows.next() {
+            let id: String = row[0]
+            switch row[1] as String {
+            case "accepted": decisions[id] = .accepted
+            case "rejected": decisions[id] = .rejected
+            default: break
+            }
+        }
+        let catalog = try Row.fetchCursor(db, sql: """
+            SELECT id, name, state FROM tag ORDER BY normalized_name COLLATE BINARY, id
+            """)
+        var tags: [InspectorTagState] = []
+        while let row = try catalog.next() {
+            let id: String = row[0]
+            guard let tagID = UUID(uuidString: id) else { throw CatalogQueryError.persistenceFailure }
+            tags.append(InspectorTagState(
+                tagID: tagID, displayName: row[1], tagState: TagState(rawValue: row[2]) ?? .active,
+                decision: decisions[id] ?? .unknown
+            ))
+        }
+        return tags
+    }
+
+    private static let inspectorVisibilitySQL = """
+        asset.locator_state = 'current'
+        AND \(Self.missingPhotosBrowseExclusionSQL)
+        AND \(Self.nonBrowseableRecycleEntryExclusionSQL)
+        """
+
+    func fetchSlimmingMemberSourceNames(assetIDs: [UUID]) throws -> [UUID: String] {
+        guard !assetIDs.isEmpty else { return [:] }
+        return try CatalogQueryErrorMapping.perform {
+            try database.pool.read { db in
+                var names: [UUID: String] = [:]
+                let batchSize = min(CatalogQuerySQLHelpers.sqliteBindChunkSize, db.maximumStatementArgumentCount)
+                for start in stride(from: 0, to: assetIDs.count, by: batchSize) {
+                    let ids = assetIDs[start..<min(start + batchSize, assetIDs.count)]
+                    let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                    let rows = try Row.fetchCursor(db, sql: """
+                        SELECT asset.id, source.display_name
+                        FROM asset JOIN source ON source.id = asset.source_id
+                        WHERE asset.id IN (\(placeholders)) AND \(Self.inspectorVisibilitySQL)
+                        """, arguments: StatementArguments(ids.map(CatalogQuerySQLHelpers.lowercaseUUID)))
+                    while let row = try rows.next() {
+                        if let id = UUID(uuidString: row[0]) { names[id] = row[1] }
+                    }
+                }
+                return names
+            }
+        }
+    }
+
     func fetchInspectorDetail(assetID: UUID) throws -> AssetInspectorDetail {
         try CatalogQueryErrorMapping.perform {
             try database.pool.read { db in
@@ -542,51 +681,14 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                 LEFT JOIN asset_location gps ON gps.asset_id = asset.id
                     AND gps.source_kind IN ('embeddedGPS', 'photosGPS')
                 WHERE asset.id = ?
-                    AND asset.locator_state = 'current'
-                    AND \(Self.missingPhotosBrowseExclusionSQL)
-                    AND \(Self.nonBrowseableRecycleEntryExclusionSQL)
+                    AND \(Self.inspectorVisibilitySQL)
                 """,
                 arguments: [CatalogQuerySQLHelpers.lowercaseUUID(assetID)]
             ) else {
                 throw CatalogQueryError.notFound
             }
 
-            let tagRows = try Row.fetchAll(
-                db,
-                sql: """
-                SELECT
-                    tag.id AS tag_id,
-                    tag.name AS tag_name,
-                    tag.state AS tag_state,
-                    asset_tag_decision.decision AS decision
-                FROM tag
-                LEFT JOIN asset_tag_decision
-                    ON asset_tag_decision.tag_id = tag.id
-                    AND asset_tag_decision.asset_id = ?
-                ORDER BY tag.normalized_name COLLATE BINARY, tag.id
-                """,
-                arguments: [CatalogQuerySQLHelpers.lowercaseUUID(assetID)]
-            )
-
-            let tags: [InspectorTagState] = tagRows.map { tagRow in
-                let decisionRaw: String? = tagRow["decision"]
-                let decision: TagDecisionQueryState
-                switch decisionRaw {
-                case "accepted":
-                    decision = .accepted
-                case "rejected":
-                    decision = .rejected
-                default:
-                    decision = .unknown
-                }
-                return InspectorTagState(
-                    tagID: UUID(uuidString: tagRow["tag_id"])!,
-                    displayName: tagRow["tag_name"],
-                    tagState: TagState(rawValue: tagRow["tag_state"]) ?? .active,
-                    decision: decision
-                )
-            }
-
+            let tags = try inspectorTags(db, assetID: assetID)
             let latitude: Double? = row["gps_latitude"]
             let longitude: Double? = row["gps_longitude"]
             let gps = latitude.flatMap { lat in longitude.map { AssetLocationCoordinate(latitude: lat, longitude: $0) } }
@@ -676,10 +778,10 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         """
     }
 
-    private func fetchNumericPageRows(
+    private func fetchNumericPage(
         db: Database, request: AssetPageRequest, whereClause: String, arguments: StatementArguments,
         assetTable: String
-    ) throws -> [Row]? {
+    ) throws -> AssetPageResult? {
         let ordersBySize: Bool
         switch request.sort {
         case .fileSizeSmallest, .fileSizeLargest: ordersBySize = true
@@ -699,10 +801,28 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             position = nil
         }
 
-        var rows: [Row] = []
+        var items: [AssetGridItemProjection] = []
+        var next: AssetPageCursor?
+        func append(_ sql: String, arguments: StatementArguments) throws {
+            let rows = try Row.fetchCursor(db, sql: sql, arguments: arguments)
+            while let row = try rows.next() {
+                let item = makePageItem(from: row)
+                items.append(item)
+                if items.count == request.limit {
+                    next = makeCursor(from: row, sort: request.sort, assetID: item.assetID)
+                }
+            }
+        }
+
+        var filter = request.filter
+        filter.searchText = CatalogQuerySQLHelpers.normalizedSearchText(filter.searchText)
+        let photoPage = ordersBySize && filter == AssetPageFilter(mediaKinds: [.image])
         if position == nil || position?.value != nil {
             let numericValue = ordersBySize ? "page_fingerprint.size_bytes" : "asset.duration_ms"
-            let broadSize = ordersBySize && request.filter == AssetPageFilter()
+            var broadSize = ordersBySize && filter == AssetPageFilter()
+            if photoPage, position?.value != nil {
+                broadSize = try shouldScanFingerprintsForPhotoCursor(db: db)
+            }
             let tieBreaker = broadSize ? "page_fingerprint.asset_id" : "asset.id"
             let fromClause: String
             if ordersBySize {
@@ -726,7 +846,10 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             var knownArguments = arguments
             let cursorPredicate: String
             if let cursor = position, let value = cursor.value {
-                cursorPredicate = "AND (\(numericValue), \(tieBreaker)) \(comparison) (?, ?)"
+                // Give SQLite a scalar range in addition to the exact tie-breaking tuple.
+                let bound = broadSize ? "AND \(numericValue) \(comparison)= ?" : ""
+                if broadSize { knownArguments += [value] }
+                cursorPredicate = "\(bound) AND (\(numericValue), \(tieBreaker)) \(comparison) (?, ?)"
                 knownArguments += [value, cursor.assetID]
             } else {
                 cursorPredicate = ""
@@ -745,9 +868,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                 sizeBound = "AND (\(numericValue), \(tieBreaker)) \(boundComparison) (?, ?)"
                 knownArguments += [bound.size, bound.assetID]
             }
-            rows = try Row.fetchAll(
-                db,
-                sql: """
+            try append(
+                """
                 WITH numeric_page AS MATERIALIZED (
                     SELECT asset.rowid AS asset_rowid, \(numericValue) AS sort_value
                     \(fromClause)
@@ -767,8 +889,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             )
         }
 
-        let remaining = request.limit - rows.count
-        guard remaining > 0 else { return rows }
+        let remaining = request.limit - items.count
+        guard remaining > 0 else { return AssetPageResult(items: items, nextCursor: next) }
         let missingValue = ordersBySize
             ? "NOT EXISTS (SELECT 1 FROM file_fingerprint WHERE asset_id = asset.id)"
             : "asset.duration_ms IS NULL"
@@ -780,22 +902,68 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         } else {
             cursorPredicate = ""
         }
-        rows += try Row.fetchAll(
-            db,
-            sql: """
-            SELECT \(assetPageColumns(numericValue: "NULL"))
-            FROM \(assetTable)
-            JOIN source ON source.id = asset.source_id
-            WHERE asset.locator_state = 'current'
-              AND \(missingValue)
-              AND \(whereClause)
-              \(cursorPredicate)
-            ORDER BY asset.id \(direction)
-            LIMIT ?
-            """,
-            arguments: unknownArguments + [remaining]
-        )
-        return rows
+        if photoPage {
+            // The existing index orders each availability partition by ID. Merge
+            // visible keys first, then project only the page that will be displayed.
+            let partition = """
+                SELECT asset.rowid AS candidate, asset.id AS id
+                FROM asset INDEXED BY asset_current_media_kind_idx
+                JOIN source ON source.id = asset.source_id
+                WHERE asset.locator_state = 'current' AND asset.availability = ?
+                  AND \(missingValue) AND \(whereClause) \(cursorPredicate)
+                """
+            let states: [AssetAvailability] = [.available, .unreadable, .unsupported]
+            var bindings = StatementArguments()
+            for state in states {
+                bindings += [state.rawValue] + unknownArguments
+            }
+            let partitions = Array(repeating: partition, count: states.count).joined(separator: "\nUNION ALL\n")
+            try append("""
+                WITH page AS MATERIALIZED (
+                    \(partitions)
+                    ORDER BY id \(direction) LIMIT ?
+                )
+                SELECT \(assetPageColumns(numericValue: "NULL"))
+                FROM page
+                JOIN asset ON asset.rowid = page.candidate
+                JOIN source ON source.id = asset.source_id
+                ORDER BY page.id \(direction)
+                """, arguments: bindings + [remaining])
+        } else {
+            try append(
+                """
+                SELECT \(assetPageColumns(numericValue: "NULL"))
+                FROM \(assetTable)
+                JOIN source ON source.id = asset.source_id
+                WHERE asset.locator_state = 'current'
+                  AND \(missingValue)
+                  AND \(whereClause)
+                  \(cursorPredicate)
+                ORDER BY asset.id \(direction)
+                LIMIT ?
+                """,
+                arguments: unknownArguments + [remaining]
+            )
+        }
+        return AssetPageResult(items: items, nextCursor: next)
+    }
+
+    // Avoid a fingerprint-first join for a sparse photo scope. The rowid
+    // span only guides plan selection and never excludes a result.
+    private func shouldScanFingerprintsForPhotoCursor(db: Database) throws -> Bool {
+        let extent = try Row.fetchOne(db, sql: """
+            SELECT (SELECT MIN(rowid) FROM file_fingerprint) AS first_row,
+                   (SELECT MAX(rowid) FROM file_fingerprint) AS last_row
+            """)
+        guard let first: Int64 = extent?["first_row"], let last: Int64 = extent?["last_row"] else { return false }
+        let (span, overflow) = last.subtractingReportingOverflow(first)
+        guard !overflow, span >= 0 else { return false }
+        return try Int.fetchOne(db, sql: """
+            SELECT 1 FROM asset INDEXED BY asset_current_media_kind_idx
+            WHERE media_kind = 'image' AND locator_state = 'current'
+              AND availability IN ('available', 'unreadable', 'unsupported')
+            LIMIT 1 OFFSET ?
+            """, arguments: [span / 4]) != nil
     }
 
     private func sampledFileSizeBound(
@@ -839,19 +1007,6 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
             arguments: StatementArguments(starts) + [rangeWidth - 1] + arguments + [limit - 1]
         )
         return row.map { ($0["size_bytes"], $0["asset_id"]) }
-    }
-
-    private func makePageResult(rows: [Row], sort: AssetPageSort, limit: Int) -> AssetPageResult {
-        let items = rows.map(makePageItem(from:))
-
-        let nextCursor: AssetPageCursor?
-        if items.count == limit, let last = items.last, let lastRow = rows.last {
-            nextCursor = makeCursor(from: lastRow, sort: sort, assetID: last.assetID)
-        } else {
-            nextCursor = nil
-        }
-
-        return AssetPageResult(items: items, nextCursor: nextCursor)
     }
 
     private func makePageItem(from row: Row) -> AssetGridItemProjection {
@@ -1288,7 +1443,8 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         arguments: inout StatementArguments,
         canUseOrderedIndex: inout Bool,
         probeShortSearch: Bool,
-        favoriteCandidates: String?
+        favoriteCandidates: String?,
+        onShortSearchOverflow: () -> Void = {}
     ) throws -> String {
         var clauses = ["1 = 1"]
 
@@ -1555,7 +1711,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                 arguments += [trigramPhrase, pattern, pattern]
             } else {
                 if probeShortSearch, canOptimizeText,
-                   filter == AssetPageFilter(searchText: filter.searchText),
+                   filter == AssetPageFilter(mediaKinds: filter.mediaKinds, searchText: filter.searchText),
                    matchingSourceIDs.isEmpty, matchingTagIDs.isEmpty {
                     // A current row can have a path only in the file locator index.
                     // Both indexes can verify the literal LIKE without loading asset rows.
@@ -1579,6 +1735,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
                         arguments += StatementArguments(rowIDs)
                         return clauses.joined(separator: " AND ")
                     }
+                    onShortSearchOverflow()
                 }
                 searchClauses = [
                     "asset.file_name LIKE ? ESCAPE '\\'",

@@ -575,6 +575,7 @@ protocol LibraryWorkspacePort: Sendable {
     func installStandardOntologyPackage(
         _ package: StandardOntologyPackageInput
     ) throws -> StandardOntologyInstallResult
+    func fetchSlimmingMemberSourceNames(assetIDs: [UUID]) throws -> [UUID: String]
     func fetchInspectorDetail(assetID: UUID) throws -> AssetInspectorDetail
     func recordVideoTechnicalMetadata(
         assetID: UUID, expectedRevision: Int, metadata: VideoTechnicalMetadata
@@ -600,6 +601,15 @@ protocol LibraryWorkspacePort: Sendable {
 }
 
 extension LibraryWorkspacePort {
+    func fetchSlimmingMemberSourceNames(assetIDs: [UUID]) throws -> [UUID: String] {
+        var names: [UUID: String] = [:]
+        for id in assetIDs {
+            try Task.checkCancellation()
+            names[id] = try? fetchInspectorDetail(assetID: id).sourceDisplayName
+        }
+        return names
+    }
+
     func fetchAssetWindow(
         filter: AssetPageFilter,
         sort: AssetPageSort,

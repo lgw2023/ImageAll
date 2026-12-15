@@ -138,6 +138,20 @@ final class AssetCatalogQueryTests: XCTestCase {
         let tail = try fixture.query.fetchAssetPage(.init(filter: .init(), sort: .fileSizeSmallest, cursor: nearEnd, limit: 5))
         XCTAssertEqual(tail.items.map(\.assetID), [64_998, 1, 3, 5, 7].map(id))
         XCTAssertEqual(tail.nextCursor?.payload, .numericSort(emptyMarker: 1, value: nil, assetID: id(7)))
+
+        // Native photo browsing sends an empty string. Check both sides of
+        // the known/unknown boundary against the same all-image fixture.
+        for text in ["", " \u{3000}"] {
+            let filter = AssetPageFilter(mediaKinds: [.image], searchText: text)
+            let crossing = try fixture.query.fetchAssetPage(.init(
+                filter: filter, sort: .fileSizeSmallest, cursor: nearEnd, limit: 5
+            ))
+            XCTAssertEqual(crossing, tail)
+            let unknown = try fixture.query.fetchAssetPage(.init(
+                filter: filter, sort: .fileSizeSmallest, cursor: crossing.nextCursor, limit: 5
+            ))
+            XCTAssertEqual(unknown.items.map(\.assetID), [9, 11, 13, 15, 17].map(id))
+        }
     }
 
     func testSourceFolderPagesLoadOnlyDirectChildrenWithinLimit() throws {
@@ -1282,6 +1296,29 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertEqual(pathOnly.items.map(\.assetID), [fixture.ids.assetNoTime])
     }
 
+    func testPhotoShortSearchPagesAndEmptyPrefixAfterRename() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 800)
+        defer { try? CatalogDatabase.closePool(fixture.database.pool) }
+        func page(_ text: String, cursor: AssetPageCursor? = nil) throws -> AssetPageResult {
+            try fixture.query.fetchAssetPage(.init(
+                filter: .init(mediaKinds: [.image], searchText: text), sort: .newest, cursor: cursor, limit: 100
+            ))
+        }
+        var cursor: AssetPageCursor?
+        for start in [798, 598, 398] {
+            let result = try page("as", cursor: cursor)
+            let expected = stride(from: start, through: start - 198, by: -2).map(CatalogQueryTestSupport.scaleAssetID)
+            XCTAssertEqual(result.items.map(\.assetID), expected)
+            cursor = try XCTUnwrap(result.nextCursor)
+        }
+        XCTAssertTrue(try page("龘").items.isEmpty)
+        XCTAssertTrue(try page("龘鱻").items.isEmpty)
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET file_name = '龘鱻.jpg' WHERE rowid = 1")
+        }
+        XCTAssertEqual(try page("龘鱻").items.map(\.assetID), [CatalogQueryTestSupport.scaleAssetID(0)])
+    }
+
     func testWhitespaceOnlySearchMatchesUnfiltered() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         let unfiltered = try fixture.query.fetchAssetPage(
@@ -1502,6 +1539,10 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertEqual(family?.decision, .accepted)
         let work = detail.tags.first { $0.tagID == fixture.ids.tagWork }
         XCTAssertEqual(work?.decision, .rejected)
+        let names = try fixture.query.fetchSlimmingMemberSourceNames(assetIDs: [
+            fixture.ids.assetNewest, UUID(), fixture.ids.assetNewest
+        ])
+        XCTAssertEqual(names, [fixture.ids.assetNewest: detail.sourceDisplayName])
     }
 
     func testHundredThousandSyntheticAssetsKeepNewestKeysetPagesStable() throws {

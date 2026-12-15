@@ -2042,6 +2042,12 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         XCTAssertEqual(summary.maxAttempts, 10)
         XCTAssertEqual(summary.sourceNames, ["Fixture"])
         XCTAssertEqual(try queue.fetchJob(id: enqueued.jobID).maxAttempts, 10)
+
+        XCTAssertEqual(try analysis.listJobs(), [summary])
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Renamed' WHERE display_name = 'Fixture'")
+        }
+        XCTAssertEqual(try analysis.listJobs().first?.sourceNames, ["Renamed"])
     }
 
     func testLibraryAnalysisEnqueuePreservesPausedJob() throws {

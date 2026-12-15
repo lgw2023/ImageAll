@@ -979,6 +979,7 @@ enum LibrarySlimmingAnalysisJobFactory {
 }
 
 struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
+    private let history = CatalogReadSnapshotCache<[LibrarySlimmingAnalysisJobSummary]>()
     let database: CatalogDatabase
     let queue: GRDBJobQueue
     let clock: any JobClock
@@ -1194,7 +1195,8 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
     func listJobs() throws -> [LibrarySlimmingAnalysisJobSummary] {
         try queue.recoverExpiredRunningJobs()
         try reconcileActiveRetryBudgets()
-        return try database.pool.read { db in
+        // Lease recovery and retry reconciliation are time dependent, even on cache hits.
+        return try history.fetch(from: database.pool) { db in
             let sourceRows = try Row.fetchAll(
                 db,
                 sql: """
@@ -1219,7 +1221,7 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
                 sourceNamesByJobID[jobID, default: []].append(displayName)
             }
 
-            let rows = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
                 SELECT
@@ -1244,68 +1246,73 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
                         SELECT COUNT(*)
                         FROM library_slimming_scan_member m
                         WHERE m.job_id = job.id AND m.is_seed = 1
-                    ) AS seed_count,
-                    (
-                        SELECT result_json
-                        FROM library_slimming_scan_result r
-                        WHERE r.job_id = job.id
-                    ) AS result_json
+                    ) AS seed_count
                 FROM job
                 WHERE job.kind = ?
                 ORDER BY job.created_at_ms DESC, job.id DESC
                 """,
                 arguments: [LibrarySlimmingAnalysisJobFactory.kind]
             )
-            return try rows.map { row in
-                let rawID: String = row["id"]
-                guard let jobID = UUID(uuidString: rawID) else {
-                    throw JobQueueError.unknownPersistedRawValue(field: "id", value: rawID)
+            // Keep large result blobs out of the history sort and release each
+            // decoded result before reading the next one in this snapshot.
+            let lookup = try db.cachedStatement(
+                sql: "SELECT result_json FROM library_slimming_scan_result WHERE job_id = ?"
+            )
+            var summaries: [LibrarySlimmingAnalysisJobSummary] = []
+            while let row = try rows.next() {
+                let summary = try autoreleasepool { () throws -> LibrarySlimmingAnalysisJobSummary in
+                    let rawID: String = row["id"]
+                    guard let jobID = UUID(uuidString: rawID) else {
+                        throw JobQueueError.unknownPersistedRawValue(field: "id", value: rawID)
+                    }
+                    let payloadData: Data = row["payload"]
+                    let payload = try LibrarySlimmingAnalysisJobFactory.decodePayload(payloadData)
+                    let checkpointData: Data? = row["checkpoint"]
+                    let checkpoint = try checkpointData.map {
+                        try JSONDecoder().decode(LibrarySlimmingAnalysisJobFactory.Checkpoint.self, from: $0)
+                    }
+                    let resultData = try Data.fetchOne(lookup, arguments: [rawID])
+                    let clusterCount: Int
+                    if let resultData,
+                       let result = try? JSONDecoder().decode(
+                           LibrarySlimmingScanResult.self,
+                           from: resultData
+                       )
+                    {
+                        clusterCount = result.clusters.count
+                    } else {
+                        clusterCount = 0
+                    }
+                    return LibrarySlimmingAnalysisJobSummary(
+                        jobID: jobID,
+                        mode: payload.mode,
+                        mediaKind: payload.mediaKind,
+                        state: try JobPersistenceMapping.jobState(from: row["state"]),
+                        controlRequest: try JobPersistenceMapping.controlRequest(
+                            from: row["control_request"]
+                        ),
+                        progress: JobProgress(
+                            completed: row["progress_completed"],
+                            total: row["progress_total"]
+                        ),
+                        attempts: row["attempts"],
+                        maxAttempts: row["max_attempts"],
+                        memberCount: row["member_count"],
+                        seedCount: row["seed_count"],
+                        clusterCount: clusterCount,
+                        hasResult: resultData != nil,
+                        createdAtMs: row["created_at_ms"],
+                        updatedAtMs: row["updated_at_ms"],
+                        sourceNames: sourceNamesByJobID[rawID, default: []],
+                        lastErrorCode: try (row["last_error_code"] as String?).map {
+                            try JobSafeErrorCode(persisted: $0)
+                        },
+                        scanProgress: checkpoint?.presentation(memberCount: row["member_count"])
+                    )
                 }
-                let payloadData: Data = row["payload"]
-                let payload = try LibrarySlimmingAnalysisJobFactory.decodePayload(payloadData)
-                let checkpointData: Data? = row["checkpoint"]
-                let checkpoint = try checkpointData.map {
-                    try JSONDecoder().decode(LibrarySlimmingAnalysisJobFactory.Checkpoint.self, from: $0)
-                }
-                let resultData: Data? = row["result_json"]
-                let clusterCount: Int
-                if let resultData,
-                   let result = try? JSONDecoder().decode(
-                       LibrarySlimmingScanResult.self,
-                       from: resultData
-                   )
-                {
-                    clusterCount = result.clusters.count
-                } else {
-                    clusterCount = 0
-                }
-                return LibrarySlimmingAnalysisJobSummary(
-                    jobID: jobID,
-                    mode: payload.mode,
-                    mediaKind: payload.mediaKind,
-                    state: try JobPersistenceMapping.jobState(from: row["state"]),
-                    controlRequest: try JobPersistenceMapping.controlRequest(
-                        from: row["control_request"]
-                    ),
-                    progress: JobProgress(
-                        completed: row["progress_completed"],
-                        total: row["progress_total"]
-                    ),
-                    attempts: row["attempts"],
-                    maxAttempts: row["max_attempts"],
-                    memberCount: row["member_count"],
-                    seedCount: row["seed_count"],
-                    clusterCount: clusterCount,
-                    hasResult: resultData != nil,
-                    createdAtMs: row["created_at_ms"],
-                    updatedAtMs: row["updated_at_ms"],
-                    sourceNames: sourceNamesByJobID[rawID, default: []],
-                    lastErrorCode: try (row["last_error_code"] as String?).map {
-                        try JobSafeErrorCode(persisted: $0)
-                    },
-                    scanProgress: checkpoint?.presentation(memberCount: row["member_count"])
-                )
+                summaries.append(summary)
             }
+            return summaries
         }
     }
 

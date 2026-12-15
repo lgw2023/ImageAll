@@ -2662,7 +2662,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let jobs = try await Self.offMain {
                 try analysis.listJobs(mediaKind: mediaKind)
             }
-            librarySlimmingAnalysisJobs = jobs.map(LibrarySlimmingAnalysisJobPresentation.init)
+            publishSlimmingValue(\.librarySlimmingAnalysisJobs, jobs.map(LibrarySlimmingAnalysisJobPresentation.init))
             if let selected = librarySlimmingAnalysisJobID,
                !librarySlimmingAnalysisJobs.contains(where: { $0.id == selected })
             {
@@ -2716,8 +2716,8 @@ final class LibraryWorkspaceModel: ObservableObject {
             if forceSelect, librarySlimmingAnalysisJobID != jobID {
                 librarySlimmingClusterQueueScope = .pending
             }
-            librarySlimmingClusterReviewDispositions = loaded.1
-            librarySlimmingClusterReviewPendingIDs = []
+            publishSlimmingValue(\.librarySlimmingClusterReviewDispositions, loaded.1)
+            publishSlimmingValue(\.librarySlimmingClusterReviewPendingIDs, [])
             applyLibrarySlimmingJobSnapshot(loaded.0, forceSelect: forceSelect)
             ensureLibrarySlimmingClusterSelection()
         } catch {
@@ -4464,22 +4464,28 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
+    private func publishSlimmingValue<Value: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<LibraryWorkspaceModel, Value>, _ value: Value
+    ) {
+        if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
+    }
+
     private func applyLibrarySlimmingJobSnapshot(
         _ snapshot: LibrarySlimmingAnalysisJobSnapshot,
         forceSelect: Bool
     ) {
-        librarySlimmingSeedAssetIDs = snapshot.seedAssetIDs
+        publishSlimmingValue(\.librarySlimmingSeedAssetIDs, snapshot.seedAssetIDs)
         let wasAlreadySelected = librarySlimmingAnalysisJobID == snapshot.jobID
         if forceSelect || librarySlimmingAnalysisJobID == nil {
-            librarySlimmingAnalysisJobID = snapshot.jobID
+            publishSlimmingValue(\.librarySlimmingAnalysisJobID, snapshot.jobID)
         }
         let isSelected = librarySlimmingAnalysisJobID == snapshot.jobID
         if let summary = librarySlimmingAnalysisJobs.first(where: { $0.id == snapshot.jobID }) {
-            librarySlimmingAnalyzeMode = summary.mode
+            publishSlimmingValue(\.librarySlimmingAnalyzeMode, summary.mode)
         }
         if isSelected {
-            librarySlimmingAnalysisJobState = snapshot.state
-            librarySlimmingAnalysisControlRequest = snapshot.controlRequest
+            publishSlimmingValue(\.librarySlimmingAnalysisJobState, snapshot.state)
+            publishSlimmingValue(\.librarySlimmingAnalysisControlRequest, snapshot.controlRequest)
             let memberCount = librarySlimmingAnalysisJobs
                 .first(where: { $0.id == snapshot.jobID })?.memberCount ?? 0
             if let mapped = snapshot.scanProgress ?? LibrarySlimmingJobProgressPresentation.scanProgress(
@@ -4487,12 +4493,12 @@ final class LibraryWorkspaceModel: ObservableObject {
                 progressTotal: snapshot.progress.total ?? 0,
                 memberCount: memberCount
             ) {
-                librarySlimmingScanProgress = mapped
+                publishSlimmingValue(\.librarySlimmingScanProgress, mapped)
                 if snapshot.state == .running || snapshot.state == .pending {
-                    librarySlimmingStatusMessage = mapped.caption
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, mapped.caption)
                 }
             } else if snapshot.state != .running && snapshot.state != .pending {
-                librarySlimmingScanProgress = nil
+                publishSlimmingValue(\.librarySlimmingScanProgress, nil)
             }
             if let result = snapshot.result {
                 applyLibrarySlimmingResult(
@@ -4500,33 +4506,33 @@ final class LibraryWorkspaceModel: ObservableObject {
                     preserveSelection: !forceSelect && wasAlreadySelected
                 )
             } else if forceSelect {
-                librarySlimmingClusters = []
-                librarySlimmingMemberSourceNames = [:]
-                librarySlimmingPendingCount = 0
-                hasCompletedLibrarySlimmingScan = false
-                selectedLibrarySlimmingClusterID = nil
-                selectedLibrarySlimmingMemberIDs = []
-                librarySlimmingSelectionAnchorID = nil
+                publishSlimmingValue(\.librarySlimmingClusters, [])
+                publishSlimmingValue(\.librarySlimmingMemberSourceNames, [:])
+                publishSlimmingValue(\.librarySlimmingPendingCount, 0)
+                publishSlimmingValue(\.hasCompletedLibrarySlimmingScan, false)
+                publishSlimmingValue(\.selectedLibrarySlimmingClusterID, nil)
+                publishSlimmingValue(\.selectedLibrarySlimmingMemberIDs, [])
+                publishSlimmingValue(\.librarySlimmingSelectionAnchorID, nil)
                 switch snapshot.state {
                 case .paused:
-                    librarySlimmingStatusMessage = "分析已暂停，可稍后继续。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析已暂停，可稍后继续。")
                 case .retryableFailed:
-                    librarySlimmingStatusMessage = "分析会在条件恢复后自动续跑，也可现在继续。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析会在条件恢复后自动续跑，也可现在继续。")
                 case .terminalFailed:
-                    librarySlimmingStatusMessage = "分析未完成，请重新发起。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析未完成，请重新发起。")
                 case .cancelled:
-                    librarySlimmingStatusMessage = "分析已取消。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析已取消。")
                 case .pending, .running:
                     break
                 case .completed:
-                    librarySlimmingStatusMessage = "分析任务已完成。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析任务已完成。")
                 }
             }
         }
         let anyActive = librarySlimmingAnalysisJobs.contains {
             $0.state == .pending || $0.state == .running
         } || snapshot.state == .pending || snapshot.state == .running
-        isAnalyzingLibrarySlimming = anyActive
+        publishSlimmingValue(\.isAnalyzingLibrarySlimming, anyActive)
     }
 
     private func applyLibrarySlimmingResult(
@@ -4537,16 +4543,12 @@ final class LibraryWorkspaceModel: ObservableObject {
         let previousMemberIDs = selectedLibrarySlimmingMemberIDs
         let resolvedClusters = resolveRestoredLibrarySlimmingMembers(result.clusters)
         let hiddenAssetIDs = librarySlimmingHiddenAssetIDs(in: resolvedClusters)
-        let originalMemberCounts = Dictionary(
-            uniqueKeysWithValues: result.clusters.map { ($0.id, $0.memberAssetIDs.count) }
-        )
-        var filteredClusters: [SlimmingCluster] = []
-        var presentations = resolvedClusters.compactMap { cluster in
-            let availableMembers = cluster.memberAssetIDs.filter {
+        var availableCount = 0
+        var presentations = resolvedClusters.enumerated().compactMap { index, cluster in
+            let availableMembers = hiddenAssetIDs.isEmpty ? cluster.memberAssetIDs : cluster.memberAssetIDs.filter {
                 !hiddenAssetIDs.contains($0)
             }
-            let originalMemberCount = originalMemberCounts[cluster.id]
-                ?? cluster.memberAssetIDs.count
+            let originalMemberCount = result.clusters[index].memberAssetIDs.count
             if availableMembers.count >= 2 {
                 let availableCluster = SlimmingCluster(
                     id: cluster.id,
@@ -4558,7 +4560,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     score: cluster.score,
                     modelIdentity: cluster.modelIdentity
                 )
-                filteredClusters.append(availableCluster)
+                availableCount += 1
                 if librarySlimmingClusterReviewDispositions[cluster.id] != nil,
                    availableMembers.count < originalMemberCount
                 {
@@ -4584,10 +4586,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 mediaKind: selectedMediaKind
             )
         }
-        let clusteredAssetIDs = Set(filteredClusters.flatMap(\.memberAssetIDs))
-        let seedOnlyAssetIDs = filteredClusters.isEmpty
+        let seedOnlyAssetIDs = availableCount == 0
             ? visibleUnclusteredLibrarySlimmingSeedAssetIDs(
-                excluding: clusteredAssetIDs,
                 pending: Set(result.pendingAnalysisAssetIDs)
             )
             : []
@@ -4599,56 +4599,57 @@ final class LibraryWorkspaceModel: ObservableObject {
                 )
             )
         }
-        librarySlimmingClusters = presentations
-        librarySlimmingPendingCount = result.pendingAnalysisAssetIDs.count
-        hasCompletedLibrarySlimmingScan = true
+        publishSlimmingValue(\.librarySlimmingClusters, presentations)
+        publishSlimmingValue(\.librarySlimmingPendingCount, result.pendingAnalysisAssetIDs.count)
+        publishSlimmingValue(\.hasCompletedLibrarySlimmingScan, true)
         if preserveSelection,
            let previousClusterID,
            let refreshedCluster = librarySlimmingClusters.first(where: {
                $0.id == previousClusterID
            })
         {
-            selectedLibrarySlimmingClusterID = previousClusterID
-            selectedLibrarySlimmingMemberIDs = previousMemberIDs.intersection(
+            publishSlimmingValue(\.selectedLibrarySlimmingClusterID, previousClusterID)
+            publishSlimmingValue(\.selectedLibrarySlimmingMemberIDs, previousMemberIDs.intersection(
                 refreshedCluster.memberAssetIDs
-            )
+            ))
             if let anchorID = librarySlimmingSelectionAnchorID,
                !refreshedCluster.memberAssetIDs.contains(anchorID)
             {
-                librarySlimmingSelectionAnchorID = nil
+                publishSlimmingValue(\.librarySlimmingSelectionAnchorID, nil)
             }
         } else {
-            selectedLibrarySlimmingClusterID = librarySlimmingClusters.first?.id
-            selectedLibrarySlimmingMemberIDs = []
-            librarySlimmingSelectionAnchorID = nil
+            publishSlimmingValue(\.selectedLibrarySlimmingClusterID, librarySlimmingClusters.first?.id)
+            publishSlimmingValue(\.selectedLibrarySlimmingMemberIDs, [])
+            publishSlimmingValue(\.librarySlimmingSelectionAnchorID, nil)
         }
         refreshSelectedLibrarySlimmingMemberSources()
         let unit = selectedMediaKind == .video ? "段" : "张"
         let mediaName = selectedMediaKind == .video ? "视频" : "照片"
-        if filteredClusters.isEmpty, !seedOnlyAssetIDs.isEmpty,
+        var status: String
+        if availableCount == 0, !seedOnlyAssetIDs.isEmpty,
            result.pendingAnalysisAssetIDs.isEmpty
         {
-            librarySlimmingStatusMessage =
+            status =
                 "未发现相似项；已保留 \(seedOnlyAssetIDs.count) \(unit)种子\(mediaName)，可继续选择操作。"
-        } else if filteredClusters.isEmpty, result.pendingAnalysisAssetIDs.isEmpty {
-            librarySlimmingStatusMessage = "已分析 \(result.analyzedAssetCount) \(unit)，未发现相同或相似簇。"
-        } else if filteredClusters.isEmpty {
-            librarySlimmingStatusMessage =
+        } else if availableCount == 0, result.pendingAnalysisAssetIDs.isEmpty {
+            status = "已分析 \(result.analyzedAssetCount) \(unit)，未发现相同或相似簇。"
+        } else if availableCount == 0 {
+            status =
                 "已分析 \(result.analyzedAssetCount) \(unit)，暂无成簇结果；\(result.pendingAnalysisAssetIDs.count) \(unit)因不可读取或格式问题待处理。"
         } else if result.pendingAnalysisAssetIDs.isEmpty {
-            librarySlimmingStatusMessage =
-                "完成：\(filteredClusters.count) 个簇 · 已分析 \(result.analyzedAssetCount) \(unit)。"
+            status =
+                "完成：\(availableCount) 个簇 · 已分析 \(result.analyzedAssetCount) \(unit)。"
         } else {
-            librarySlimmingStatusMessage =
-                "完成：\(filteredClusters.count) 个簇 · \(result.pendingAnalysisAssetIDs.count) \(unit)因不可读取或格式问题待处理。"
+            status =
+                "完成：\(availableCount) 个簇 · \(result.pendingAnalysisAssetIDs.count) \(unit)因不可读取或格式问题待处理。"
         }
         if let notice = result.photosOriginalVideoSummary?.caption {
-            librarySlimmingStatusMessage = (librarySlimmingStatusMessage ?? "") + " " + notice
+            status = status + " " + notice
         }
+        publishSlimmingValue(\.librarySlimmingStatusMessage, status)
     }
 
     private func visibleUnclusteredLibrarySlimmingSeedAssetIDs(
-        excluding clusteredAssetIDs: Set<UUID>,
         pending: Set<UUID>
     ) -> [UUID] {
         guard librarySlimmingAnalyzeMode == .seeds,
@@ -4664,7 +4665,6 @@ final class LibraryWorkspaceModel: ObservableObject {
         var seen = Set<UUID>()
         seeds = seeds.filter {
             seen.insert($0).inserted
-                && !clusteredAssetIDs.contains($0)
                 && !pending.contains($0)
         }
         if let recycle = librarySlimmingRecycle,
@@ -4687,13 +4687,14 @@ final class LibraryWorkspaceModel: ObservableObject {
         else {
             return clusters
         }
-        return clusters.compactMap { cluster in
+        // Restoration preserves the original index for historical member counts.
+        return clusters.map { cluster in
             var seen = Set<UUID>()
             let members = cluster.memberAssetIDs.compactMap { assetID -> UUID? in
                 let resolved = replacements[assetID] ?? assetID
                 return seen.insert(resolved).inserted ? resolved : nil
             }
-            guard !members.isEmpty else { return nil }
+            guard !members.isEmpty else { return cluster }
             let representative = replacements[cluster.representativeAssetID]
                 ?? cluster.representativeAssetID
             return SlimmingCluster(
@@ -4712,10 +4713,10 @@ final class LibraryWorkspaceModel: ObservableObject {
     private func librarySlimmingHiddenAssetIDs(
         in clusters: [SlimmingCluster]
     ) -> Set<UUID> {
-        let memberIDs = clusters.flatMap(\.memberAssetIDs)
-        guard !memberIDs.isEmpty else { return [] }
         var hidden = librarySlimmingRecyclePendingAssetIDs
         if let recycle = librarySlimmingRecycle {
+            let memberIDs = clusters.flatMap(\.memberAssetIDs)
+            guard !memberIDs.isEmpty else { return [] }
             hidden.formUnion(
                 (try? recycle.slimmingHiddenAssetIDs(from: memberIDs)) ?? []
             )
@@ -4742,7 +4743,9 @@ final class LibraryWorkspaceModel: ObservableObject {
 
         let memberIDs = Set(cluster.memberAssetIDs)
         for item in items where memberIDs.contains(item.assetID) {
-            librarySlimmingMemberSourceNames[item.assetID] = item.sourceDisplayName
+            if librarySlimmingMemberSourceNames[item.assetID] != item.sourceDisplayName {
+                librarySlimmingMemberSourceNames[item.assetID] = item.sourceDisplayName
+            }
         }
         let missingAssetIDs = cluster.memberAssetIDs.filter {
             librarySlimmingMemberSourceNames[$0] == nil
@@ -4750,20 +4753,38 @@ final class LibraryWorkspaceModel: ObservableObject {
         guard !missingAssetIDs.isEmpty else { return }
 
         let workspaceService = service
+        let clusterID = cluster.id
         librarySlimmingSourceLoadTask = Task { @MainActor [weak self] in
-            for assetID in missingAssetIDs {
+            var offset = 0
+            while offset < missingAssetIDs.count {
                 guard !Task.isCancelled else { return }
-                let sourceName: String
+                let end = min(offset + (offset == 0 ? 16 : 128), missingAssetIDs.count)
+                let ids = Array(missingAssetIDs[offset..<end])
+                let names: [UUID: String]
                 do {
-                    sourceName = try await Self.offMain(priority: .utility) {
-                        try workspaceService.fetchInspectorDetail(assetID: assetID)
-                            .sourceDisplayName
+                    names = try await Self.cancellableOffMain {
+                        try workspaceService.fetchSlimmingMemberSourceNames(assetIDs: ids)
                     }
                 } catch {
-                    sourceName = "来源不可用"
+                    guard !Task.isCancelled else { return }
+                    var recovered: [UUID: String] = [:]
+                    for id in ids {
+                        guard !Task.isCancelled else { return }
+                        recovered[id] = try? await Self.cancellableOffMain {
+                            try workspaceService.fetchInspectorDetail(assetID: id).sourceDisplayName
+                        }
+                    }
+                    names = recovered
                 }
-                guard !Task.isCancelled else { return }
-                self?.librarySlimmingMemberSourceNames[assetID] = sourceName
+                guard !Task.isCancelled, let self, selectedLibrarySlimmingClusterID == clusterID else { return }
+                var additions: [UUID: String] = [:]
+                for id in ids where librarySlimmingMemberSourceNames[id] == nil {
+                    additions[id] = names[id] ?? "来源不可用"
+                }
+                if !additions.isEmpty {
+                    librarySlimmingMemberSourceNames.merge(additions) { current, _ in current }
+                }
+                offset = end
             }
         }
     }
