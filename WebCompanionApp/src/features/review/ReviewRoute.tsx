@@ -18,7 +18,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { fetchSources } from '@/api/assets';
 import { fetchCapabilities } from '@/api/capabilities';
 import type { ReviewDecisionAction } from '@/api/contracts/review';
-import { errorMessage } from '@/api/errors';
+import { APIError, errorMessage } from '@/api/errors';
 import { fetchGeneralSettings } from '@/api/management';
 import {
   applyReviewDecision,
@@ -359,25 +359,67 @@ function ReviewQueue({
     : undefined;
   const queueLoading = queue.isPending || queue.isPlaceholderData;
   const refreshingScope = queue.isFetching && !queue.isFetchingNextPage;
+  async function reconcileReviewQueue() {
+    void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+    const updated = await queue.refetch();
+    if (updated.isSuccess) setDismissed(new Set());
+    return updated.isSuccess;
+  }
+
   const decision = useMutation({
     mutationFn: ({ assetIDs, action }: { assetIDs: string[]; action: ReviewDecisionAction }) =>
       applyReviewDecision(tagID, assetIDs, action),
-    onSuccess: (response, variables) => {
-      setDismissed((current) => new Set([...current, ...variables.assetIDs]));
+    onSuccess: async (response, variables) => {
+      const requested = variables.assetIDs.length;
+      const applied = response.appliedAssetCount;
       setSelected(new Set());
-      setUndoID(response.undoID);
-      setMessage(`已处理 ${String(response.appliedAssetCount)} 项建议。`);
-      void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+      if (applied === requested) {
+        setDismissed((current) => new Set([...current, ...variables.assetIDs]));
+        setUndoID(response.undoID);
+        setMessage(`已处理 ${String(applied)} 项建议。`);
+        void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+        return;
+      }
+
+      // The receipt gives a count, not an asset list. The latest server queue
+      // decides which items remain; don't locally hide or advance past them.
+      setUndoID(applied > 0 && applied < requested ? response.undoID : null);
+      const result =
+        applied > requested
+          ? 'Mac 回报的处理数量与请求不符，结果未确认。'
+          : applied === 0
+            ? 'Mac 未确认处理任何一项建议。'
+            : `Mac 确认处理 ${String(applied)} / ${String(requested)} 项，未说明具体项目。`;
+      setMessage(result);
+      const updated = await reconcileReviewQueue();
+      if (updated) setMessage(`${result}已重新读取当前队列。`);
     },
   });
   const undo = useMutation({
     mutationFn: (id: string) => undoReviewDecision(id),
-    onSuccess: (response) => {
-      setDismissed(new Set());
-      setUndoID(null);
-      setMessage(`已撤销并恢复 ${String(response.restoredAssetCount)} 项。`);
-      void queryClient.invalidateQueries({ queryKey: ['review-queue', tagID] });
-      void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+    onSuccess: async (response, id) => {
+      setUndoID((current) => current === id ? null : current);
+      setSelected(new Set());
+      const result = response.restoredAssetCount > 0
+        ? `已撤销并恢复 ${String(response.restoredAssetCount)} 项。`
+        : 'Mac 未确认恢复任何一项建议。';
+      setMessage(result);
+      await reconcileReviewQueue();
+    },
+    onError: async (error, id) => {
+      const terminal = error instanceof APIError && (error.status === 409 || error.status === 404);
+      if (!terminal) {
+        setMessage(errorMessage(error));
+        return;
+      }
+      setUndoID((current) => current === id ? null : current);
+      setSelected(new Set());
+      const result = error.status === 409
+        ? `未撤销：${errorMessage(error)}`
+        : '未撤销：这次撤销已过期。';
+      setMessage(result);
+      const updated = await reconcileReviewQueue();
+      if (updated) setMessage(`${result}已重新读取当前队列。`);
     },
   });
 
@@ -404,7 +446,8 @@ function ReviewQueue({
           : null;
       setMessage('');
       try {
-        await decision.mutateAsync({ assetIDs: uniqueAssetIDs, action });
+        const response = await decision.mutateAsync({ assetIDs: uniqueAssetIDs, action });
+        if (response.appliedAssetCount !== uniqueAssetIDs.length) return;
         const nextItem = continuation ?? remaining[0] ?? null;
         const nextItemKey = nextItem ? reviewItemKey(nextItem) : null;
         setActiveItemKey(nextItemKey);
@@ -463,6 +506,7 @@ function ReviewQueue({
       const currentItemKey = current ? reviewItemKey(current) : null;
       const currentIDs = selected.size ? [...selected] : current ? [current.assetID] : [];
       if ((event.metaKey || event.ctrlKey) && key === 'a') {
+        if (pending) return;
         setSelected(new Set(items.map((item) => item.assetID)));
       } else if (key === 'p') {
         void apply(currentIDs, 'accept', currentItemKey);
@@ -483,6 +527,7 @@ function ReviewQueue({
     deferAsset,
     items,
     moveActive,
+    pending,
     previewItemKey,
     queueLoading,
     resolvedActiveItemKey,
@@ -501,7 +546,7 @@ function ReviewQueue({
       <div className="workspace-state workspace-state-error" role="alert">
         <strong>无法载入审查队列</strong>
         <p>{errorMessage(queue.error)}</p>
-        <button className="button" onClick={() => void queue.refetch()} type="button">
+        <button className="button" onClick={() => void reconcileReviewQueue()} type="button">
           重试
         </button>
       </div>
@@ -592,7 +637,7 @@ function ReviewQueue({
           <strong>审查队列刷新失败</strong>
           <p>{errorMessage(queue.error)}</p>
           <p>保留上次载入的页面；重新读取前不能提交决定。</p>
-          <button className="button" onClick={() => void queue.refetch()} type="button">
+          <button className="button" onClick={() => void reconcileReviewQueue()} type="button">
             重试刷新
           </button>
         </div>
@@ -636,6 +681,7 @@ function ReviewQueue({
                 <label className="review-select">
                   <input
                     checked={checked}
+                    disabled={pending}
                     onChange={() =>
                       setSelected((current) => {
                         const next = new Set(current);
@@ -752,11 +798,7 @@ function ReviewQueue({
             <button
               className="button"
               disabled={pending}
-              onClick={() =>
-                void undo
-                  .mutateAsync(undoID)
-                  .catch((error: unknown) => setMessage(errorMessage(error)))
-              }
+              onClick={() => undo.mutate(undoID)}
               type="button"
             >
               <RotateCcw aria-hidden="true" size={14} /> 撤销

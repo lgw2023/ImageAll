@@ -80,9 +80,11 @@ function deferredResponse() {
 function renderReview({
   queue = () => queueResult(),
   overview = () => overviewResult(),
+  post = () => unavailable('测试中不允许写入'),
 }: {
   queue?: (url: URL) => Response | Promise<Response>;
   overview?: (url: URL) => Response | Promise<Response>;
+  post?: (path: string) => Response;
 } = {}) {
   const writes = vi.fn();
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -90,7 +92,7 @@ function renderReview({
     const url = new URL(href, 'https://imageall.test');
     if (init?.method === 'POST') {
       writes(url.pathname, init.body);
-      return unavailable('测试中不允许写入');
+      return post(url.pathname);
     }
     if (url.pathname === '/v1/review/queue') return queue(url);
     if (url.pathname === '/v1/review/overview') return overview(url);
@@ -225,5 +227,139 @@ describe('ReviewRoute queue state', () => {
     expect(screen.getByText('稍后处理：本项仍待审核，未提交接受或拒绝。')).toBeVisible();
     expect(screen.getByRole('button', { name: '接受 new.jpg' })).toBeEnabled();
     expect(writes).not.toHaveBeenCalled();
+  });
+});
+
+const undoReceiptID = '30000000-0000-4000-8000-000000000001';
+const operationID = '30000000-0000-4000-8000-000000000002';
+const decisionPath = '/v1/review/decisions/batch';
+const undoPath = '/v1/review/decisions/undo';
+
+function decisionReceipt(count: number) {
+  return Response.json({
+    operationID,
+    replayed: false,
+    appliedAssetCount: count,
+    undoID: undoReceiptID,
+  });
+}
+
+describe('ReviewRoute mutation receipts', () => {
+  it('keeps both requested rows until a partial receipt is reconciled; the unprocessed row stays', async () => {
+    let hasPosted = false;
+    const refreshedQueue = deferredResponse();
+    const { writes } = renderReview({
+      queue: () => (hasPosted ? refreshedQueue.promise : queueResult([oldItem, newItem])),
+      overview: () => overviewResult(tagA, 2),
+      post: () => {
+        hasPosted = true;
+        return decisionReceipt(1);
+      },
+    });
+    fireEvent.click(await screen.findByRole('checkbox', { name: '选择 old.jpg' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 new.jpg' }));
+    fireEvent.click(screen.getByRole('button', { name: /^接受$/ }));
+    expect(await screen.findByText(/Mac 确认处理 1 \/ 2 项/)).toBeVisible();
+    expect(screen.getByText('old.jpg')).toBeVisible();
+    expect(screen.getByText('new.jpg')).toBeVisible();
+    expect(screen.getByRole('button', { name: '接受 old.jpg' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: '选择 old.jpg' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '选择 old.jpg' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: '选择 new.jpg' })).not.toBeChecked();
+    refreshedQueue.finish(queueResult([newItem]));
+    expect(await screen.findByText(/已重新读取当前队列/)).toBeVisible();
+    expect(screen.queryByText('old.jpg')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '接受 new.jpg' })).toBeEnabled();
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveBeenCalledWith(decisionPath, expect.stringContaining(newItem.assetID));
+  });
+
+  it.each([
+    [0, /Mac 未确认处理任何一项建议/],
+    [2, /Mac 回报的处理数量与请求不符/],
+  ])('does not hide or advance the row on a %i-of-1 count', async (count, message) => {
+    const { writes } = renderReview({
+      queue: () => queueResult([oldItem, newItem]),
+      overview: () => overviewResult(tagA, 2),
+      post: () => decisionReceipt(count),
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
+    expect(await screen.findByText(/已重新读取当前队列/)).toHaveTextContent(message);
+    expect(screen.getByText('old.jpg').closest('article')).toHaveAttribute('aria-current', 'true');
+    expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps cached suggestions read-only when partial receipt reconciliation fails', async () => {
+    let queueFails = false;
+    const { writes } = renderReview({
+      queue: () => (queueFails ? unavailable('测试刷新失败') : queueResult([oldItem, newItem])),
+      overview: () => overviewResult(tagA, 2),
+      post: () => {
+        queueFails = true;
+        return decisionReceipt(0);
+      },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '拒绝 old.jpg' }));
+    expect(await screen.findByText('Mac 未确认处理任何一项建议。')).toBeVisible();
+    expect(await screen.findByRole('alert')).toHaveTextContent('审查队列刷新失败');
+    expect(screen.getByRole('button', { name: '拒绝 old.jpg' })).toBeDisabled();
+    fireEvent.keyDown(document.body, { key: 'x' });
+    expect(writes).toHaveBeenCalledTimes(1);
+    queueFails = false;
+    fireEvent.click(screen.getByRole('button', { name: '重试刷新' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '拒绝 old.jpg' })).toBeEnabled());
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([409, 404])(
+    'retires just the failed undo token and refreshes on HTTP %i',
+    async (status) => {
+      let recheckingUndo = false;
+      const refreshedQueue = deferredResponse();
+      const { writes } = renderReview({
+        queue: () => (recheckingUndo ? refreshedQueue.promise : queueResult([oldItem, newItem])),
+        overview: () => overviewResult(tagA, 2),
+        post: (path) => {
+          if (path === decisionPath) return decisionReceipt(1);
+          recheckingUndo = true;
+          return Response.json(
+            { code: status === 409 ? 'conflict' : 'notFound', message: '决定已变化或撤销已过期' },
+            { status },
+          );
+        },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
+      expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+      expect(screen.queryByText('old.jpg')).not.toBeInTheDocument();
+      fireEvent.click(await screen.findByRole('button', { name: '撤销' }));
+      expect(await screen.findByText(/^未撤销：/)).toBeVisible();
+      expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
+      refreshedQueue.finish(queueResult([oldItem]));
+      expect(await screen.findByText(/已重新读取当前队列/)).toBeVisible();
+      expect(await screen.findByRole('button', { name: '接受 old.jpg' })).toBeEnabled();
+      expect(screen.queryByText('new.jpg')).not.toBeInTheDocument();
+      expect(screen.queryByText(/已撤销并恢复/)).not.toBeInTheDocument();
+      expect(writes).toHaveBeenCalledTimes(2);
+      expect(writes).toHaveBeenLastCalledWith(undoPath, expect.stringContaining(undoReceiptID));
+    },
+  );
+
+  it('keeps the full application and successful undo behavior', async () => {
+    const { writes } = renderReview({
+      queue: () => queueResult([oldItem, newItem]),
+      overview: () => overviewResult(tagA, 2),
+      post: (path) =>
+        path === decisionPath
+          ? decisionReceipt(1)
+          : Response.json({ operationID, replayed: false, restoredAssetCount: 1 }),
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
+    expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+    expect(screen.queryByText('old.jpg')).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: '撤销' }));
+    expect(await screen.findByText('已撤销并恢复 1 项。')).toBeVisible();
+    expect(await screen.findByRole('button', { name: '接受 old.jpg' })).toBeEnabled();
+    expect(writes).toHaveBeenCalledTimes(2);
   });
 });

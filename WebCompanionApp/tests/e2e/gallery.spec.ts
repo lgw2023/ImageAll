@@ -981,6 +981,41 @@ test('viewer preloads adjacent items and supports keyboard navigation and image 
   await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
 });
 
+test('viewer shortcuts leave tag editing and nested deletion confirmation in control', async ({
+  page,
+}) => {
+  await installSyntheticAuthenticatedHost(page);
+  await page.goto('gallery');
+  await page.getByRole('button', { name: '查看 IMG_0001.jpg' }).dblclick();
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+
+  const input = page.getByRole('textbox', { name: '为当前照片新建标签' });
+  await input.fill('AB');
+  await input.press('Home');
+  await input.press('ArrowRight');
+  await expect(input).toBeFocused();
+  expect(await input.evaluate((element: HTMLInputElement) => element.selectionStart)).toBe(1);
+  await page.keyboard.type('+-');
+  await expect(input).toHaveValue('A+-B');
+  await expect(page.getByText('100%', { exact: true })).toBeVisible();
+
+  const deleteButton = page.getByRole('button', { name: '删除当前照片' });
+  await deleteButton.click();
+  const confirmation = page.getByRole('alertdialog', { name: '删除 IMG_0001.jpg？' });
+  await expect(confirmation.getByRole('button', { name: '取消' })).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowLeft');
+  await expect(confirmation).toBeVisible();
+  await expect(page).toHaveURL(/\/assets\/[^/]+$/);
+
+  await page.keyboard.press('Escape');
+  await expect(confirmation).toBeHidden();
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+  await expect(deleteButton).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('heading', { name: 'IMG_0002.jpg' })).toBeVisible();
+});
+
 test('viewer only downloads an iCloud preview after an explicit user request', async ({
   page,
 }, testInfo) => {

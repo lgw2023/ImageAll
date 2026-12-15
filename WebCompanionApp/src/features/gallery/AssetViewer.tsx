@@ -36,6 +36,7 @@ import { useCloudPreview } from './useCloudPreview';
 import { ActionToast } from './ActionToast';
 import { AssetDeletionDialog } from './AssetDeletionDialog';
 import { InlineTagCreateForm } from './InlineTagCreateForm';
+import { resolveAssetViewerShortcut } from './assetViewerShortcuts';
 import { useLocalSuggestions } from './useLocalSuggestions';
 
 type AssetViewerProps = {
@@ -263,36 +264,26 @@ export function AssetViewer({
     return () => cancelAnimationFrame(frame);
   }, [detail.data?.tags, mutationPending, tagFocusRequest]);
 
-  useEffect(() => {
-    const handleNavigation = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (event.key === 'ArrowLeft' && previousAsset) {
-        event.preventDefault();
-        onNavigate(previousAsset.id);
-      } else if (event.key === 'ArrowRight' && nextAsset) {
-        event.preventDefault();
-        onNavigate(nextAsset.id);
-      } else if (event.key === '+' || event.key === '=') {
-        event.preventDefault();
-        setZoom((value) => Math.min(4, value + 0.25));
-      } else if (event.key === '-') {
-        event.preventDefault();
-        setZoom((value) => Math.max(1, value - 0.25));
-      } else if (event.key === 'Delete' && !deletionRequested) {
-        const target = event.target;
-        const editing =
-          target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement ||
-          target instanceof HTMLSelectElement ||
-          (target instanceof HTMLElement && target.isContentEditable);
-        if (editing) return;
-        event.preventDefault();
-        setDeletionRequested(true);
-      }
-    };
-    window.addEventListener('keydown', handleNavigation);
-    return () => window.removeEventListener('keydown', handleNavigation);
-  }, [deletionRequested, nextAsset, onNavigate, previousAsset]);
+  function handleViewerKeyDown(event: React.KeyboardEvent<HTMLDialogElement>) {
+    if (deletionRequested) return;
+    const shortcut = resolveAssetViewerShortcut(event.nativeEvent, event.currentTarget);
+    if (shortcut === 'previous' && previousAsset) {
+      event.preventDefault();
+      onNavigate(previousAsset.id);
+    } else if (shortcut === 'next' && nextAsset) {
+      event.preventDefault();
+      onNavigate(nextAsset.id);
+    } else if (shortcut === 'zoomIn') {
+      event.preventDefault();
+      setZoom((value) => Math.min(4, value + 0.25));
+    } else if (shortcut === 'zoomOut') {
+      event.preventDefault();
+      setZoom((value) => Math.max(1, value - 0.25));
+    } else if (shortcut === 'delete') {
+      event.preventDefault();
+      setDeletionRequested(true);
+    }
+  }
 
   async function requestOpenOriginal() {
     setOpeningOriginal(true);
@@ -348,9 +339,11 @@ export function AssetViewer({
       aria-labelledby="asset-viewer-title"
       className="asset-viewer"
       onCancel={(event) => {
+        if (event.target !== event.currentTarget || event.defaultPrevented) return;
         event.preventDefault();
         onClose();
       }}
+      onKeyDown={handleViewerKeyDown}
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
