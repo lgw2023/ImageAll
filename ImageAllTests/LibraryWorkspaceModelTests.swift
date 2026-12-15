@@ -5421,7 +5421,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(service.reconcileRunCount, 1)
     }
 
-    func testFirstUseGuideAppearsOnlyUntilTheNewCatalogGetsItsFirstSetupFact() async {
+    func testPresetTagsDoNotHideFirstMediaSourceOnboarding() async {
         let service = FakeLibraryWorkspaceService(
             connectedSource: LibrarySourceSummary(
                 id: UUID(),
@@ -5434,11 +5434,61 @@ final class LibraryWorkspaceModelTests: XCTestCase {
 
         await model.start()
 
-        XCTAssertTrue(model.showsFirstUseGuide)
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+        XCTAssertTrue(model.showsSourceOnboardingPresetTags)
 
         await model.installPresetTags()
 
-        XCTAssertFalse(model.showsFirstUseGuide)
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+        XCTAssertFalse(model.showsSourceOnboardingPresetTags)
+    }
+
+    func testFirstMediaSourceOnboardingDoesNotAppearInFilteredGrid() async {
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: UUID(), displayName: "Fixture", state: .active),
+            reconciledItems: []
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        XCTAssertFalse(model.canSetUpFirstMediaSource)
+
+        await model.start()
+        XCTAssertTrue(model.canSetUpFirstMediaSource)
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+
+        await model.applySearchText("无匹配")
+        XCTAssertTrue(model.canSetUpFirstMediaSource) // The overview is unfiltered.
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+
+        await model.applySearchText("")
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+
+        await model.toggleAvailabilityFilter(.available)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+        await model.toggleAvailabilityFilter(.available)
+
+        let navigation = model.beginBrowsingNavigation()
+        await model.navigate(to: .favorites, requestID: navigation)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+    }
+
+    func testFirstMediaSourceOnboardingDoesNotAppearForConnectedEmptySource() async {
+        let source = LibrarySourceSummary(id: UUID(), displayName: "Empty folder", state: .active)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: source,
+            reconciledItems: [],
+            startsConnected: true,
+            hasPendingCatalogReconcileJobs: false
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.start()
+
+        XCTAssertEqual(model.sources.map(\.id), [source.id])
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertFalse(model.canSetUpFirstMediaSource)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+
+        await model.selectSource(source.id)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
     }
 
     func testRescanSelectedPhotosSourceQueuesIncrementalSync() async {

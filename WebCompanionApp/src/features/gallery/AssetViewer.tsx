@@ -124,6 +124,16 @@ export function AssetViewer({
 }: AssetViewerProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const mediaRef = useRef<HTMLDivElement>(null);
+  const videoRef = useCallback((video: HTMLVideoElement | null) => {
+    if (!video) return;
+    return () =>
+      queueMicrotask(() => {
+        if (video.isConnected) return;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      });
+  }, []);
   const suggestionListRef = useRef<HTMLDivElement>(null);
   const tagGroupToggleRefs = useRef(new Map<string, HTMLButtonElement>());
   const panStart = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
@@ -454,6 +464,7 @@ export function AssetViewer({
               ) : resolvedMediaKind(detail.data) === 'video' ? (
                 <video
                   key={`${detail.data.assetID}:${String(detail.data.contentRevision)}:${String(previewReloadGeneration)}`}
+                  ref={videoRef}
                   aria-label="视频播放"
                   preload="metadata"
                   controls

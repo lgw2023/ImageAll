@@ -128,7 +128,9 @@ extension RemoteHTTPServerTests {
         let presentation = LocalSharePresentation.resolve(task: phone.task, selectedCount: 1,
             canReadPhotos: true, needsFullAccess: false, connected: false, awaitingConsent: false,
             otherWork: false, selectionMatches: true)
-        XCTAssertEqual(presentation.title, "传输完成 · 可以拔线")
+        XCTAssertEqual(presentation.title, "Mac 已接管 · 状态待刷新")
+        XCTAssertTrue(presentation.canDisconnectPhone)
+        XCTAssertNil(presentation.confirmedMacPhase)
         XCTAssertEqual(presentation.action, .macNextStep)
         try JSONEncoder().encode(phone).write(to: root.appendingPathComponent("phone-task.json"), options: .atomic)
         await server.stop()

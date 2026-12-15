@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct ImageAllApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    @State private var settingsSection: AppModelSettingsSection = .general
     @StateObject private var startupModel: CatalogStartupModel
     @StateObject private var modelSettingsModel: AppModelSettingsModel
     @StateObject private var idlePrewarmSettingsModel: IdleThumbnailPrewarmSettingsModel
@@ -53,7 +54,8 @@ struct ImageAllApp: App {
                 model: modelSettingsModel,
                 idlePrewarmSettings: idlePrewarmSettingsModel,
                 toolbarDisplayModeSettings: toolbarDisplayModeSettingsModel,
-                photosOriginalStorageSettings: photosOriginalStorageSettingsModel
+                photosOriginalStorageSettings: photosOriginalStorageSettingsModel,
+                selectedSection: $settingsSection
             )
             .onAppear { attachSettingsPortsIfReady() }
             .onChange(of: startupModel.workspaceModel != nil) { _, _ in
@@ -71,7 +73,8 @@ struct ImageAllApp: App {
                 },
                 onRetryBootstrap: {
                     startupModel.retryBootstrap()
-                }
+                },
+                selectPhoneImportSettings: { settingsSection = .devicesAndImport }
             )
             .environmentObject(toolbarDisplayModeSettingsModel)
             .task { await modelSettingsModel.start() }

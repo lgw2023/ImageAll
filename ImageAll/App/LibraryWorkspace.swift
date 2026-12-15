@@ -5425,8 +5425,19 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    var showsFirstUseGuide: Bool {
-        phase == .empty && sources.isEmpty && items.isEmpty && tags.isEmpty
+    /// Source setup is for an initialized catalog with no sources, not a no-result query.
+    var canSetUpFirstMediaSource: Bool {
+        (phase == .empty || phase == .content || phase == .failed(.connectionFailed))
+            && sources.isEmpty && items.isEmpty
+    }
+
+    var showsSourceOnboardingPresetTags: Bool {
+        canSetUpFirstMediaSource && tags.isEmpty
+    }
+
+    var showsSourceOnboardingInGrid: Bool {
+        canSetUpFirstMediaSource && reviewMode == nil && !isBrowsingFavorites
+            && selectedFolderScope == nil && !hasNarrowedLibrarySlimmingUniverse
     }
 
     var canUndoTagMutation: Bool {
@@ -13810,6 +13821,7 @@ private struct SourceLifecycleConfirmationModifier: ViewModifier {
 }
 
 struct LibraryWorkspaceView: View {
+    @Environment(\.openSettings) private var openSettings
     @EnvironmentObject private var toolbarDisplayModeSettings: ToolbarDisplayModeSettingsModel
     private static let sourceDropRowHeight: CGFloat = 40
     private static let sourceReorderCoordinateSpace = "library-source-reorder"
@@ -13841,8 +13853,15 @@ struct LibraryWorkspaceView: View {
     ]
 
     @ObservedObject var model: LibraryWorkspaceModel
-    init(model: LibraryWorkspaceModel, initialSelection: LibrarySidebarSelection? = nil) {
+    private let selectPhoneImportSettings: (() -> Void)?
+
+    init(
+        model: LibraryWorkspaceModel,
+        initialSelection: LibrarySidebarSelection? = nil,
+        selectPhoneImportSettings: (() -> Void)? = nil
+    ) {
         self.model = model
+        self.selectPhoneImportSettings = selectPhoneImportSettings
         if let initialSelection { _selection = State(initialValue: initialSelection) }
     }
     @State private var selection: LibrarySidebarSelection? = .galleryOverview
@@ -14140,9 +14159,13 @@ struct LibraryWorkspaceView: View {
     private var workspaceDetail: AnyView {
         switch selection {
         case .galleryOverview:
-            AnyView(GalleryOverviewView(model: model)
-                .equatable()
-                .navigationTitle("图库总览"))
+            AnyView(GalleryOverviewView(
+                model: model,
+                sourceOnboarding: model.canSetUpFirstMediaSource ? sourceOnboarding : nil,
+                hasIndexedAssets: !model.items.isEmpty
+            )
+            .equatable()
+            .navigationTitle("图库总览"))
         case .timeStory:
             AnyView(storyWorkspaceContent.navigationTitle("时光故事"))
         case .worldMap:
@@ -16288,6 +16311,26 @@ struct LibraryWorkspaceView: View {
         .padding(.bottom, 10)
     }
 
+    private var sourceOnboarding: GallerySourceOnboardingView {
+        let onOpenPhoneImport = selectPhoneImportSettings.map { selectTab in
+            { () -> Void in
+                selectTab()
+                openSettings()
+            }
+        }
+        return GallerySourceOnboardingView(
+            model: model,
+            onConnectPhotos: { showPhotosConnectionExplanation = true },
+            onOpenPhoneImport: onOpenPhoneImport
+        )
+    }
+
+    private var showsSourceOnboarding: Bool {
+        (selection == .all || selection == nil) && model.showsSourceOnboardingInGrid
+            // The search field changes before the model's debounced query does.
+            && TagNameNormalizer.trimUnicodeWhiteSpace(searchText).isEmpty
+    }
+
     @ViewBuilder
     private var libraryContentBody: some View {
         switch model.phase {
@@ -16298,45 +16341,10 @@ struct LibraryWorkspaceView: View {
             ProgressView("正在扫描照片…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .empty:
-            if model.showsFirstUseGuide {
-                ContentUnavailableView {
-                    Label("开始建立你的照片资料库", systemImage: "photo.stack")
-                } description: {
-                    Text("连接一个照片来源，也可以添加一组可编辑的常用标签。常用标签不会分析照片，也不会自动应用到任何照片。")
-                } actions: {
-                    Button("连接照片文件夹…") {
-                        Task { await model.connectFolder() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .persistentHelp("选择本地文件夹作为照片来源；ImageAll 只索引，不修改原文件。")
-                    Button("连接 Apple Photos…") {
-                        showPhotosConnectionExplanation = true
-                    }
-                    .buttonStyle(.bordered)
-                    .persistentHelp("请求照片访问权限，并连接当前系统 Apple Photos 图库。")
-                    Button("添加常用标签") {
-                        Task { await model.installPresetTags() }
-                    }
-                    .buttonStyle(.bordered)
-                    .persistentHelp("安装一组可编辑的常用标签；不会分析照片或自动应用标签。")
-                }
+            if showsSourceOnboarding {
+                sourceOnboarding
             } else {
-                ContentUnavailableView {
-                    Label("ImageAll 在原位置读取照片", systemImage: "photo.stack")
-                } description: {
-                    Text("不会导入、移动、重命名或删除原图。索引、标签和缩略图保存在 ImageAll 自己的应用容器中。")
-                } actions: {
-                    Button("连接照片文件夹…") {
-                        Task { await model.connectFolder() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .persistentHelp("选择本地文件夹作为照片来源；ImageAll 只索引，不修改原文件。")
-                    Button("连接 Apple Photos…") {
-                        showPhotosConnectionExplanation = true
-                    }
-                    .buttonStyle(.bordered)
-                    .persistentHelp("请求照片访问权限，并连接当前系统 Apple Photos 图库。")
-                }
+                ContentUnavailableView("当前范围没有媒体", systemImage: "photo.stack")
             }
         case .content:
             if case .overview = model.reviewMode {
@@ -16390,7 +16398,9 @@ struct LibraryWorkspaceView: View {
                     .buttonStyle(.bordered)
                 }
             } else if model.items.isEmpty {
-                if selection == .untagged {
+                if showsSourceOnboarding {
+                    sourceOnboarding
+                } else if selection == .untagged {
                     ContentUnavailableView {
                         Label(
                             "当前范围没有无标签\(model.selectedMediaKind.displayName)",
@@ -16421,6 +16431,8 @@ struct LibraryWorkspaceView: View {
                         }
                         .persistentHelp("清除可用状态和文件格式条件，恢复显示当前范围内的全部照片。")
                     }
+                } else if model.sources.isEmpty {
+                    ContentUnavailableView("当前范围没有媒体", systemImage: "photo.stack")
                 } else {
                     if model.selectedSourceIsPhotos {
                         if let unavailableSource = model.selectedUnavailablePhotosSource {
@@ -16516,16 +16528,20 @@ struct LibraryWorkspaceView: View {
                 }
             }
         case let .failed(error):
-            ContentUnavailableView {
-                Label(errorTitle(error), systemImage: "exclamationmark.triangle")
-            } description: {
-                Text("原照片没有被修改。请检查来源是否仍可用、授权是否有效，然后重试。")
-            } actions: {
-                Button("重试") {
-                    Task { await model.rescan() }
+            if error == .connectionFailed && showsSourceOnboarding {
+                sourceOnboarding
+            } else {
+                ContentUnavailableView {
+                    Label(errorTitle(error), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("原照片没有被修改。请检查来源是否仍可用、授权是否有效，然后重试。")
+                } actions: {
+                    Button("重试") {
+                        Task { await model.rescan() }
+                    }
+                    .disabled(model.sources.isEmpty)
+                    .persistentHelp("重新访问当前来源并再次扫描；不会修改原照片。")
                 }
-                .disabled(model.sources.isEmpty)
-                .persistentHelp("重新访问当前来源并再次扫描；不会修改原照片。")
             }
         }
     }

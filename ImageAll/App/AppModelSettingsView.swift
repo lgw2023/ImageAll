@@ -402,15 +402,22 @@ struct StandardSceneSettingsSection: View {
     }
 }
 
+enum AppModelSettingsSection: Hashable {
+    case general
+    case devicesAndImport
+    case openMontage
+}
+
 struct AppModelSettingsView: View {
     @ObservedObject var model: AppModelSettingsModel
     @ObservedObject var idlePrewarmSettings: IdleThumbnailPrewarmSettingsModel
     @ObservedObject var toolbarDisplayModeSettings: ToolbarDisplayModeSettingsModel
     @ObservedObject var photosOriginalStorageSettings: PhotosOriginalStorageSettingsModel
+    @Binding var selectedSection: AppModelSettingsSection
     @State private var showingOverrides = false
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedSection) {
             Form {
                 Section("界面") {
                     Picker(
@@ -534,12 +541,15 @@ struct AppModelSettingsView: View {
             .formStyle(.grouped)
             .padding(12)
             .tabItem { Label("通用", systemImage: "gearshape") }
+            .tag(AppModelSettingsSection.general)
 
             DevicePhotoImportSettingsView()
                 .tabItem { Label("设备与导入", systemImage: "iphone") }
+                .tag(AppModelSettingsSection.devicesAndImport)
 
             OpenMontageIntegrationSettingsView()
                 .tabItem { Label("OpenMontage", systemImage: "film.stack") }
+                .tag(AppModelSettingsSection.openMontage)
 
         }
         .frame(width: 680, height: 620)

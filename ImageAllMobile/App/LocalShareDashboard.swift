@@ -143,7 +143,10 @@ struct LocalShareDashboard<Options: View>: View {
             }
             Section("当前任务") {
                 VStack(alignment: .leading, spacing: 8) {
-                    if !pinsHandoffStatus { taskLabel }
+                    if !pinsHandoffStatus {
+                        taskLabel
+                        if presentation.canDisconnectPhone { LocalShareHandoffIndicator() }
+                    }
                     Text(presentation.message).font(.subheadline)
                     if presentation.isError, let detail {
                         Text(detail).font(.footnote).foregroundStyle(.orange).lineLimit(2)
@@ -182,7 +185,10 @@ struct LocalShareDashboard<Options: View>: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 6) {
-                if pinsHandoffStatus { taskLabel }
+                if pinsHandoffStatus {
+                    taskLabel
+                    if presentation.canDisconnectPhone { LocalShareHandoffIndicator() }
+                }
                 primaryButton.disabled(!presentation.isEnabled)
                 .accessibilityIdentifier("share.primary")
                 if !pinsHandoffStatus && !dynamicTypeSize.isAccessibilitySize {
@@ -197,11 +203,13 @@ struct LocalShareDashboard<Options: View>: View {
 
     private var taskLabel: some View {
         Label(presentation.title, systemImage: taskSymbol)
-            .font(.headline).foregroundStyle(presentation.isError ? Color.orange : Color.primary)
+            .font(.headline)
+            .foregroundStyle(presentation.isError || presentation.needsMacAttention ? Color.orange : Color.primary)
     }
 
     private var taskSymbol: String {
-        switch presentation.action {
+        if presentation.needsMacAttention { return "exclamationmark.circle.fill" }
+        return switch presentation.action {
         case .resume: "pause.circle.fill"
         case .retry: "exclamationmark.triangle.fill"
         case .pause: "arrow.up.circle.fill"
@@ -375,15 +383,29 @@ struct LocalShareSelectionPage<AddContent: View, Recovery: View>: View {
     }
 }
 
+struct LocalShareHandoffIndicator: View {
+    var body: some View {
+        Label("本批传输完成 · 可以拔线", systemImage: "cable.connector")
+            .font(.subheadline.weight(.semibold))
+            .accessibilityIdentifier("share.handoff.canDisconnect")
+    }
+}
+
 struct LocalShareMacNextStep: View {
     var isBrowsable = false
     var macOwnsProcessing = false
+    var needsMacAttention = false
     var body: some View {
         List {
             if isBrowsable {
                 Section("在 Mac 浏览已导入内容") {
                     Label("打开主窗口左侧“iPhone · 已导入 Mac”", systemImage: "photo.on.rectangle")
                     Text("可以浏览照片、播放视频，并展开来源相簿。")
+                }
+            } else if needsMacAttention {
+                Section("在原 Mac 处理此批次") {
+                    Label("打开 Mac“设置 → 设备与导入”", systemImage: "desktopcomputer")
+                    Text("查看此批次的原因和恢复操作。刷新状态不会重传手机原件。")
                 }
             } else if macOwnsProcessing {
                 Section("Mac 会独立完成") {

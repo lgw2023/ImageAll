@@ -5,24 +5,30 @@ struct RootView: View {
     let workspaceModel: LibraryWorkspaceModel?
     var onCancelStorageMigration: (() -> Void)?
     var onRetryBootstrap: (() -> Void)?
+    var selectPhoneImportSettings: (() -> Void)?
 
     init(
         presentation: StartupPresentation,
         workspaceModel: LibraryWorkspaceModel? = nil,
         onCancelStorageMigration: (() -> Void)? = nil,
-        onRetryBootstrap: (() -> Void)? = nil
+        onRetryBootstrap: (() -> Void)? = nil,
+        selectPhoneImportSettings: (() -> Void)? = nil
     ) {
         self.presentation = presentation
         self.workspaceModel = workspaceModel
         self.onCancelStorageMigration = onCancelStorageMigration
         self.onRetryBootstrap = onRetryBootstrap
+        self.selectPhoneImportSettings = selectPhoneImportSettings
     }
 
     var body: some View {
         switch presentation.catalogState {
         case .catalogReady:
             if let workspaceModel {
-                LibraryWorkspaceView(model: workspaceModel)
+                LibraryWorkspaceView(
+                    model: workspaceModel,
+                    selectPhoneImportSettings: selectPhoneImportSettings
+                )
             } else {
                 startupStatus
             }

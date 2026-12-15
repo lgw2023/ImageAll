@@ -129,7 +129,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     };
     const supportsEvents = capabilities.data.capabilities.includes('events');
     if (session.session?.authMode !== 'pairedDevice' || !supportsEvents) {
+      const controller = new AbortController();
       queueMicrotask(() => {
+        if (controller.signal.aborted) return;
         setPhase('online');
         setDetail(
           session.session?.authMode === 'account'
@@ -138,8 +140,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         );
       });
       const poll = window.setInterval(() => {
-        void restoreSession()
+        void restoreSession(controller.signal)
           .then(async () => {
+            if (controller.signal.aborted) return;
             setPhase('online');
             await Promise.all([
               invalidate(['capabilities']),
@@ -148,6 +151,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
             ]);
           })
           .catch((error: unknown) => {
+            if (controller.signal.aborted) return;
             setPhase('offline');
             setDetail(errorMessage(error));
             if (error instanceof APIError && error.status === 401) {
@@ -155,7 +159,10 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
             }
           });
       }, 10_000);
-      return () => window.clearInterval(poll);
+      return () => {
+        controller.abort();
+        window.clearInterval(poll);
+      };
     }
 
     let disposed = false;
@@ -168,12 +175,13 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       setDetail(attempt === 0 ? '正在建立实时连接。' : '正在重新连接，同时保留当前工作区。');
       socket = new WebSocket(websocketURL());
       socket.addEventListener('open', () => {
+        if (disposed) return;
         reconnectAttempt.current = 0;
         setPhase('online');
         setDetail('实时连接正常。');
       });
       socket.addEventListener('message', (message) => {
-        if (typeof message.data !== 'string') return;
+        if (disposed || typeof message.data !== 'string') return;
         try {
           const parsed = remoteEventSchema.safeParse(JSON.parse(message.data) as unknown);
           if (parsed.success) void invalidateForEvent(parsed.data, invalidate);

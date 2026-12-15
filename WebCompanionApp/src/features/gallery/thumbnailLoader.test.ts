@@ -60,6 +60,36 @@ describe('ThumbnailLoader', () => {
     expect(revoked).toHaveLength(3);
   });
 
+  it('revokes cached URLs and never reuses a late thumbnail after session disposal', async () => {
+    const finish: ((blob: Blob) => void)[] = [];
+    const createObjectURL = vi.fn().mockReturnValueOnce('blob:old').mockReturnValueOnce('blob:new');
+    const revokeObjectURL = vi.fn();
+    const loader = new ThumbnailLoader({
+      fetchBlob: () =>
+        new Promise((resolve) => {
+          finish.push(resolve);
+        }),
+      createObjectURL,
+      revokeObjectURL,
+    });
+    const ready = loader.acquire('/thumbnail/ready');
+    finish[0]?.(new Blob());
+    await expect(ready.promise).resolves.toBe('blob:old');
+    const pending = loader.acquire('/thumbnail/pending');
+    const pendingOutcome = expect(pending.promise).rejects.toMatchObject({ name: 'AbortError' });
+
+    loader.dispose();
+    await pendingOutcome;
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:old');
+
+    const next = loader.acquire('/thumbnail/pending');
+    finish[1]?.(new Blob()); // Simulates a fetch implementation that ignored abort.
+    finish[2]?.(new Blob());
+    await expect(next.promise).resolves.toBe('blob:new');
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
+    loader.dispose();
+  });
+
   it('aborts an in-flight request after rapid-scroll release', async () => {
     const observedSignals: AbortSignal[] = [];
     const loader = new ThumbnailLoader({

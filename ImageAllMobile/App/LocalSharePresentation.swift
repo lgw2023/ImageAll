@@ -363,6 +363,12 @@ struct LocalSharePresentation {
     let action: Action
     let isEnabled: Bool
     let isError: Bool
+    // The durable receipt answers whether the phone can disconnect. A validated
+    // observation from the original Mac answers what remains to be done there.
+    var canDisconnectPhone = false
+    var confirmedMacPhase: RemoteImportTaskStatus.Phase? = nil
+
+    var needsMacAttention: Bool { confirmedMacPhase == .needsAttention }
 
     static func resolve(task: LocalShareTask, selectedCount: Int, canReadPhotos: Bool,
         needsFullAccess: Bool, connected: Bool, awaitingConsent: Bool,
@@ -376,39 +382,47 @@ struct LocalSharePresentation {
         }
         if task.phase == .running || task.phase == .pausing {
             let title = task.phase == .pausing ? "正在暂停" : (transferPhase == "传输原件" ? "正在传输" : "正在准备与核对")
-            return state(title, "本次 \(task.itemCount) 项 → \(task.target)。请保持 App 在前台与连接，出现“传输完成 · 可以拔线”后再断开。",
+            return state(title, "本次 \(task.itemCount) 项 → \(task.target)。请保持 App 在前台与连接，出现“本批传输完成 · 可以拔线”后再断开。",
                          task.phase == .pausing ? "正在暂停…" : "暂停导入", .pause,
                          enabled: task.phase != .pausing)
         }
         if otherWork { return state("正在处理更多操作", "请等待当前操作结束。", "正在处理…", .none, enabled: false) }
         if task.phase == .received {
             let received = task.receivedItemCount ?? task.itemCount
-            if task.macOwnsProcessing == true {
-                if connected && targetMatches, let status = task.macStatus, status.phase == .browsable {
-                    return state("已导入 Mac · 可浏览", "\(received) 项已加入 Mac 图库。可以拔线，手机原件保留。", "查看 Mac 浏览入口", .macNextStep)
-                }
-                return state("传输完成 · 可以拔线", "\(received) 项已由 Mac 接管。核验、入库和收尾会在 Mac 独立完成；进度或问题请在 Mac“设备与导入”查看，无需保持手机在线。", "查看 Mac 进度", .macNextStep)
-            }
+            let handedOff = task.macOwnsProcessing == true
             // A sealed subset is this task's delivered scope. Historical
             // selection differences do not imply an outstanding user intention.
-            if !connected || !targetMatches {
+            if !handedOff && (!connected || !targetMatches) {
                 return state("Mac 已接收 · 状态待刷新", "请连接原 Mac 核对入库结果。", "恢复 Mac 连接", .connect)
             }
-            if let status = task.macStatus {
-                switch status.phase {
-                case .browsable:
-                    return state("已导入 Mac · 可浏览", "\(received) 项已发布到 Mac 图库。在 Mac 左侧打开“iPhone · 已导入 Mac”。此导入流程不会删除手机原件。", "查看 Mac 浏览入口", .macNextStep)
-                case .verifying:
-                    return state("Mac 正在验证与入库", "Mac 正在核对接收包、复制并验证独立副本。此阶段是本地读盘，不是重新上传。", "查看 Mac 进度", .macNextStep)
-                case .publishing:
-                    return state("Mac 正在发布来源", "副本已入库，正在核查归档并加入主图库。", "查看 Mac 进度", .macNextStep)
-                case .needsAttention:
-                    return state("Mac 导入需要处理", "Mac 尚未确认来源可浏览。请在“设备与导入”查看失败或中断原因，再手动继续；刷新不会重新上传。", "查看 Mac 处理步骤", .macNextStep, error: true)
-                case .awaitingImport:
-                    return state("Mac 已接收 · 待入库", "本次 \(received) 项已发送到 \(task.target)。请在 Mac“设备与导入”点击“导入照片与信息”。", "查看 Mac 入库步骤", .macNextStep)
-                }
+            let macPhase = connected && targetMatches ? task.macStatus?.phase : nil
+            func receivedState(_ title: String, _ message: String, _ button: String) -> Self {
+                Self(title: title, message: message, buttonTitle: button, action: .macNextStep,
+                     isEnabled: true, isError: false, canDisconnectPhone: handedOff, confirmedMacPhase: macPhase)
             }
-            return state("Mac 已接收 · 状态待核对", "本次 \(received) 项已发送到 \(task.target)。正在等待 Mac 的入库与发布结果。", "查看 Mac 入库步骤", .macNextStep)
+            switch macPhase {
+            case .browsable:
+                return receivedState("已导入 Mac · 可浏览", "\(received) 项已发布到 Mac 图库。在 Mac 左侧打开“iPhone · 已导入 Mac”。手机原件保留。", "查看 Mac 浏览入口")
+            case .verifying:
+                return receivedState("Mac 正在验证与入库", "Mac 正在核对接收包、复制并验证独立副本。此阶段是本地读盘，不是重新上传。", "查看 Mac 进度")
+            case .publishing:
+                return receivedState("Mac 正在发布来源", "副本已入库，正在核查归档并加入主图库。", "查看 Mac 进度")
+            case .needsAttention:
+                let message = handedOff
+                    ? "本次 \(received) 项已由 Mac 接管，但还不能浏览。请在 Mac“设备与导入”查看原因并处理，不用重新上传。"
+                    : "Mac 尚未确认来源可浏览。请在“设备与导入”查看失败或中断原因，再手动继续；刷新不会重新上传。"
+                return receivedState("Mac 导入需要处理", message, "查看 Mac 处理步骤")
+            case .awaitingImport:
+                if handedOff {
+                    return receivedState("Mac 已接管 · 等待入库", "本次 \(received) 项已由 Mac 接管。Mac 将独立处理，无需在手机上再次发送。", "查看 Mac 进度")
+                }
+                return receivedState("Mac 已接收 · 待入库", "本次 \(received) 项已发送到 \(task.target)。请在 Mac“设备与导入”点击“导入照片与信息”。", "查看 Mac 入库步骤")
+            case nil:
+                if handedOff {
+                    return receivedState("Mac 已接管 · 状态待刷新", "本次 \(received) 项已由 Mac 接管。尚未取得入库结果，可在 Mac“设备与导入”查看。", "查看 Mac 进度")
+                }
+                return receivedState("Mac 已接收 · 状态待核对", "本次 \(received) 项已发送到 \(task.target)。正在等待 Mac 的入库与发布结果。", "查看 Mac 入库步骤")
+            }
         }
         if task.phase == .paused || task.phase == .failed {
             let title = task.phase == .paused ? "已暂停" : "导入未完成"

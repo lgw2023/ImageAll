@@ -4,9 +4,12 @@ import SwiftUI
 struct GalleryOverviewView: View, Equatable {
     // The workspace supplies actions. The snapshot and loading state drive rendering.
     let model: LibraryWorkspaceModel
+    let sourceOnboarding: GallerySourceOnboardingView?
+    let hasIndexedAssets: Bool
     @State private var snapshot: GalleryOverviewSnapshot?
     @State private var isLoading = false
     @State private var loadFailed = false
+    @State private var needsFirstAssetsRefresh = false
     @State private var refreshedAt: Date?
 
     private let photoColor = Color(red: 0.18, green: 0.55, blue: 0.82)
@@ -14,6 +17,8 @@ struct GalleryOverviewView: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model
+            && (lhs.sourceOnboarding == nil) == (rhs.sourceOnboarding == nil)
+            && lhs.hasIndexedAssets == rhs.hasIndexedAssets
     }
 
     var body: some View {
@@ -35,6 +40,14 @@ struct GalleryOverviewView: View, Equatable {
         }
         .background(overviewBackground)
         .task { await refresh() }
+        .onChange(of: hasIndexedAssets) { _, indexed in
+            guard indexed, (snapshot?.totalCount ?? 0) == 0 else { return }
+            if isLoading {
+                needsFirstAssetsRefresh = true
+            } else {
+                Task { await refresh() }
+            }
+        }
         .accessibilityIdentifier("galleryOverview")
     }
 
@@ -44,12 +57,17 @@ struct GalleryOverviewView: View, Equatable {
                 hero(snapshot)
 
                 if snapshot.totalCount == 0 {
-                    ContentUnavailableView {
-                        Label("图库还没有内容", systemImage: "photo.stack")
-                    } description: {
-                        Text("连接来源并完成索引后，这里会显示照片、视频、来源与标签统计。")
+                    if let sourceOnboarding {
+                        sourceOnboarding
+                            .frame(maxWidth: .infinity, minHeight: 320)
+                    } else {
+                        ContentUnavailableView {
+                            Label("图库还没有内容", systemImage: "photo.stack")
+                        } description: {
+                            Text("来源完成索引后，这里会显示照片、视频与标签统计。")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 320)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 320)
                 } else {
                     headlineMetrics(snapshot)
                     mediaLedger(snapshot)
@@ -528,6 +546,70 @@ struct GalleryOverviewView: View, Equatable {
             loadFailed = true
         }
         isLoading = false
+        if needsFirstAssetsRefresh {
+            needsFirstAssetsRefresh = false
+            if snapshot?.totalCount == 0 {
+                await refresh()
+            }
+        }
+    }
+}
+
+/// Shared by the unfiltered grid and the overview, with the existing authorization entry points.
+struct GallerySourceOnboardingView: View {
+    @ObservedObject var model: LibraryWorkspaceModel
+    let onConnectPhotos: () -> Void
+    let onOpenPhoneImport: (() -> Void)?
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("开始建立你的图库", systemImage: "photo.stack")
+        } description: {
+            if model.phase == .failed(.connectionFailed) {
+                Text("上次连接未成功，原文件没有被修改。请选择来源重试。")
+            } else if onOpenPhoneImport == nil {
+                Text("选择原地读取文件夹或 Apple Photos。不移动原文件。")
+            } else {
+                Text("可以原地读取文件夹或 Apple Photos，也可以从 iPhone 导入原件副本。")
+            }
+        } actions: {
+            VStack(spacing: 10) {
+                Button {
+                    Task { await model.connectFolder() }
+                } label: {
+                    Label("连接文件夹…", systemImage: "folder")
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("galleryOnboardingConnectFolder")
+                .persistentHelp("只在原位置索引文件夹中的照片和视频；不复制或移动原文件。")
+
+                Button(action: onConnectPhotos) {
+                    Label("连接 Apple Photos…", systemImage: "photo.on.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("galleryOnboardingConnectPhotos")
+                .persistentHelp("先查看说明，再决定是否向 macOS 请求访问当前系统照片图库。")
+
+                if let onOpenPhoneImport {
+                    Button(action: onOpenPhoneImport) {
+                        Label("从 iPhone 导入副本…", systemImage: "iphone.and.arrow.forward")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("galleryOnboardingImportPhone")
+                    .persistentHelp("直接打开设备与导入设置。导入由你在 iPhone 上开始，并保留手机原件。")
+                }
+
+                if model.showsSourceOnboardingPresetTags {
+                    Button("添加常用标签") {
+                        Task { await model.installPresetTags() }
+                    }
+                    .buttonStyle(.borderless)
+                    .persistentHelp("安装可编辑的常用标签；不分析照片或自动应用标签。")
+                }
+            }
+            .disabled(model.isBusy)
+        }
+        .accessibilityIdentifier("gallerySourceOnboarding")
     }
 }
 

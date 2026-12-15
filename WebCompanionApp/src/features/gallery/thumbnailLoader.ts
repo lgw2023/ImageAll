@@ -99,7 +99,7 @@ export class ThumbnailLoader {
       entry.controller?.abort();
       if (entry.evictionTimer !== null) window.clearTimeout(entry.evictionTimer);
       if (entry.objectURL) this.revokeObjectURL(entry.objectURL);
-      if (entry.state === 'queued') entry.reject(cancelledError());
+      if (entry.state !== 'ready') entry.reject(cancelledError());
     }
     this.entries.clear();
     this.queue.length = 0;
@@ -116,6 +116,7 @@ export class ThumbnailLoader {
     if (entry.state === 'loading') {
       this.entries.delete(entry.url);
       entry.controller?.abort();
+      entry.reject(cancelledError());
       return;
     }
     entry.evictionTimer = window.setTimeout(() => {

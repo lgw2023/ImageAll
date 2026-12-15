@@ -27,7 +27,7 @@ struct SharePresentationTests {
         }
         task.begin(itemCount: 2_889, target: "Fixture Mac")
         let running = resolve(task, count: 0, connected: false, canRead: false)
-        precondition(running.title == "正在传输" && running.action == .pause)
+        precondition(running.title == "正在传输" && running.action == .pause && !running.canDisconnectPhone)
         task.phase = .pausing
         precondition(!resolve(task).isEnabled)
         print("PASS: 运行时条件变化仍有暂停入口，正在暂停时不能重复操作")
@@ -42,12 +42,13 @@ struct SharePresentationTests {
         precondition(resolve(task).action == .macNextStep)
         print("PASS: 接收回执只引导 Mac 入库，不显示最终完成")
         precondition(resolve(task, connected: false).action == .connect)
-        precondition(!resolve(task, connected: false).title.contains("可以拔线"))
+        precondition(!resolve(task, connected: false).canDisconnectPhone)
         task.macOwnsProcessing = true
         let handedOff = resolve(task, connected: false)
-        precondition(handedOff.title == "传输完成 · 可以拔线" && handedOff.action == .macNextStep)
+        precondition(handedOff.title == "Mac 已接管 · 状态待刷新" && handedOff.action == .macNextStep)
+        precondition(handedOff.canDisconnectPhone && handedOff.confirmedMacPhase == nil)
         task.phase = .running
-        precondition(resolve(task).action == .pause && !resolve(task).title.contains("可以拔线"))
+        precondition(resolve(task).action == .pause && !resolve(task).canDisconnectPhone)
         print("PASS: 仅持久交接后的任务离线仍显示可拔线，传输中及旧接收状态不误报")
         task.begin(itemCount: 2_889, target: "Fixture Mac", intent: .sealReceived)
         task.requestPause(.appBackground)

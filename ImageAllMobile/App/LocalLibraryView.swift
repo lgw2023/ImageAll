@@ -2399,7 +2399,7 @@ private struct LocalShareScopeView: View {
                                    isVideo: $0.kind == "video", date: $0.creationDate)
                 },
                 canPrepareNewContent: model.shareTask.phase == .received,
-                pinsHandoffStatus: model.shareTask.macOwnsProcessing == true && presentation.action == .macNextStep,
+                pinsHandoffStatus: presentation.canDisconnectPhone,
                 open: { shareSheet = $0 }, perform: performPrimaryAction) {
                 if model.canReleaseExportPayload || model.exportCleanupBusy {
                     Section("导出暂存") {
@@ -2521,15 +2521,15 @@ private struct LocalShareScopeView: View {
                     case .macNextStep:
                         VStack {
                             Text(presentation.title).font(.headline)
+                            if presentation.canDisconnectPhone { LocalShareHandoffIndicator() }
                             Text(presentation.message).font(.callout)
                             Button("刷新 Mac 状态", systemImage: "arrow.clockwise") { Task { await model.refreshMacImportStatus(remoteModel) } }
                                 .buttonStyle(.bordered).controlSize(.large)
                             if let message = model.macImportStatusMessage { Text(message).font(.footnote) }
-                            LocalShareMacNextStep(isBrowsable: remoteModel.isConnected
-                                && model.shareTaskHostID == remoteModel.savedPairingHostID
-                                && model.shareTaskFingerprint == remoteModel.savedPairingFingerprint
-                                && model.shareTask.macStatus?.phase == .browsable,
-                                macOwnsProcessing: model.shareTask.macOwnsProcessing == true)
+                            LocalShareMacNextStep(
+                                isBrowsable: presentation.confirmedMacPhase == .browsable,
+                                macOwnsProcessing: presentation.canDisconnectPhone,
+                                needsMacAttention: presentation.needsMacAttention)
                         }.padding()
                     }
                 }

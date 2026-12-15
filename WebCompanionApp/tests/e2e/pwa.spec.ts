@@ -105,3 +105,48 @@ test('PWA caches only the public shell, upgrades cleanly, and exposes no private
     await context.setOffline(false);
   }
 });
+
+test('private media authorization is scoped to the requesting page', async ({
+  context,
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'One Chromium service-worker gate');
+  const requester = await context.newPage();
+  await installSyntheticAuthenticatedHost(page);
+  await installSyntheticAuthenticatedHost(requester);
+  await page.route('**/web/session', (route) => route.fulfill({ status: 401 }));
+  await requester.route('**/web/session', (route) => route.fulfill({ status: 401 }));
+  await context.route('**/web/session/refresh', (route) => route.fulfill({ status: 401 }));
+  await page.route('**/web/account/login', (route) =>
+    route.fulfill({
+      json: { authenticated: true, authMode: 'account', username: 'reader' },
+    }),
+  );
+  const protectedPath = '/v1/assets/10000000-0000-4000-8000-000000000001/media';
+  const seenAuthorization: string[] = [];
+  await context.route(`**${protectedPath}`, async (route) => {
+    const headers = await route.request().allHeaders();
+    seenAuthorization.push(headers.authorization ?? '');
+    await route.fulfill({ status: 200 });
+  });
+  await page.goto('gallery');
+  await page.getByRole('tab', { name: '账户' }).click();
+  await page.getByRole('textbox', { name: '账户名' }).fill('reader');
+  await page.getByLabel('密码').fill('test-only');
+  await page.getByRole('button', { name: '登录图库' }).click();
+  await expect(page.getByRole('heading', { name: '图库', level: 1 })).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller)))
+    .toBe(true);
+
+  await requester.goto('gallery');
+  await expect(requester.getByRole('heading', { name: '连接你的 Mac 照片工作台' })).toBeVisible();
+  await expect
+    .poll(() => requester.evaluate(() => Boolean(navigator.serviceWorker.controller)))
+    .toBe(true);
+  expect(await requester.evaluate(async (path) => (await fetch(path)).status, protectedPath)).toBe(
+    401,
+  );
+  expect(await page.evaluate(async (path) => (await fetch(path)).status, protectedPath)).toBe(200);
+  expect(seenAuthorization).toEqual(['Basic cmVhZGVyOnRlc3Qtb25seQ==']);
+});

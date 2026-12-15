@@ -1,5 +1,5 @@
 import { requestEmpty, requestJSON } from './client';
-import { makeBasicAuthorization, setAccountAuthorization } from './credentials';
+import { makeBasicAuthorization } from './credentials';
 import {
   pairingRequestSchema,
   sessionStatusSchema,
@@ -25,39 +25,45 @@ export function defaultDeviceName(): string {
   return '浏览器网页版';
 }
 
-export async function restoreSession(): Promise<SessionStatus> {
-  return requestJSON('/web/session', sessionStatusSchema);
+export async function restoreSession(signal?: AbortSignal): Promise<SessionStatus> {
+  return requestJSON('/web/session', sessionStatusSchema, { signal: signal ?? null });
 }
 
-export async function pairBrowser(input: Omit<PairingRequest, 'clientID'>): Promise<SessionStatus> {
-  setAccountAuthorization(null);
+export async function pairBrowser(
+  input: Omit<PairingRequest, 'clientID'>,
+  signal: AbortSignal,
+): Promise<SessionStatus> {
   const request = pairingRequestSchema.parse({ ...input, clientID: getOrCreateClientID() });
   return requestJSON('/web/session/pair', sessionStatusSchema, {
     method: 'POST',
     body: JSON.stringify(request),
-    canRefresh: false,
+    sessionControl: true,
+    signal,
   });
 }
 
-export async function loginWithAccount(username: string, password: string): Promise<SessionStatus> {
+export async function loginWithAccount(
+  username: string,
+  password: string,
+  signal: AbortSignal,
+): Promise<{ status: SessionStatus; authorization: string }> {
   const authorization = makeBasicAuthorization(username, password);
-  setAccountAuthorization(authorization);
-  try {
-    return await requestJSON('/web/account/login', sessionStatusSchema, {
-      method: 'POST',
-      body: '{}',
-      canRefresh: false,
-    });
-  } catch (error) {
-    setAccountAuthorization(null);
-    throw error;
-  }
+  const status = await requestJSON('/web/account/login', sessionStatusSchema, {
+    method: 'POST',
+    body: '{}',
+    headers: { Authorization: authorization },
+    sessionControl: true,
+    signal,
+  });
+  return { status, authorization };
 }
 
-export async function logoutSession(): Promise<void> {
-  try {
-    await requestEmpty('/web/session/logout', { method: 'POST', body: '{}' });
-  } finally {
-    setAccountAuthorization(null);
-  }
+export async function logoutSession(signal: AbortSignal): Promise<void> {
+  // The Host clears the same-origin HttpOnly cookies. It does not need Basic auth or refresh.
+  await requestEmpty('/web/session/logout', {
+    method: 'POST',
+    body: '{}',
+    sessionControl: true,
+    signal,
+  });
 }
