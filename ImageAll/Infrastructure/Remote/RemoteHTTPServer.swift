@@ -2373,7 +2373,9 @@ actor RemoteHTTPServer {
                         await respond(connection, status: 404, error: .init(code: .notFound, message: "unknown route"), timeoutTask: timeoutTask)
                     }
                 } else if method == "DELETE", let deviceID = Self.pairingDeviceID(from: path) {
-                    await pairingStore.revoke(deviceID: deviceID)
+                    // DELETE remains idempotent for an absent device, but a failed
+                    // durable write must reach the sanitized HTTP error handler.
+                    try await pairingStore.revoke(deviceID: deviceID)
                     await respond(connection, status: 204, contentType: "application/json", body: Data(), timeoutTask: timeoutTask)
                 } else {
                     await respond(connection, status: 404, error: .init(code: .notFound, message: "unknown route"), timeoutTask: timeoutTask)

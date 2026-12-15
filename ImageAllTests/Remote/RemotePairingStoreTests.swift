@@ -180,7 +180,7 @@ final class RemotePairingStoreTests: XCTestCase {
             XCTFail("Cancelled grant accepted")
         } catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .invalidToken) }
         let revoked = try await restarted.issueSourceRecovery(deviceID: first.deviceID)
-        await restarted.revoke(deviceID: first.deviceID)
+        try await restarted.revoke(deviceID: first.deviceID)
         do {
             _ = try await restarted.completePairing(request(revoked, recoveryID: first.deviceID))
             XCTFail("Revoked identity recovered")
@@ -287,7 +287,7 @@ final class RemotePairingStoreTests: XCTestCase {
         _ = try await restarted.refresh(later)
         do { _ = try await restarted.refresh(request); XCTFail("previous rotation remained replayable") }
         catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .invalidRefreshToken) }
-        await restarted.revoke(deviceID: paired.deviceID)
+        try await restarted.revoke(deviceID: paired.deviceID)
         let afterRevocation = RemotePairingStore(hostContext: context, storageURL: storage)
         do { _ = try await afterRevocation.refresh(later); XCTFail("revoked device refreshed") }
         catch let error as RemotePairingStore.PairingError { XCTAssertEqual(error, .unknownDevice) }
@@ -357,12 +357,66 @@ final class RemotePairingStoreTests: XCTestCase {
             )
         )
 
-        await store.revoke(deviceID: tokens.deviceID)
+        try await store.revoke(deviceID: tokens.deviceID)
 
         let outcome = await store.authenticate(bearer: tokens.accessToken)
         XCTAssertEqual(outcome, .unauthorized)
         let devices = await store.listDevices()
         XCTAssertTrue(devices.isEmpty)
+    }
+
+    func testRevocationWriteFailureDoesNotCompleteAndRetrySurvivesRestart() async throws {
+        let storage = tempStorageURL()
+        let directory = storage.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let context = makeContext()
+        let store = RemotePairingStore(hostContext: context, storageURL: storage)
+        let offer = await store.issueOffer()
+        let target = try await store.completePairing(.init(
+            pairingToken: offer.pairingToken, deviceName: "Synthetic iPhone",
+            devicePublicKeySPKI_SHA256: "synthetic-target"
+        ))
+        let nextOffer = await store.issueOffer()
+        let other = try await store.completePairing(.init(
+            pairingToken: nextOffer.pairingToken, deviceName: "Synthetic iPad",
+            devicePublicKeySPKI_SHA256: "synthetic-unrelated"
+        ))
+
+        let backup = directory.appendingPathComponent("saved.json")
+        try FileManager.default.moveItem(at: storage, to: backup)
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: false)
+        do {
+            try await store.revoke(deviceID: target.deviceID)
+            XCTFail("revocation succeeded without writing the pairing file")
+        } catch {
+            XCTAssertTrue(error is CocoaError, "synthetic file replacement should fail")
+        }
+        let devicesAfterFailure = await store.listDevices()
+        XCTAssertEqual(Set(devicesAfterFailure.map(\.deviceID)), [target.deviceID, other.deviceID])
+        let targetAfterFailure = await store.authenticate(bearer: target.accessToken)
+        XCTAssertEqual(targetAfterFailure, .device(target.deviceID))
+
+        try FileManager.default.removeItem(at: storage)
+        try FileManager.default.moveItem(at: backup, to: storage)
+
+        let result = try await store.revoke(deviceID: target.deviceID)
+        XCTAssertEqual(result, .revoked)
+        let repeated = try await store.revoke(deviceID: target.deviceID)
+        XCTAssertEqual(repeated, .alreadyAbsent)
+        let targetAfterCommit = await store.authenticate(bearer: target.accessToken)
+        XCTAssertEqual(targetAfterCommit, .unauthorized)
+        let otherAfterCommit = await store.authenticate(bearer: other.accessToken)
+        XCTAssertEqual(otherAfterCommit, .device(other.deviceID))
+
+        let restarted = RemotePairingStore(hostContext: context, storageURL: storage)
+        let persistedIDs = await restarted.listDevices().map(\.deviceID)
+        XCTAssertEqual(persistedIDs, [other.deviceID])
+        do {
+            _ = try await restarted.refresh(.init(deviceID: target.deviceID, refreshToken: target.refreshToken))
+            XCTFail("revoked device remained in the persisted directory")
+        } catch let error as RemotePairingStore.PairingError {
+            XCTAssertEqual(error, .unknownDevice)
+        }
     }
 
     func testLegacyDebugTokenAuthenticatesWithoutPairing() async throws {

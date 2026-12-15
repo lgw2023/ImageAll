@@ -349,6 +349,10 @@ enum RemoteHostProcessHolder {
         }
     }
 
+    enum DeviceRevocationError: Error {
+        case hostUnavailable
+    }
+
     private actor State {
         var attachment: Attachment?
         var server: RemoteHTTPServer?
@@ -358,6 +362,8 @@ enum RemoteHostProcessHolder {
         var eventBroker: RemoteEventBroker?
         var identity: RemoteHostIdentity?
         private var configurationGeneration = 0
+        private var isApplyingRuntimeConfiguration = false
+        private var deviceRevocation: Task<RemotePairingStore.RevocationResult, Error>?
 
         func attach(_ attachment: Attachment, enabled: Bool) async {
             self.attachment = attachment
@@ -367,6 +373,15 @@ enum RemoteHostProcessHolder {
         func apply(enabled: Bool, forceRestart: Bool) async -> LifecycleResult {
             configurationGeneration += 1
             let generation = configurationGeneration
+            isApplyingRuntimeConfiguration = true
+            defer {
+                if generation == configurationGeneration { isApplyingRuntimeConfiguration = false }
+            }
+
+            // A reconfigured Host must load the pairing file only after an already
+            // accepted settings revocation has finished writing to the current store.
+            if let deviceRevocation { _ = await deviceRevocation.result }
+            guard generation == configurationGeneration else { return .superseded }
 
             guard enabled else {
                 await stopRuntime()
@@ -432,6 +447,18 @@ enum RemoteHostProcessHolder {
             accessAccountStore = nil
             eventBroker = nil
             identity = nil
+        }
+
+        func revokeDevice(_ deviceID: UUID) async throws -> RemotePairingStore.RevocationResult {
+            // The stopped-Host directory is readable, but creating a second writer
+            // could race a newly starting Host's in-memory pairing state.
+            guard !isApplyingRuntimeConfiguration, deviceRevocation == nil, let pairingStore else {
+                throw DeviceRevocationError.hostUnavailable
+            }
+            let operation = Task { try await pairingStore.revoke(deviceID: deviceID) }
+            deviceRevocation = operation
+            defer { deviceRevocation = nil }
+            return try await operation.value
         }
 
         func syncStoreForUI() throws -> RemoteLocalLibrarySyncStore? {
@@ -785,8 +812,8 @@ enum RemoteHostProcessHolder {
         )
     }
 
-    static func revoke(deviceID: UUID) async {
-        await state.pairingStore?.revoke(deviceID: deviceID)
+    static func revoke(deviceID: UUID) async throws -> RemotePairingStore.RevocationResult {
+        try await state.revokeDevice(deviceID)
     }
 
     static func accessAccounts() async -> [RemoteAccessAccountSummary] {

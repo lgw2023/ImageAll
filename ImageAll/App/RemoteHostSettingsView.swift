@@ -7,6 +7,11 @@ import SwiftUI
 
 @MainActor
 final class RemoteHostSettingsModel: ObservableObject {
+    struct DeviceRevocationFeedback {
+        let message: String
+        let isWarning: Bool
+    }
+
     @Published var isEnabled: Bool
     @Published var publicBaseURL: String
     @Published var accountUsername = ""
@@ -23,6 +28,8 @@ final class RemoteHostSettingsModel: ObservableObject {
     @Published private(set) var legacyDebugToken: String?
     @Published private(set) var isApplyingConfiguration = false
     @Published private(set) var isSavingAccount = false
+    @Published private(set) var revokingDeviceID: UUID?
+    @Published private(set) var deviceRevocationFeedback: DeviceRevocationFeedback?
 
     init() {
         isEnabled = RemoteHostProcessHolder.isEnabled()
@@ -141,8 +148,27 @@ final class RemoteHostSettingsModel: ObservableObject {
     }
 
     func revoke(_ deviceID: UUID) async {
-        await RemoteHostProcessHolder.revoke(deviceID: deviceID)
-        statusMessage = "已撤销设备"
+        guard revokingDeviceID == nil else { return }
+        revokingDeviceID = deviceID
+        deviceRevocationFeedback = nil
+        defer { revokingDeviceID = nil }
+
+        do {
+            switch try await RemoteHostProcessHolder.revoke(deviceID: deviceID) {
+            case .revoked:
+                deviceRevocationFeedback = .init(message: "已撤销设备", isWarning: false)
+            case .alreadyAbsent:
+                deviceRevocationFeedback = .init(message: "未找到这台设备，未执行撤销。", isWarning: true)
+            }
+        } catch RemoteHostProcessHolder.DeviceRevocationError.hostUnavailable {
+            deviceRevocationFeedback = .init(
+                message: "连接服务未就绪，未撤销设备。设备可能仍有访问权限。", isWarning: true
+            )
+        } catch {
+            deviceRevocationFeedback = .init(
+                message: "未能保存撤销。设备可能仍有访问权限，请重试。", isWarning: true
+            )
+        }
         await refresh()
     }
 
@@ -1101,6 +1127,13 @@ struct RemoteHostSettingsView: View {
                     systemImage: "iphone.gen3"
                 )
 
+                if let feedback = model.deviceRevocationFeedback {
+                    Text(feedback.message)
+                        .font(.footnote)
+                        .foregroundStyle(feedback.isWarning ? Color.orange : Color.secondary)
+                        .accessibilityIdentifier("pairedDeviceRevocationStatus")
+                }
+
                 if model.devices.isEmpty {
                     Text("新设备完成扫码配对后会显示在这里。")
                         .font(.footnote)
@@ -1130,11 +1163,12 @@ struct RemoteHostSettingsView: View {
 
                             Spacer()
 
-                            Button("撤销", role: .destructive) {
+                            Button(model.revokingDeviceID == device.id ? "正在撤销…" : "撤销", role: .destructive) {
                                 Task { await model.revoke(device.id) }
                             }
                             .buttonStyle(.bordered)
-                            .persistentHelp("撤销这台设备的访问授权；设备之后需要重新配对。")
+                            .disabled(model.revokingDeviceID != nil || model.isApplyingConfiguration)
+                            .persistentHelp("在连接服务运行时保存撤销；成功后这台设备需要重新配对。")
                         }
                     }
                 }

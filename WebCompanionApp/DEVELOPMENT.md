@@ -33,3 +33,24 @@ npm run test:e2e -- --project=chromium-desktop --workers=1
 当前入口不启动 Swift Host。真实后端联调的隔离要求见
 [ADR-072](../docs/ADR-072-WEB-DEVELOPMENT-ISOLATION.md)。不要将 dev server 代理到日常
 8787/8788，不要运行会覆盖共享 DerivedData 或重启日常 App 的脚本。
+
+## 合入前验证内置网页
+
+从仓库根目录运行：
+
+```sh
+python3 scripts/verify_web_release.py
+# 可选：验证另一个已存在于本地的提交
+python3 scripts/verify_web_release.py --ref <commit>
+```
+
+需要 Python 3.12+、Git 和能安装锁定依赖的 Node/npm（项目要求 Node ≥22.12；
+此门禁已用 Node 24.24.0、npm 11.21.3 验证）。它只读取指定提交中的网页源码和内置资源，
+不读取未提交的修改。准备合入时，先在隔离网页工作区用 `npm run build` 生成资源，将源码、
+锁文件（如果有变化）和资源放在同一个候选提交，再检查该提交。
+
+门禁在临时目录安装锁定依赖，运行类型检查、Vitest 和正式构建；校验静态资源清单及离线
+引用，并逐字节对比全部生成文件和提交里的内置文件。缺失、多出或内容不同都会返回失败。
+不覆写当前工作树、不启动 Mac Host / 浏览器、不读取真实图库，也不部署。它不替代真实
+Mac/iPhone 验收或合成 Host 的浏览器 E2E。为核对候选版本，把输出中的提交号与最终合入候选的
+提交号一起记录。

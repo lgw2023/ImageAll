@@ -511,7 +511,7 @@ struct LibrarySlimmingWorkspaceView: View {
                 LibrarySlimmingQuickLookView(
                     model: model,
                     navigation: navigation,
-                    onRequestDelete: requestFastDeleteFromPreview
+                    onRequestRecycle: requestMoveToRecycleFromPreview
                 )
                 .transition(.opacity)
                 .zIndex(10)
@@ -673,37 +673,30 @@ struct LibrarySlimmingWorkspaceView: View {
                 )
             }
         }
-        .confirmationDialog(
-            "立即永久删除",
+        .sheet(
             isPresented: Binding(
                 get: { confirmPurgeEntryID != nil },
                 set: { if !$0 { confirmPurgeEntryID = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("永久删除", role: .destructive) {
-                if let id = confirmPurgeEntryID {
-                    Task { await model.purgeLibrarySlimmingRecycleEntry(id) }
-                }
-                confirmPurgeEntryID = nil
-            }
-            .persistentHelp(
-                model.selectedMediaKind == .video
-                    ? "永久删除回收站中的这个文件夹视频；此操作不可撤销。"
-                    : "永久删除回收站中的这张文件夹原图；此操作不可撤销。"
             )
-            Button("取消", role: .cancel) {
-                confirmPurgeEntryID = nil
-            }
-            .persistentHelp("关闭确认窗口并保留回收站中的媒体。")
-        } message: {
-            if let entryID = confirmPurgeEntryID,
-               let entry = model.librarySlimmingRecycleEntries.first(where: { $0.id == entryID }),
-               model.favoriteState(for: entry.assetID).isDeletionProtected
+        ) {
+            if let id = confirmPurgeEntryID,
+               let entry = model.librarySlimmingRecycleEntries.first(where: { $0.id == id })
             {
-                Text("此项目有红心保护。再次确认仍会永久删除原始媒体文件，且不可撤销。")
+                LibrarySlimmingPurgeConfirmationSheet(
+                    isFavoriteProtected: model.favoriteState(for: entry.assetID).isDeletionProtected,
+                    onConfirm: {
+                        confirmPurgeEntryID = nil
+                        Task { await model.purgeLibrarySlimmingRecycleEntry(id) }
+                    },
+                    onCancel: { confirmPurgeEntryID = nil }
+                )
             } else {
-                Text("此操作不可撤销，将删除回收站中的原始媒体文件。")
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("此回收记录已变化，没有执行删除。")
+                    Button("关闭") { confirmPurgeEntryID = nil }
+                        .keyboardShortcut(.defaultAction)
+                }
+                .padding(20)
             }
         }
     }
@@ -797,38 +790,38 @@ struct LibrarySlimmingWorkspaceView: View {
                     }
 
                     if model.selectedLibrarySlimmingCluster != nil {
-                        Button(role: .destructive) {
-                            requestFastDeleteConfirmation()
+                        Button {
+                            requestMoveToRecycleConfirmation()
                         } label: {
                             if model.isMutatingLibrarySlimmingRecycle {
                                 ProgressView()
                                     .controlSize(.small)
                                 Text("正在处理…")
                             } else if model.selectedLibrarySlimmingMemberIDs.isEmpty {
-                                Label("快速清理", systemImage: "trash.fill")
+                                Label("移入可恢复回收站", systemImage: "trash")
                             } else {
                                 Label(
-                                    "快速清理 (\(model.selectedLibrarySlimmingRemovalCandidateCount))",
-                                    systemImage: "trash.fill"
+                                    "移入可恢复回收站 (\(model.selectedLibrarySlimmingRemovalCandidateCount))",
+                                    systemImage: "trash"
                                 )
                             }
                         }
                         .disabled(!model.canMoveSelectedLibrarySlimmingMembersToRecycle)
                         .persistentHelp(
                             model.librarySlimmingMoveToRecycleDisabledReason
-                                ?? "文件夹媒体将永久删除，使来源空间立即可回收；Photos 使用系统“最近删除”（⌫ / Delete）"
+                                ?? "可恢复回收：文件夹媒体进入 ImageAll 回收站，Photos 使用系统“最近删除”（⌫ / Delete）。"
                         )
 
                         Menu {
-                            Button("移入可恢复回收站") {
-                                requestMoveToRecycleConfirmation()
+                            Button("永久删除文件夹原件…", role: .destructive) {
+                                requestFastDeleteConfirmation()
                             }
-                            .persistentHelp("文件夹媒体复制到 ImageAll 回收站后再删除源文件，跨磁盘时可能较慢。")
+                            .persistentHelp("文件夹原件不可恢复；Photos 仍进入系统“最近删除”。")
                         } label: {
                             Label("更多", systemImage: "ellipsis.circle")
                         }
                         .disabled(!model.canMoveSelectedLibrarySlimmingMembersToRecycle)
-                        .persistentHelp("选择保留恢复能力的安全回收方式。")
+                        .persistentHelp("查看需要单独确认的进阶清理操作。")
                     }
 
                     Button {
@@ -1059,13 +1052,13 @@ struct LibrarySlimmingWorkspaceView: View {
         guard !(responder is NSTextView), !(responder is NSTextField)
         else { return .ignored }
         if model.librarySlimmingPreviewAssetID != nil {
-            requestFastDeleteFromPreview()
+            requestMoveToRecycleFromPreview()
             return .handled
         }
         guard model.librarySlimmingWorkspaceTab == .clusters,
               model.canMoveSelectedLibrarySlimmingMembersToRecycle
         else { return .ignored }
-        requestFastDeleteConfirmation()
+        requestMoveToRecycleConfirmation()
         return .handled
     }
 
@@ -1101,9 +1094,9 @@ struct LibrarySlimmingWorkspaceView: View {
         return .handled
     }
 
-    private func requestFastDeleteFromPreview() {
+    private func requestMoveToRecycleFromPreview() {
         guard model.prepareLibrarySlimmingPreviewDeletion() else { return }
-        confirmFastDelete = true
+        requestMoveToRecycleConfirmation()
     }
 
     private func requestFastDeleteConfirmation() {
@@ -1603,7 +1596,20 @@ struct LibrarySlimmingWorkspaceView: View {
             Task { await model.toggleFavorite(assetID: assetID) }
         }
         Divider()
-        Button("快速删除并释放空间 (\(moveCount))", role: .destructive) {
+        Button("移入可恢复回收站 (\(moveCount))") {
+            presentMoveToRecycle(for: assetID)
+        }
+        .disabled(
+            !model.supportsLibrarySlimmingRecycle
+                || model.isMutatingLibrarySlimmingRecycle
+                || moveCount == 0
+        )
+        .persistentHelp(
+            moveCount == 0
+                ? "所选项目均有红心保护；请先取消红心再回收。"
+                : "把当前媒体或已选媒体移入可恢复回收站；跨磁盘时可能较慢。"
+        )
+        Button("永久删除文件夹原件… (\(moveCount))", role: .destructive) {
             if !model.selectedLibrarySlimmingMemberIDs.contains(assetID) {
                 model.selectLibrarySlimmingMember(assetID, additive: false)
             }
@@ -1618,19 +1624,6 @@ struct LibrarySlimmingWorkspaceView: View {
             moveCount == 0
                 ? "所选项目均有红心保护；请先取消红心再删除。"
                 : "文件夹媒体会在身份核验后永久删除；Photos 仍由系统移入“最近删除”。"
-        )
-        Button("移入可恢复回收站 (\(moveCount))") {
-            presentMoveToRecycle(for: assetID)
-        }
-        .disabled(
-            !model.supportsLibrarySlimmingRecycle
-                || model.isMutatingLibrarySlimmingRecycle
-                || moveCount == 0
-        )
-        .persistentHelp(
-            moveCount == 0
-                ? "所选项目均有红心保护；请先取消红心再回收。"
-                : "把当前媒体或已选媒体移入可恢复回收站；跨磁盘时可能较慢。"
         )
     }
 
@@ -2406,7 +2399,7 @@ struct LibrarySlimmingPreviewViewportState: Equatable {
 private struct LibrarySlimmingQuickLookView: View {
     @ObservedObject var model: LibraryWorkspaceModel
     let navigation: LibrarySlimmingPreviewNavigationPresentation
-    let onRequestDelete: () -> Void
+    let onRequestRecycle: () -> Void
     @State private var image: NSImage?
     @State private var loadFailed = false
     @State private var videoIdentity: LibraryVideoViewingSession.Identity?
@@ -2430,7 +2423,7 @@ private struct LibrarySlimmingQuickLookView: View {
                     Text(
                         model.selectedMediaKind == .video
                             ? "播放控件可拖动进度和调节音量  ·  Esc 退出  ·  ← → 切换"
-                            : "滚轮缩放  ·  放大后按住左键拖动  ·  空格 / Esc 退出  ·  ← → 切换  ·  Delete 删除"
+                            : "滚轮缩放  ·  放大后按住左键拖动  ·  空格 / Esc 退出  ·  ← → 切换  ·  Delete 移入回收站"
                     )
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.78))
@@ -2539,13 +2532,12 @@ private struct LibrarySlimmingQuickLookView: View {
                     .background(.white.opacity(0.12), in: Capsule())
                     .accessibilityLabel("当前缩放 \(zoomPercentage)%")
             }
-            Button(role: .destructive, action: onRequestDelete) {
-                Label("删除", systemImage: "trash")
+            Button(action: onRequestRecycle) {
+                Label("移入回收站", systemImage: "trash")
             }
             .buttonStyle(.bordered)
-            .tint(.red)
             .accessibilityHint(model.selectedMediaKind == .video
-                ? "保持预览并打开当前视频的快速删除确认" : "保持预览并打开当前照片的快速删除确认")
+                ? "可恢复回收当前预览的视频" : "可恢复回收当前预览的照片")
             Button {
                 model.closeLibrarySlimmingPreview()
             } label: {
@@ -2743,7 +2735,7 @@ struct LibrarySlimmingInspectorView: View {
                 Text(
                     model.selectedMediaKind == .video
                         ? "新分析读取文件夹视频与本地 Photos 原始视频资源，同时按代表帧查找视觉相似。Photos 原件不可用时跳过并说明，不自动下载。Photos 的原件相同不保证编辑结果相同；清理前会重新核验原件，Photos 已编辑视频始终保留。"
-                        : "查找相同与相似照片。文件夹资产默认快速永久删除以释放来源空间，也可选择 ImageAll 的 30 天可恢复回收；Photos 使用系统“最近删除”。"
+                        : "查找相同与相似照片。文件夹资产默认移入 ImageAll 的 30 天可恢复回收站；Photos 使用系统“最近删除”。永久删除文件夹原件是单独的进阶操作。"
                 )
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -3159,11 +3151,11 @@ struct LibraryFastDeleteConfirmationSheet: View {
     let onConfirm: () -> Void
     let onCancel: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var deleteButtonFocused: Bool
+    @FocusState private var cancelButtonFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("快速删除并释放空间", systemImage: "externaldrive.badge.minus")
+            Label("永久删除文件夹原件", systemImage: "externaldrive.badge.minus")
                 .font(.headline)
                 .foregroundStyle(.red)
             Text(
@@ -3173,7 +3165,7 @@ struct LibraryFastDeleteConfirmationSheet: View {
             .fixedSize(horizontal: false, vertical: true)
             if favoriteCount > 0 {
                 Label(
-                    "将保留 \(favoriteCount) 项红心，只快速删除其余 \(selectedCount) 项。",
+                    "将保留 \(favoriteCount) 项红心，只处理其余 \(selectedCount) 项。",
                     systemImage: "heart.fill"
                 )
                 .foregroundStyle(.secondary)
@@ -3184,28 +3176,69 @@ struct LibraryFastDeleteConfirmationSheet: View {
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("取消") {
-                    onCancel()
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
+                Button("取消", role: .cancel, action: cancel)
+                    .focused($cancelButtonFocused)
+                    .keyboardShortcut(.defaultAction)
                 Button(
                     mediaKind == .video
-                        ? "永久删除（\(selectedCount) 个）"
-                        : "永久删除（\(selectedCount) 张）",
+                        ? "执行删除（\(selectedCount) 个）"
+                        : "执行删除（\(selectedCount) 张）",
                     role: .destructive
                 ) {
                     onConfirm()
                     dismiss()
                 }
-                .focused($deleteButtonFocused)
-                .keyboardShortcut(.defaultAction)
-                .persistentHelp("永久删除文件夹原始媒体并释放来源空间；此操作不可撤销。")
+                .persistentHelp("永久删除文件夹原始媒体；Photos 移入系统“最近删除”。")
             }
         }
         .padding(20)
         .frame(width: 460)
-        .defaultFocus($deleteButtonFocused, true, priority: .userInitiated)
+        .defaultFocus($cancelButtonFocused, true, priority: .userInitiated)
+        .onExitCommand(perform: cancel)
+    }
+
+    private func cancel() {
+        onCancel()
+        dismiss()
+    }
+}
+
+private struct LibrarySlimmingPurgeConfirmationSheet: View {
+    let isFavoriteProtected: Bool
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var cancelButtonFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("立即永久删除", systemImage: "trash")
+                .font(.headline)
+                .foregroundStyle(.red)
+            Text(isFavoriteProtected
+                ? "此项目有红心保护。继续将永久删除原始媒体文件，无法撤销。"
+                : "继续将永久删除回收站中的原始媒体文件，无法撤销。")
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel, action: cancel)
+                    .focused($cancelButtonFocused)
+                    .keyboardShortcut(.defaultAction)
+                Button("永久删除", role: .destructive) {
+                    onConfirm()
+                    dismiss()
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .defaultFocus($cancelButtonFocused, true, priority: .userInitiated)
+        .onExitCommand(perform: cancel)
+    }
+
+    private func cancel() {
+        onCancel()
+        dismiss()
     }
 }
 
@@ -3305,6 +3338,7 @@ struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
     let onRecoverableRecycle: () -> Void
     let onCancel: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var cancelButtonFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3323,26 +3357,21 @@ struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
             Divider()
 
             HStack {
-                Text("文件夹可快速永久删除以释放空间，也可选择较慢的可恢复回收。")
+                Text("建议先可恢复回收；永久删除文件夹原件后无法恢复。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("取消") {
-                    cancel()
-                }
-                .keyboardShortcut(.cancelAction)
-                Button("可恢复回收") {
-                    recoverableRecycle()
-                }
-                .persistentHelp("文件夹媒体复制到 ImageAll 回收站；跨磁盘时可能较慢。")
-                Button(
-                    "快速清理 \(plan.assetIDsToRecycle.count.formatted()) 项",
-                    role: .destructive
-                ) {
+                Button("执行永久删除", role: .destructive) {
                     fastDelete()
                 }
-                .keyboardShortcut(.defaultAction)
                 .persistentHelp("文件夹媒体直接永久删除并释放来源空间；Photos 进入系统“最近删除”。")
+                Button("可恢复回收 \(plan.assetIDsToRecycle.count.formatted()) 项") {
+                    recoverableRecycle()
+                }
+                .persistentHelp("文件夹媒体进入 ImageAll 回收站；Photos 进入系统“最近删除”。")
+                Button("取消", role: .cancel, action: cancel)
+                    .focused($cancelButtonFocused)
+                    .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
@@ -3350,6 +3379,8 @@ struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
         .frame(width: 820, height: 720)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("slimmingIdenticalCleanupConfirmation")
+        .defaultFocus($cancelButtonFocused, true, priority: .userInitiated)
+        .onExitCommand(perform: cancel)
     }
 
     private var header: some View {
@@ -3531,7 +3562,7 @@ struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
         }
         if plan.fileAssetCount > 0 {
             Label(
-                "“快速清理”会永久删除 \(plan.fileAssetCount.formatted()) 个文件夹媒体，ImageAll 无法恢复。",
+                "“执行永久删除”会不可恢复地删除 \(plan.fileAssetCount.formatted()) 个文件夹媒体，ImageAll 无法恢复。",
                 systemImage: "externaldrive.badge.exclamationmark"
             )
             .font(.caption)

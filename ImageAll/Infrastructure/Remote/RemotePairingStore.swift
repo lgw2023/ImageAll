@@ -254,10 +254,23 @@ actor RemotePairingStore {
             }
     }
 
-    func revoke(deviceID: UUID) {
-        guard devices.removeValue(forKey: deviceID) != nil else { return }
+    enum RevocationResult: Equatable, Sendable {
+        case revoked
+        case alreadyAbsent
+    }
+
+    @discardableResult
+    func revoke(deviceID: UUID) throws -> RevocationResult {
+        var updated = devices
+        guard updated.removeValue(forKey: deviceID) != nil else { return .alreadyAbsent }
+
+        // The on-disk refresh credential is authoritative after restart. A failed
+        // replacement must not look like a completed revocation to either caller.
+        try persist(updated)
+        devices = updated
         accessTokens = accessTokens.filter { $0.value.deviceID != deviceID }
-        save()
+        if sourceRecovery?.deviceID == deviceID { sourceRecovery = nil }
+        return .revoked
     }
 
     // MARK: - Access token validation
@@ -314,14 +327,6 @@ actor RemotePairingStore {
             return [:]
         }
         return Dictionary(uniqueKeysWithValues: state.devices.map { ($0.deviceID, $0) })
-    }
-
-    private func save() {
-        do {
-            try persist(devices)
-        } catch {
-            logger.error("Remote pairing state save failed: \(String(describing: error), privacy: .public)")
-        }
     }
 
     private func persist(_ records: [UUID: PairedDeviceRecord]) throws {
