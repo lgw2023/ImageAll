@@ -158,6 +158,48 @@ test('workspace inspector retries a failed tag decision with the same operation 
   expect(submitted[0]?.operationID).toBe(submitted[1]?.operationID);
 });
 
+test('workspace inspector expires a failed tag action when the selection changes', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'Uses the inspector and grid together');
+  await installSyntheticAuthenticatedHost(page);
+  const submitted: { operationID: string; action: string; assetIDs: string[] }[] = [];
+  await page.route('**/v1/tag-decisions/batch', (route) => {
+    submitted.push(route.request().postDataJSON() as (typeof submitted)[number]);
+    return route.fulfill({
+      status: submitted.length === 1 ? 503 : 409,
+      contentType: 'application/json',
+      json: { message: submitted.length === 1 ? 'Mac 暂未确认标签写入' : 'Mac 拒绝这次标签操作' },
+    });
+  });
+  await page.goto('gallery');
+
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '选择 IMG_0002.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '显示检视器' }).click();
+  const inspector = page.getByRole('complementary', { name: '检视器' });
+  const landscape = inspector.getByRole('button', { name: /^标签 风景，/ });
+  await landscape.click();
+  await expect(inspector.getByText('Mac 暂未确认标签写入')).toBeVisible();
+  await expect(inspector.getByRole('button', { name: '重试标签决定' })).toBeVisible();
+
+  await page.getByRole('button', { name: '取消选择 IMG_0001.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '选择 IMG_0003.jpg', exact: true }).click();
+  await expect(inspector.getByRole('button', { name: '重试标签决定' })).toHaveCount(0);
+  await expect(inspector.getByText('Mac 暂未确认标签写入')).toHaveCount(0);
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0]?.assetIDs).toEqual([assetIDs[0], assetIDs[1]]);
+
+  await expect(landscape).toBeEnabled();
+  await landscape.press('x');
+  await expect(inspector.getByText('Mac 拒绝这次标签操作')).toBeVisible();
+  await expect(inspector.getByRole('button', { name: '重试标签决定' })).toHaveCount(0);
+  expect(submitted).toHaveLength(2);
+  expect(submitted[1]?.assetIDs).toEqual([assetIDs[1], assetIDs[2]]);
+  expect(submitted[1]?.action).toBe('reject');
+  expect(submitted[1]?.operationID).not.toBe(submitted[0]?.operationID);
+});
+
 test('workspace inspector preserves selection and returns focus when its drawer closes', async ({
   page,
 }, testInfo) => {
@@ -1066,6 +1108,39 @@ test('viewer preloads adjacent items and supports keyboard navigation and image 
   await expect(page.getByRole('heading', { name: 'IMG_0002.jpg' })).toBeVisible();
   await page.keyboard.press('ArrowLeft');
   await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+});
+
+test('closing the viewer restores keyboard focus to the gallery heading when its opener disappears', async ({
+  page,
+}) => {
+  const host = await installSyntheticAuthenticatedHost(page);
+  let sourceUnavailable = false;
+  await page.route(/\/v1\/assets\?.*/, (route) =>
+    sourceUnavailable ? route.fulfill({ json: { items: [], nextCursor: null } }) : route.fallback(),
+  );
+
+  await page.goto('gallery');
+  await expect(page.getByText('已连接')).toBeVisible();
+  const opener = page.getByRole('button', { name: '查看 IMG_0001.jpg' });
+  const openerID = assetIDs[0];
+  if (!openerID) throw new Error('Synthetic gallery requires an opener');
+  const openerNode = page.locator(`[data-asset-focus="${openerID}"]`);
+  await expect(openerNode).toHaveCount(1);
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+
+  // Change the Host's gallery projection while keeping the open viewer's detail available.
+  sourceUnavailable = true;
+  host.sendEvent('assetsChanged');
+  await expect(openerNode).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toBeHidden();
+
+  const heading = page.getByRole('heading', { name: '全部照片', level: 2 });
+  await expect(heading).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('searchbox', { name: '搜索文件名或相对路径' })).toBeFocused();
 });
 
 test('viewer shortcuts leave tag editing and nested deletion confirmation in control', async ({

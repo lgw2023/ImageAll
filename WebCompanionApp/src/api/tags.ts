@@ -120,9 +120,9 @@ export function createTagAndApply(
   });
 }
 
-export async function undoTagDecision(undoID: string) {
+export async function undoTagDecision(undoID: string, operationID: string) {
   return requestJSON('/v1/tag-decisions/undo', undoTagDecisionResponseSchema, {
     method: 'POST',
-    body: JSON.stringify({ operationID: crypto.randomUUID(), undoID }),
+    body: JSON.stringify({ operationID, undoID }),
   });
 }

@@ -40,7 +40,6 @@ import {
   fetchTagGroups,
   fetchTags,
   fetchTagSelection,
-  undoTagDecision,
 } from '@/api/tags';
 import { prepareEmbeddings } from '@/api/training';
 import { submitSlimmingRemoval } from '@/api/slimming';
@@ -51,7 +50,15 @@ import { ActionToast } from './ActionToast';
 import { AssetDeletionDialog } from './AssetDeletionDialog';
 import { GalleryToolbar, type GalleryFilters } from './GalleryToolbar';
 import { GallerySelectionInspector } from './GallerySelectionInspector';
+import {
+  galleryTagDecisionScopeKey,
+  isGalleryTagDecisionRetryable,
+  type FrozenGalleryTagDecision,
+  type GalleryTagDecisionResult,
+} from './galleryTagSubmission';
+import { restoreGalleryViewerFocus } from './galleryViewerFocus';
 import { SelectionBar } from './SelectionBar';
+import { useGalleryTagUndo } from './useGalleryTagUndo';
 import { useThumbnailRecovery } from './useThumbnailRecovery';
 import { VirtualAssetGrid } from './VirtualAssetGrid';
 import {
@@ -234,6 +241,8 @@ export function GalleryRoute() {
   const location = useLocation();
   const locationState = (location.state ?? {}) as GalleryLocationState;
   const { assetId } = useParams<{ assetId: string }>();
+  const workspaceRef = useRef<HTMLElement>(null);
+  const galleryHeadingRef = useRef<HTMLHeadingElement>(null);
   const [searchParameters, setSearchParameters] = useSearchParams();
   const favoritesOnly =
     location.pathname === '/gallery/favorites' ||
@@ -388,12 +397,14 @@ export function GalleryRoute() {
   useEffect(() => {
     if (assetId || !returnFocusAssetID) return;
     const focusID = returnFocusAssetID;
-    returnFocusAssetID = null;
-    requestAnimationFrame(() => {
-      document
-        .querySelector<HTMLElement>(`[data-asset-focus="${CSS.escape(focusID)}"]`)
-        ?.focus({ preventScroll: true });
+    const frame = requestAnimationFrame(() => {
+      if (returnFocusAssetID !== focusID) return;
+      returnFocusAssetID = null;
+      const workspace = workspaceRef.current;
+      const heading = galleryHeadingRef.current;
+      if (workspace && heading) restoreGalleryViewerFocus(workspace, focusID, heading);
     });
+    return () => cancelAnimationFrame(frame);
   }, [assetId]);
 
   const selectedAssetIDs = useMemo(() => [...selectedIDs], [selectedIDs]);
@@ -510,15 +521,15 @@ export function GalleryRoute() {
     },
   });
 
-  const undoMutation = useMutation({
-    mutationFn: (id: string) => undoTagDecision(id),
-    onSuccess: (response) => {
-      setUndoID(null);
-      setStatusMessage(`已撤销并恢复 ${String(response.restoredAssetCount)} 项。`);
-      void queryClient.invalidateQueries({ queryKey: ['assets'] });
-      void queryClient.invalidateQueries({ queryKey: ['asset'] });
-      void queryClient.invalidateQueries({ queryKey: ['tag-selection'] });
-    },
+  const undoFeedbackScope = useMemo(
+    () => ({ historyKey: location.key, assetId, selectionSignature, selectedIDs, effectiveSelectedTagID }),
+    [location.key, assetId, selectionSignature, selectedIDs, effectiveSelectedTagID],
+  );
+  const undoMutation = useGalleryTagUndo({
+    scope: undoFeedbackScope,
+    undoID,
+    setUndoID,
+    onFeedback: setStatusMessage,
   });
 
   const embeddingMutation = useMutation({
@@ -757,12 +768,12 @@ export function GalleryRoute() {
     }
   }
 
-  async function applyDecision(
+  async function submitGalleryTagDecision(
     tagID: string,
     assetIDs: string[],
     action: TagDecisionAction,
     operationID?: string,
-  ) {
+  ): Promise<GalleryTagDecisionResult> {
     setStatusMessage('');
     try {
       await tagMutation.mutateAsync({
@@ -771,11 +782,25 @@ export function GalleryRoute() {
         action,
         ...(operationID ? { operationID } : {}),
       });
-      return true;
+      return { applied: true };
     } catch (error) {
-      setStatusMessage(errorMessage(error));
-      return false;
+      return {
+        applied: false,
+        message: errorMessage(error),
+        retryable: isGalleryTagDecisionRetryable(error),
+      };
     }
+  }
+
+  async function applyDecision(
+    tagID: string,
+    assetIDs: string[],
+    action: TagDecisionAction,
+    operationID?: string,
+  ) {
+    const result = await submitGalleryTagDecision(tagID, assetIDs, action, operationID);
+    if (!result.applied) setStatusMessage(result.message);
+    return result.applied;
   }
 
   async function createAndApplyTag(name: string, assetIDs: string[], operationID: string) {
@@ -784,10 +809,7 @@ export function GalleryRoute() {
   }
 
   function undoLastTagDecision() {
-    if (!undoID) return;
-    void undoMutation.mutateAsync(undoID).catch((error: unknown) => {
-      setStatusMessage(errorMessage(error));
-    });
+    undoMutation.submit();
   }
 
   function openAsset(id: string) {
@@ -808,6 +830,7 @@ export function GalleryRoute() {
   }
 
   function closeViewer() {
+    if (assetId) returnFocusAssetID = assetId;
     if (locationState.fromGallery) void navigate(-1);
     else void navigate(favoritesOnly ? '/gallery/favorites' : '/gallery', { replace: true });
   }
@@ -817,7 +840,7 @@ export function GalleryRoute() {
     setSelectionDeletion(freezeSelectionDeletion(selectionDeletionScope, selectedIDs));
   }
 
-  const applyDecisionRef = useRef(applyDecision);
+  const submitGalleryTagDecisionRef = useRef(submitGalleryTagDecision);
   const inspectorActionsRef = useRef({
     clear: clearSelection,
     delete: requestSelectionDeletion,
@@ -825,7 +848,7 @@ export function GalleryRoute() {
     open: openAsset,
   });
   useEffect(() => {
-    applyDecisionRef.current = applyDecision;
+    submitGalleryTagDecisionRef.current = submitGalleryTagDecision;
     inspectorActionsRef.current = {
       clear: clearSelection,
       delete: requestSelectionDeletion,
@@ -834,8 +857,13 @@ export function GalleryRoute() {
     };
   });
   const applyInspectorDecision = useCallback(
-    (tagID: string, assetIDs: string[], action: TagDecisionAction, operationID: string) =>
-      applyDecisionRef.current(tagID, assetIDs, action, operationID),
+    (request: FrozenGalleryTagDecision) =>
+      submitGalleryTagDecisionRef.current(
+        request.tagID,
+        [...request.assetIDs],
+        request.action,
+        request.operationID,
+      ),
     [],
   );
   const clearInspectorSelection = useCallback(() => inspectorActionsRef.current.clear(), []);
@@ -849,6 +877,15 @@ export function GalleryRoute() {
     (assetID: string) => inspectorActionsRef.current.open(assetID),
     [],
   );
+  const inspectorDecisionScope = useMemo(
+    () =>
+      galleryTagDecisionScopeKey(
+        location.key,
+        selectionSignature,
+        selectedAssets.map((asset) => asset.id),
+      ),
+    [location.key, selectedAssets, selectionSignature],
+  );
   const workspaceInspector = useMemo(
     () =>
       selectedAssets.length
@@ -860,6 +897,7 @@ export function GalleryRoute() {
                 : `${selectedAssets.length.toLocaleString('zh-CN')} 项选择`,
             content: (
               <GallerySelectionInspector
+                key={inspectorDecisionScope}
                 aggregates={selectionAggregate.data ?? []}
                 assets={selectedAssets}
                 mutationPending={mutationPending || selectionAggregate.isFetching}
@@ -882,6 +920,7 @@ export function GalleryRoute() {
       clearInspectorSelection,
       deleteInspectorSelection,
       favoriteInspectorSelection,
+      inspectorDecisionScope,
       mutationPending,
       openInspectorAsset,
       selectedAssets,
@@ -893,9 +932,11 @@ export function GalleryRoute() {
   useWorkspaceInspector(workspaceInspector);
 
   return (
-    <section className="gallery-workspace" aria-labelledby="gallery-title">
+    <section className="gallery-workspace" aria-labelledby="gallery-title" ref={workspaceRef}>
       <div className="gallery-heading">
-        <h2 id="gallery-title">{favoritesOnly ? '我的收藏' : '全部照片'}</h2>
+        <h2 id="gallery-title" ref={galleryHeadingRef} tabIndex={-1}>
+          {favoritesOnly ? '我的收藏' : '全部照片'}
+        </h2>
         {thumbnailRecovery.recovering ? (
           <span className="thumbnail-recovery-status" role="status">
             正在恢复可见缩略图…

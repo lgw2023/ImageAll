@@ -21,9 +21,9 @@
   ],
   "assets": [
     {
-      "path": "assets/ActivityRoute-mOSTTWVS.js",
+      "path": "assets/ActivityRoute-DOYRHoLF.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "64007eb813f365f1647a1f9febd92f7f53d1637fbe3331aead8ad76c1fcbb856",
+      "sha256": "0994153cd4c25551ab09af014abdefbd7a1f33738a898abc48a3618d49d7a691",
       "cachePolicy": "immutable"
     },
     {
@@ -57,15 +57,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/GalleryOverviewRoute-D75DxgLZ.js",
+      "path": "assets/GalleryOverviewRoute-BXcIv6Qn.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "1d3b9448066d7c1616dfbd4e847e1a311f595bc36b56d2d1b0570aed69b7aa4a",
+      "sha256": "34495ec04b4191ee72045f6a82b2c80fd2c6d3419a0fc8a1c4f2718f39d260d5",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/GalleryRoute-4uOHixp6.js",
+      "path": "assets/GalleryRoute-CoDPKjiX.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "0fd28447ad2b1bb1da75b5669a0b918db90a0478040cc04dcc6397214bb3ae88",
+      "sha256": "6a229da03677fa8e46482c19b2812d71ad083bc076ae667769f2dd9cd4ee9f51",
       "cachePolicy": "immutable"
     },
     {
@@ -75,15 +75,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/index-Ba97YW7y.js",
-      "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "c83202dc81894e94a126c1b60d78aad406a7fb4a09aab6a477d300ea45a2ae1c",
-      "cachePolicy": "immutable"
-    },
-    {
       "path": "assets/index-DQYm3xBy.css",
       "mimeType": "text/css; charset=utf-8",
       "sha256": "7b763ea2ae47be003a8ec27b13ff20a0460bc9d643208ac3de64f1a27c19a593",
+      "cachePolicy": "immutable"
+    },
+    {
+      "path": "assets/index-nVWU1gqV.js",
+      "mimeType": "text/javascript; charset=utf-8",
+      "sha256": "ac84caf12edc6158eaca5910bf3a11fc35eaa9f92d0f642ac6c7666cf363888d",
       "cachePolicy": "immutable"
     },
     {
@@ -117,9 +117,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/ReviewRoute-ICASStSc.js",
+      "path": "assets/ReviewRoute-D4sFjWgf.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "d3e4686420602141589aef33759104f8866749a688043ef878a804932e5683fd",
+      "sha256": "0b257ae748b042a5a682e0cb7460d63a8c9959796d4b4dc277a863bbc748c628",
       "cachePolicy": "immutable"
     },
     {
@@ -129,9 +129,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SettingsRoute-B3Jowqkl.js",
+      "path": "assets/SettingsRoute-f4CySSmy.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "0abe8e2b51c76824af939c116799810d5ac6b791f671c813346a1afd77af04ac",
+      "sha256": "a0adfba5942af01a6a4682589755147cbd0798d794db5c37f5e1943663390313",
       "cachePolicy": "immutable"
     },
     {
@@ -153,15 +153,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SlimmingRoute-D3hwEZuA.js",
+      "path": "assets/SlimmingRoute-DqRf7i44.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "0d1f9dbda19947430e849ec3d2e9a76b81c7c5510ac397e91c6f9136051e7122",
+      "sha256": "12d1e6b4aa2e99fbdc4b26db042bfdf608245684fa33eadf7ddffec38b42d6a9",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SourcesRoute-_-LLFWD5.js",
+      "path": "assets/SourcesRoute-D8ALfWoi.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "e579112d9dfe0d4cb26921ff1cb909065012fbd177f0c1dcdef9ce67267b5b92",
+      "sha256": "5fae6fa566c6685cb18ce46b30b1dbc83d09765cb36e125382b48bef1593bf01",
       "cachePolicy": "immutable"
     },
     {
@@ -171,21 +171,21 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/StorageRoute-C_ZQ6tBC.js",
+      "path": "assets/StorageRoute-CxVf6uFX.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "56fd9c71455c4370b2ce4acfedfd8a4e4df52bad6a4fd385518018470ecca384",
+      "sha256": "93c69be7f5184e7f050a2b0d0a99750495166c9c2e55c5294e49779bb6a434f8",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/TagLibraryRoute-CPMVGXUO.js",
+      "path": "assets/TagLibraryRoute-CQfRYra6.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "b73249fa76bd46d7d99119a6618dd1f1a321f7394116cd03007160060e6ab438",
+      "sha256": "9a7bb9adf67fd3fd272c390027d24cdaff8cc92670c2447463b616ad77230b5e",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/tags-Dt5VvjBu.js",
+      "path": "assets/tags-ChPhehks.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "c177a2bd39967806b9dae90a3356187ccbcbd85303e6947004e916dc23b24d38",
+      "sha256": "aba508461f1b8d5103c3fb6d674a290512acf5f4d50e53999f60848a4dbe0058",
       "cachePolicy": "immutable"
     },
     {
@@ -195,9 +195,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/TrainingRoute-BmfazSJ4.js",
+      "path": "assets/TrainingRoute-CJtZNeGK.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "109aa208e18ede7fbc3c4e764cfb69300be4f39c5306487c7fb594b485a8fa91",
+      "sha256": "edcf313e0d2da8fefcca47556eaf262b05d5c3456424e932f70de747f4c783c2",
       "cachePolicy": "immutable"
     },
     {
@@ -219,9 +219,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/WorldMapRoute-CFM155gS.js",
+      "path": "assets/WorldMapRoute-Ccaim4tf.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "fe31c7bd8c4e98202a6fa9a8f08be1d2d890f7d61ff2d7eeb5bf230ecdd38f9f",
+      "sha256": "ffce1f0403b6b9ec740d066ce03611c9fb123516ec5425a5ff72c76afa3a3227",
       "cachePolicy": "immutable"
     },
     {
@@ -233,7 +233,7 @@
     {
       "path": "index.html",
       "mimeType": "text/html; charset=utf-8",
-      "sha256": "c37d2aefcc04945be9cac8925475b1a10a0eb6d772ca36744fd78c6b72619f04",
+      "sha256": "37cae11f6cac3b22f7a83f377eb7daa19c4a85b01de6df24ea8f8a5aba46caf9",
       "cachePolicy": "no-store"
     },
     {
@@ -245,13 +245,13 @@
     {
       "path": "offline-assets.json",
       "mimeType": "application/json; charset=utf-8",
-      "sha256": "ea16ebead77e97d1ac80a509b00847afc2e71510fddca211d4b4971f637f19b5",
+      "sha256": "64f7f668cad00f835a8255b77cb9cca39ec5aa5cb325ce8244d9be2d51df4d05",
       "cachePolicy": "no-store"
     },
     {
       "path": "service-worker.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "6674c5db7a309bbe5be9de2431a2ac79364833a15e3cda48ec0b1238a6113e4e",
+      "sha256": "8db710d08688ffa26fab373392b4bc99904758068fafc687e0eba5ed4c9914ed",
       "cachePolicy": "no-store"
     }
   ]
