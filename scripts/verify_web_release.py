@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -15,10 +16,10 @@ BUNDLE = Path("ImageAll/Resources/WebCompanionV2")
 PUBLIC_PREFIX = "/web-v2/"
 
 
-def run(*args, cwd=ROOT, capture=False):
+def run(*args, cwd=ROOT, capture=False, env=None):
     if not capture:
         print("+", *args, flush=True)
-    return subprocess.run(args, cwd=cwd, check=True, text=True, capture_output=capture).stdout
+    return subprocess.run(args, cwd=cwd, check=True, text=True, capture_output=capture, env=env).stdout
 
 
 def inventory(directory):
@@ -59,7 +60,18 @@ def verify_manifests(directory, hashes):
     print(f"Verified {len(seen)} asset digests and {len(paths)} offline references.", flush=True)
 
 
-def verify(ref):
+def verify_browser(cwd, executable):
+    if not (cwd / "playwright.release.config.ts").is_file():
+        raise ValueError("This commit does not contain the optional release browser configuration")
+    env = os.environ.copy()
+    env.pop("IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE", None)
+    if executable is not None:
+        env["IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE"] = str(executable)
+    print("Checking the rebuilt Web bundle in Chromium against a synthetic Host.", flush=True)
+    run("npm", "run", "test:e2e", "--", "--config=playwright.release.config.ts", cwd=cwd, env=env)
+
+
+def verify(ref, *, browser_smoke=False, browser_executable=None):
     commit = run("git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}",
                  capture=True).strip()
     print(f"Checking ImageAll Web at {commit}", flush=True)
@@ -99,15 +111,28 @@ def verify(ref):
                 for path in sorted(paths):
                     print(f"  {label}: {path}", file=sys.stderr)
             raise ValueError("Built Web assets differ from the tracked bundle")
+        if browser_smoke:
+            verify_browser(cwd, browser_executable)
         print(f"PASS: {len(generated)} bundled files match {commit} byte-for-byte.", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default="HEAD", help="local Git commit or ref to check (default HEAD)")
+    parser.add_argument("--browser-smoke", action="store_true",
+                        help="also run synthetic session and PWA checks in Chromium")
+    parser.add_argument("--browser-executable", type=Path, metavar="PATH",
+                        help="installed Chrome/Chromium to use instead of Playwright's Chromium")
     args = parser.parse_args()
+    if args.browser_executable is not None and not args.browser_smoke:
+        parser.error("--browser-executable requires --browser-smoke")
     try:
-        verify(args.ref)
+        browser_executable = args.browser_executable
+        if browser_executable is not None:
+            browser_executable = browser_executable.expanduser().resolve(strict=True)
+            if not browser_executable.is_file() or not os.access(browser_executable, os.X_OK):
+                raise ValueError(f"Chromium executable is not an executable file: {browser_executable}")
+        verify(args.ref, browser_smoke=args.browser_smoke, browser_executable=browser_executable)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, tarfile.TarError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

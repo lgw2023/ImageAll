@@ -51,6 +51,29 @@ python3 scripts/verify_web_release.py --ref <commit>
 
 门禁在临时目录安装锁定依赖，运行类型检查、Vitest 和正式构建；校验静态资源清单及离线
 引用，并逐字节对比全部生成文件和提交里的内置文件。缺失、多出或内容不同都会返回失败。
-不覆写当前工作树、不启动 Mac Host / 浏览器、不读取真实图库，也不部署。它不替代真实
-Mac/iPhone 验收或合成 Host 的浏览器 E2E。为核对候选版本，把输出中的提交号与最终合入候选的
-提交号一起记录。
+不覆写当前工作树、不启动 Mac Host、不读取真实图库，也不部署。默认不启动浏览器，
+不替代真实 Mac/iPhone 验收。为核对候选版本，把输出中的提交号与最终合入候选的提交号一起记录。
+
+### 可选：浏览器验收
+
+默认命令无需浏览器。要对同一候选提交、同一份通过一致性检查的构建产物继续跑 Chromium
+验收，可在网页开发工作区先安装该提交锁定的依赖和 Playwright Chromium，再从仓库根目录
+运行：
+
+```sh
+(cd WebCompanionApp && npm ci --ignore-scripts && npx playwright install chromium --only-shell)
+python3 scripts/verify_web_release.py --browser-smoke
+```
+
+如果 CDN 不可用，传入已安装的 Chrome / Chromium **可执行文件**，不用另下 Playwright
+浏览器。Linux 上须传入可运行的文件，不能用没有浏览器本体的系统启动脚本。
+
+```sh
+python3 scripts/verify_web_release.py --browser-smoke --browser-executable /absolute/path/to/chromium
+```
+
+验收只在临时目录启动 `127.0.0.1:4175` 上的 Vite preview，不复用已运行的服务；
+若端口被占用会失败，不停止占用者。测试中图片和 Host 请求都用合成夹具，核对退出后立即
+锁定、退出失败后不自动恢复旧会话、重新认证后重取图库，以及 PWA 不缓存私有内容、媒体授权
+不跨标签共享。浏览器启动或测试失败会让门禁非零退出；不下载浏览器、不连接真实 Mac Host，
+也不代替 Safari 或真实设备验收。浏览器模式只适用于含此验收配置的候选提交。
