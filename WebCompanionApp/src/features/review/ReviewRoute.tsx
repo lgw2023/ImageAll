@@ -36,6 +36,7 @@ import {
   formatSuggestionScore,
   reviewItemKey,
   reviewOriginLabels,
+  reviewQueueEmptyState,
   reviewTaskStatusText,
 } from './reviewPresentation';
 import { ReviewSinglePhotoDialog } from './ReviewSinglePhotoDialog';
@@ -327,14 +328,12 @@ function ReviewQueue({
   const overview = useQuery({
     queryKey: ['review-overview', sourceScopeKey],
     queryFn: ({ signal }) => fetchReviewOverview(sourceIDs, signal, mediaKind),
-    placeholderData: (previous) => previous,
   });
   const queue = useInfiniteQuery({
     queryKey: ['review-queue', tagID, sourceScopeKey],
     queryFn: ({ pageParam, signal }) => fetchReviewQueue(tagID, sourceIDs, pageParam, signal, mediaKind),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor ?? undefined,
-    placeholderData: (previous) => previous,
   });
   const items = useMemo(
     () =>
@@ -355,7 +354,11 @@ function ReviewQueue({
     ? items.findIndex((item) => reviewItemKey(item) === previewItemKey)
     : -1;
   const previewItem = previewIndex >= 0 ? items[previewIndex] : null;
-  const tagOverview = overview.data?.tags.find((tag) => tag.id === tagID) ?? null;
+  const tagOverview = overview.isSuccess && !overview.isPlaceholderData
+    ? overview.data.tags.find((tag) => tag.id === tagID)
+    : undefined;
+  const queueLoading = queue.isPending || queue.isPlaceholderData;
+  const refreshingScope = queue.isFetching && !queue.isFetchingNextPage;
   const decision = useMutation({
     mutationFn: ({ assetIDs, action }: { assetIDs: string[]; action: ReviewDecisionAction }) =>
       applyReviewDecision(tagID, assetIDs, action),
@@ -378,6 +381,8 @@ function ReviewQueue({
     },
   });
 
+  const pending = decision.isPending || undo.isPending || queueLoading || queue.isError || refreshingScope;
+
   const apply = useCallback(
     async (
       assetIDs: string[],
@@ -385,7 +390,7 @@ function ReviewQueue({
       continueFromItemKey: string | null = null,
       keepPreviewOpen = false,
     ) => {
-      if (!assetIDs.length) return;
+      if (pending || !assetIDs.length) return;
       const uniqueAssetIDs = [...new Set(assetIDs)];
       const currentIndex = continueFromItemKey
         ? items.findIndex((item) => reviewItemKey(item) === continueFromItemKey)
@@ -408,7 +413,7 @@ function ReviewQueue({
         setMessage(errorMessage(error));
       }
     },
-    [decision, items],
+    [decision, items, pending],
   );
 
   const moveActive = useCallback(
@@ -436,7 +441,7 @@ function ReviewQueue({
       const nextItemKey = nextItem ? reviewItemKey(nextItem) : null;
       setActiveItemKey(nextItemKey);
       if (showPreview) setPreviewItemKey(nextItemKey);
-      setMessage('已将当前项目留到稍后处理。');
+      setMessage('稍后处理：本项仍待审核，未提交接受或拒绝。');
     },
     [activeIndex, items],
   );
@@ -449,7 +454,7 @@ function ReviewQueue({
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
-      if (previewItemKey) return;
+      if (queueLoading || previewItemKey) return;
       const target = event.target as HTMLElement | null;
       if (target?.matches('input, select, textarea, button, a')) return;
       const key = event.key.toLowerCase();
@@ -479,18 +484,19 @@ function ReviewQueue({
     items,
     moveActive,
     previewItemKey,
+    queueLoading,
     resolvedActiveItemKey,
     selected,
     setSelected,
   ]);
 
-  if (queue.isPending)
+  if (queueLoading)
     return (
       <div className="workspace-state" role="status">
         正在载入审查队列…
       </div>
     );
-  if (queue.isError) {
+  if (queue.isError && queue.data === undefined) {
     return (
       <div className="workspace-state workspace-state-error" role="alert">
         <strong>无法载入审查队列</strong>
@@ -502,8 +508,14 @@ function ReviewQueue({
     );
   }
 
-  const refreshingScope = queue.isFetching && !queue.isFetchingNextPage;
-  const pending = decision.isPending || undo.isPending || refreshingScope;
+  const emptyState = reviewQueueEmptyState({
+    queueRefresh: queue.isError ? 'failed' : refreshingScope ? 'loading' : 'idle',
+    overviewRead: overview.isFetching || overview.isPending || overview.isPlaceholderData
+      ? 'loading'
+      : overview.isError ? 'failed' : 'ready',
+    tag: tagOverview,
+    hasNextPage: queue.hasNextPage,
+  });
   const updateView = (key: 'density' | 'aspect', value: string | null) => {
     const next = new URLSearchParams(viewParameters);
     if (value === null) next.delete(key);
@@ -575,9 +587,18 @@ function ReviewQueue({
         </div>
       </header>
 
-      {refreshingScope ? (
+      {queue.isError ? (
+        <div className="workspace-state workspace-state-error" role="alert">
+          <strong>审查队列刷新失败</strong>
+          <p>{errorMessage(queue.error)}</p>
+          <p>保留上次载入的页面；重新读取前不能提交决定。</p>
+          <button className="button" onClick={() => void queue.refetch()} type="button">
+            重试刷新
+          </button>
+        </div>
+      ) : refreshingScope ? (
         <p className="review-scope-refresh" role="status">
-          正在切换来源范围…
+          正在刷新待审队列…
         </p>
       ) : null}
 
@@ -672,35 +693,26 @@ function ReviewQueue({
           })}
         </div>
       ) : (
-        <div className="workspace-state">
-          {tagOverview?.taskStatus === 'running' || tagOverview?.taskStatus === 'waiting' ? (
-            <ScanSearch aria-hidden="true" size={26} />
-          ) : (
+        <div className="workspace-state" role={emptyState.kind === 'error' ? 'alert' : 'status'}>
+          {emptyState.kind === 'empty' ? (
             <Check aria-hidden="true" size={26} />
+          ) : (
+            <ScanSearch aria-hidden="true" size={26} />
           )}
-          <strong>
-            {overview.isPending
-              ? '正在确认队列状态'
-              : tagOverview?.taskStatus === 'running' || tagOverview?.taskStatus === 'waiting'
-                ? '建议仍在生成'
-                : tagOverview?.pendingSuggestionCount
-                  ? '当前已载入页面没有可见项目'
-                  : '当前没有待审建议'}
-          </strong>
-          <p>
-            {overview.isError
-              ? 'Host 状态暂时不可用；可重试队列或返回概览。'
-              : tagOverview?.taskStatus === 'running' || tagOverview?.taskStatus === 'waiting'
-                ? '任务继续运行时，新建议会进入待审队列。'
-                : '返回概览选择其他标签，或等待下一次建议任务。'}
-          </p>
+          <strong>{emptyState.title}</strong>
+          <p>{emptyState.hint}</p>
+          {emptyState.kind === 'error' ? (
+            <button className="button" onClick={() => void overview.refetch()} type="button">
+              重试读取概览
+            </button>
+          ) : null}
         </div>
       )}
 
       {queue.hasNextPage ? (
         <button
           className="button load-more-button"
-          disabled={queue.isFetchingNextPage}
+          disabled={queue.isFetchingNextPage || queue.isError}
           onClick={() => void queue.fetchNextPage()}
           type="button"
         >
@@ -739,7 +751,7 @@ function ReviewQueue({
           {undoID ? (
             <button
               className="button"
-              disabled={undo.isPending}
+              disabled={pending}
               onClick={() =>
                 void undo
                   .mutateAsync(undoID)

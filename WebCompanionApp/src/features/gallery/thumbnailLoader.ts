@@ -37,7 +37,8 @@ export class ThumbnailLoader {
   private readonly createObjectURL: (blob: Blob) => string;
   private readonly revokeObjectURL: (url: string) => void;
   private readonly entries = new Map<string, ThumbnailEntry>();
-  private readonly queue: ThumbnailEntry[] = [];
+  // Preserves FIFO order and removes cancelled entries before an in-flight slot frees up.
+  private readonly queue = new Set<ThumbnailEntry>();
   private activeRequests = 0;
 
   constructor(options: ThumbnailLoaderOptions = {}) {
@@ -50,6 +51,10 @@ export class ThumbnailLoader {
 
   get activeCount(): number {
     return this.activeRequests;
+  }
+
+  get queuedCount(): number {
+    return this.queue.size;
   }
 
   acquire(url: string): ThumbnailLease {
@@ -73,7 +78,7 @@ export class ThumbnailLoader {
         evictionTimer: null,
       };
       this.entries.set(url, entry);
-      this.queue.push(entry);
+      this.queue.add(entry);
     }
 
     entry.references += 1;
@@ -102,13 +107,15 @@ export class ThumbnailLoader {
       if (entry.state !== 'ready') entry.reject(cancelledError());
     }
     this.entries.clear();
-    this.queue.length = 0;
+    this.queue.clear();
   }
 
   private release(entry: ThumbnailEntry): void {
     entry.references = Math.max(0, entry.references - 1);
-    if (entry.references > 0) return;
+    // Cleanup can arrive after disposal or after another entry acquires this URL.
+    if (entry.references > 0 || this.entries.get(entry.url) !== entry) return;
     if (entry.state === 'queued') {
+      this.queue.delete(entry);
       this.entries.delete(entry.url);
       entry.reject(cancelledError());
       return;
@@ -128,8 +135,9 @@ export class ThumbnailLoader {
 
   private pump(): void {
     while (this.activeRequests < this.maximumConcurrent) {
-      const entry = this.queue.shift();
+      const entry = this.queue.values().next().value;
       if (!entry) return;
+      this.queue.delete(entry);
       if (this.entries.get(entry.url) !== entry || entry.references === 0) continue;
       this.start(entry);
     }

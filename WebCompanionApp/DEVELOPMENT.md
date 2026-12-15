@@ -77,3 +77,24 @@ python3 scripts/verify_web_release.py --browser-smoke --browser-executable /abso
 锁定、退出失败后不自动恢复旧会话、重新认证后重取图库，以及 PWA 不缓存私有内容、媒体授权
 不跨标签共享。浏览器启动或测试失败会让门禁非零退出；不下载浏览器、不连接真实 Mac Host，
 也不代替 Safari 或真实设备验收。浏览器模式只适用于含此验收配置的候选提交。
+
+### 复测 10k 图库性能
+
+这是串行合成性能测试，与上面的三项发布冒烟检查分开。在**独立网页工作区**内，从
+`WebCompanionApp` 运行以下命令。默认使用项目现有的 Chrome 渠道；若用已安装的
+Chromium，可为所有 A/B 轮次指定同一个绝对路径。
+
+```sh
+npm ci --ignore-scripts
+npm run build
+# 可选：export IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE=/absolute/path/to/chromium
+npm run test:e2e -- --project=chromium-desktop --workers=1 --reporter=list performance.spec.ts
+```
+
+每次运行单独启停本机 4173 上的 preview，不复用其他进程。对照基线和候选时，各自从干净
+的独立工作区构建，以 A/B/A/B 交错串行至少各跑两轮，不同时运行其他浏览器测试。记录提交号、
+浏览器版本、每轮退出码和整条 `[10k-performance]` JSON（含 `fixtureHash`）；失败轮不要丢弃。
+`viewerP95Ms` 包含 Playwright 的定位、可点击检查和可见性断言，现有门限严格小于 250 ms。
+`clickToDialogFrameMs` 从浏览器的真实 click 记录到弹窗打开后的一次帧机会，是用于归因的观察值，
+不是屏幕像素首帧，也不能替代门限。每轮 8 次打开时，所报 P95 就是该轮最慢值；同时记下卡片数、
+长任务及滚动锚点，不用少量通过轮次声称总体稳定改善。

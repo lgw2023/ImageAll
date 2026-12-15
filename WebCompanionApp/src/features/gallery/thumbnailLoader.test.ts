@@ -60,6 +60,52 @@ describe('ThumbnailLoader', () => {
     expect(revoked).toHaveLength(3);
   });
 
+  it('drops cancelled queued entries promptly while preserving the remaining FIFO order', async () => {
+    const calls: string[] = [];
+    const completions = new Map<string, (blob: Blob) => void>();
+    const loader = new ThumbnailLoader({
+      maximumConcurrent: 1,
+      fetchBlob: (url) => {
+        calls.push(url);
+        return new Promise<Blob>((resolve) => {
+          completions.set(url, resolve);
+        });
+      },
+      createObjectURL: () => `blob:${String(calls.length)}`,
+      revokeObjectURL: () => undefined,
+    });
+    const active = loader.acquire('/thumbnail/active');
+    const first = loader.acquire('/thumbnail/first');
+    const cancelled = Array.from({ length: 1_000 }, (_, index) =>
+      loader.acquire(`/thumbnail/queued/${String(index)}`),
+    );
+    const outcomes = cancelled.map((lease) =>
+      expect(lease.promise).rejects.toMatchObject({ name: 'AbortError' }),
+    );
+    const last = loader.acquire('/thumbnail/last');
+    expect(loader.queuedCount).toBe(1_002);
+
+    cancelled.forEach((lease) => lease.release());
+    expect(loader.queuedCount).toBe(2);
+    expect(loader.activeCount).toBe(1);
+    expect(calls).toEqual(['/thumbnail/active']);
+    await Promise.all(outcomes);
+
+    completions.get('/thumbnail/active')?.(new Blob());
+    await active.promise;
+    await vi.waitFor(() => expect(calls).toEqual(['/thumbnail/active', '/thumbnail/first']));
+    completions.get('/thumbnail/first')?.(new Blob());
+    await first.promise;
+    await vi.waitFor(() =>
+      expect(calls).toEqual(['/thumbnail/active', '/thumbnail/first', '/thumbnail/last']),
+    );
+    completions.get('/thumbnail/last')?.(new Blob());
+    await last.promise;
+    expect(loader.queuedCount).toBe(0);
+
+    loader.dispose();
+  });
+
   it('revokes cached URLs and never reuses a late thumbnail after session disposal', async () => {
     const finish: ((blob: Blob) => void)[] = [];
     const createObjectURL = vi.fn().mockReturnValueOnce('blob:old').mockReturnValueOnce('blob:new');
@@ -83,6 +129,9 @@ describe('ThumbnailLoader', () => {
     expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:old');
 
     const next = loader.acquire('/thumbnail/pending');
+    // A late unmount of the old component must not remove the new same-URL entry.
+    pending.release();
+    ready.release();
     finish[1]?.(new Blob()); // Simulates a fetch implementation that ignored abort.
     finish[2]?.(new Blob());
     await expect(next.promise).resolves.toBe('blob:new');

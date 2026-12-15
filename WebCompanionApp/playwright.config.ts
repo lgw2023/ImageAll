@@ -1,4 +1,9 @@
-import { defineConfig, devices } from '@playwright/test';
+import { defineConfig, devices, type PlaywrightTestConfig } from '@playwright/test';
+
+const executablePath = process.env.IMAGEALL_RELEASE_CHROMIUM_EXECUTABLE;
+const chromium: NonNullable<PlaywrightTestConfig['use']> = executablePath
+  ? { launchOptions: { executablePath } }
+  : { channel: 'chrome' };
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -27,7 +32,7 @@ export default defineConfig({
       name: 'chromium-desktop',
       use: {
         ...devices['Desktop Chrome'],
-        channel: 'chrome',
+        ...chromium,
         viewport: { width: 1440, height: 960 },
       },
     },
@@ -36,7 +41,7 @@ export default defineConfig({
       use: {
         ...devices['iPhone 13'],
         browserName: 'chromium',
-        channel: 'chrome',
+        ...chromium,
         viewport: { width: 390, height: 844 },
       },
     },
