@@ -102,3 +102,39 @@ export function reviewQueueEmptyState({
     hint: '仅限当前标签和来源范围，不代表其他照片已接受或拒绝。',
   };
 }
+
+// Group the loaded window only. Host cursors and origin order remain authoritative.
+export function presentReviewItems(
+  rows: ReviewQueueItem[],
+  groupPhotos: boolean,
+): ReviewQueueItem[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = groupPhotos ? row.assetID.toLowerCase() : reviewItemKey(row);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function reviewEmptyDescription(
+  tag: ReviewTagOverview | null,
+  sources: string[] | null,
+): string {
+  if (sources?.length === 0) return '选择至少一个来源以查看建议。';
+  if (!tag) return '可调整来源范围，或返回建议总览生成建议。';
+  switch (tag.taskStatus) {
+    case 'notReady':
+      return `还需确认 ${String(tag.missingPositiveCount)} 张、标记不属于 ${String(tag.missingNegativeCount)} 张；请到图库补充样本。`;
+    case 'running':
+    case 'waiting':
+      return '建议正在生成，可以返回总览查看任务。';
+    case 'paused':
+      return '生成任务已暂停，请返回总览继续任务。';
+    case 'terminalFailure':
+    case 'retryableFailure':
+      return '生成任务未完成，请返回总览检查并重试。';
+    default:
+      return '当前来源范围没有待审建议，可返回总览审核其他标签或更新建议。';
+  }
+}

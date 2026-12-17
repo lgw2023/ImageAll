@@ -418,26 +418,28 @@ test('review queue applies an authoritative decision and supports undo', async (
   }
 
   await page.getByRole('button', { name: '接受 REVIEW_001.jpg' }).click();
-  await expect(page.getByText('已处理 1 项建议。')).toBeVisible();
+  await expect(page.getByText(/已确认 1 张/)).toBeVisible();
   await expect(page.getByText('REVIEW_001.jpg', { exact: true })).toBeHidden();
   await page.getByRole('button', { name: '撤销' }).click();
-  await expect(page.getByText('已撤销并恢复 1 项。')).toBeVisible();
+  await expect(page.getByText('已撤销 1 张照片的审核。')).toBeVisible();
   await expect(page.getByText('REVIEW_001.jpg', { exact: true })).toBeVisible();
 
   await page.getByLabel('选择 REVIEW_001.jpg').check();
   await page.getByLabel('选择 REVIEW_002.jpg').check();
   await page
     .getByRole('region', { name: '审查批量操作' })
-    .getByRole('button', { name: '接受', exact: true })
+    .getByRole('button', { name: '属于 (P)', exact: true })
     .click();
-  await expect(page.getByText('已处理 2 项建议。')).toBeVisible();
+  await expect(page.getByText(/已确认 2 张/)).toBeVisible();
   await page.getByRole('button', { name: '撤销' }).click();
-  await expect(page.getByText('已撤销并恢复 2 项。')).toBeVisible();
+  await expect(page.getByText('已撤销 2 张照片的审核。')).toBeVisible();
 
+  await page.getByRole('button', { name: '取消选择', exact: true }).click();
+  await page.getByRole('list', { name: '待审查照片' }).focus();
   await page.keyboard.press('a');
-  await expect(page.getByText('已处理 1 项建议。')).toHaveCount(0);
+  await expect(page.getByText(/已确认 1 张/)).toHaveCount(0);
   await page.keyboard.press('p');
-  await expect(page.getByText('已处理 1 项建议。')).toBeVisible();
+  await expect(page.getByText(/已确认 1 张/)).toBeVisible();
 
   const accessibility = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).analyze();
   expect(accessibility.violations).toEqual([]);
@@ -459,7 +461,7 @@ test('review queue supports the Mac-style continuous single-photo workflow', asy
   await page.keyboard.press('u');
   await expect(reviewer.getByText('REVIEW_002.jpg', { exact: true })).toBeVisible();
   await expect(page.getByText('REVIEW_001.jpg', { exact: true })).toBeVisible();
-  await expect(reviewer.locator('.review-single-photo-feedback')).toContainText('稍后处理');
+  await expect(reviewer.locator('.review-single-photo-feedback')).toContainText('已跳过');
 
   const accessibility = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).analyze();
   expect(accessibility.violations).toEqual([]);
@@ -481,7 +483,7 @@ test('review queue supports the Mac-style continuous single-photo workflow', asy
     action: 'accept',
   });
   await expect(reviewer.getByText('REVIEW_003.jpg', { exact: true })).toBeVisible();
-  await expect(reviewer.getByRole('status')).toContainText('已处理 1 项建议');
+  await expect(reviewer.getByRole('status')).toContainText('已确认 1 张');
 
   await page.keyboard.press('Escape');
   await expect(reviewer).toBeHidden();
@@ -489,7 +491,7 @@ test('review queue supports the Mac-style continuous single-photo workflow', asy
   await expect(page.locator('.review-card[aria-current="true"]')).toContainText('REVIEW_003.jpg');
 });
 
-test('review queue keeps duplicate-origin rows distinct and renders raw model scores', async ({
+test('review queue groups photos by default and exposes independent model rows', async ({
   page,
 }) => {
   await installSyntheticAuthenticatedHost(page);
@@ -511,6 +513,11 @@ test('review queue keeps duplicate-origin rows distinct and renders raw model sc
 
   await page.goto(`review/queue?tag=${tagIDs[0]}`);
   const cards = page.getByRole('listitem');
+  await expect(cards).toHaveCount(2);
+  await cards.first().getByText('2 个模型建议').click();
+  await expect(cards.first()).toContainText('超级个人模型 · 分数 3.25');
+  await page.getByRole('combobox', { name: '查看方式' }).selectOption('models');
+  await page.getByRole('list', { name: '待审查照片' }).focus();
   await expect(cards).toHaveCount(3);
   await expect(cards.nth(0)).toHaveAttribute('aria-current', 'true');
   await expect(cards.nth(0)).toContainText('特征向量 · 分数 1.75');
@@ -774,7 +781,7 @@ test('review source scope stays authoritative across overview, queue, empty scop
   await page.getByRole('checkbox', { name: 'Synthetic Library' }).click();
   expect(reviewSourceIDs((await emptyQueueRequest).url())).toEqual([]);
   await expect(page).toHaveURL(/sourceScope=none/);
-  await expect(page.getByText('当前没有待审建议')).toBeVisible();
+  await expect(page.getByText('尚未选择来源', { exact: true })).toBeVisible();
 
   await page.getByRole('link', { name: '审查概览' }).click();
   await expect(page).toHaveURL(/review\?sourceScope=none/);

@@ -21,9 +21,9 @@
   ],
   "assets": [
     {
-      "path": "assets/ActivityRoute-BCuz69Cg.js",
+      "path": "assets/ActivityRoute-BMIg37YS.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "d1a18af994321f8f0351694633631087ecd05fce57f456672cf15c500ca97d73",
+      "sha256": "5340454233958f867b69244efa883e91080bc9166583a12518eb374fa3d65f69",
       "cachePolicy": "immutable"
     },
     {
@@ -57,15 +57,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/GalleryOverviewRoute-DvTqN62a.js",
+      "path": "assets/GalleryOverviewRoute-B2DnSMlT.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "a32582809187e845ff0d398d7fffc3514099541bac1dc7783fd9360a7842d5b6",
+      "sha256": "59184738418726351bdc7eef19951a517c221fde6ccf34d61ea6da9ce940a6dd",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/GalleryRoute-0wI36gih.js",
+      "path": "assets/GalleryRoute-2C6aKpNn.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "fb09d70ed06460d5bde3655cebe1643601287385a63ec3019b0bf96c0d783732",
+      "sha256": "0b78bc4566bb02ce62cc8d8bb31209cf79c684581c01ff12743427180c0149ae",
       "cachePolicy": "immutable"
     },
     {
@@ -75,15 +75,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/index-DQYm3xBy.css",
+      "path": "assets/index-B8khDWFY.css",
       "mimeType": "text/css; charset=utf-8",
-      "sha256": "7b763ea2ae47be003a8ec27b13ff20a0460bc9d643208ac3de64f1a27c19a593",
+      "sha256": "a053a3096767ce06652ffbcc0a73cbb114a4836aa3139b51d19b0e1d12868960",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/index-mp-QxSCO.js",
+      "path": "assets/index-P75Z7ayy.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "66d66b64bcd64025ed1e16850559fca7b68f6c8ceb72eb2e529548fb9bc0b361",
+      "sha256": "1955b299bf20a2e76bb45772b0afb0479b2768836d2724e4912a84f73d9927b0",
       "cachePolicy": "immutable"
     },
     {
@@ -117,9 +117,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/ReviewRoute-rjuIb1s_.js",
+      "path": "assets/ReviewRoute-CxwQqWjz.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "c7242440f09453a28d76ba118b2ab081d628897bfb7d17ffb6fcbe1150e72b74",
+      "sha256": "9d234935e6d50add0ec3f7931f19d82b13efbf2995e21c4e3989a8f0e40c837a",
       "cachePolicy": "immutable"
     },
     {
@@ -129,9 +129,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SettingsRoute-CPC5vZ2y.js",
+      "path": "assets/SettingsRoute-BEgHNrVU.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "04e35c5251576132b5a989ae657cd498549aa10247aaf8c69c06c7714c161733",
+      "sha256": "dae601031dc0848990cf0506e5143bc0733cb3b5c5630d3a1582d68f27d5df29",
       "cachePolicy": "immutable"
     },
     {
@@ -153,15 +153,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SlimmingRoute-D4mNPOKG.js",
+      "path": "assets/SlimmingRoute-BVTMzuCB.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "603c7cb1b4220568cd44c467c28953c4c873d2a7390820bb5404b38a766876f4",
+      "sha256": "e040538dc0dd26717f795a599b91916c1b65947dc22392f140824e7f429e874b",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/SourcesRoute-DC5-GSTo.js",
+      "path": "assets/SourcesRoute-DmT08B1R.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "b317911f0788eddb9afb9c9225968022760edf4c9d65de7e67dd2a59c137c600",
+      "sha256": "117d194f39b9df2f5fe30f03d3fe62b1ccadf86762f76014683bce4c22d5f058",
       "cachePolicy": "immutable"
     },
     {
@@ -171,15 +171,15 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/StorageRoute-CX9UvWyX.js",
+      "path": "assets/StorageRoute-DzC3yDq2.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "5757bb5f1a27c382ccef8358232733e71eea95427ead95e0c69150558e534073",
+      "sha256": "b0392e6d0f84f6487b77f6a67ca974c0c79d4cda83c3c68c108ba63bcad7ec54",
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/TagLibraryRoute-BzrWTAKE.js",
+      "path": "assets/TagLibraryRoute-CwzsCHAE.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "082b5f98188144197078df2b447ab33c66d050b3e0692559e53138ffe13b8faf",
+      "sha256": "9dee1e9ffbe5b7db583d86d5ec58a9b2ef2357fb5c62352e1616a1fef91fd19e",
       "cachePolicy": "immutable"
     },
     {
@@ -195,9 +195,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/TrainingRoute-BDsag-aB.js",
+      "path": "assets/TrainingRoute-DnoEsqWr.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "6ca2d2e1325776a400e9e25b123c963c90d33a55aaa70a339c27cd9bde8d196f",
+      "sha256": "ec02d22722084c131bef801ad62887f3455889ba3ad026e83c2d8b830934a43a",
       "cachePolicy": "immutable"
     },
     {
@@ -219,9 +219,9 @@
       "cachePolicy": "immutable"
     },
     {
-      "path": "assets/WorldMapRoute-CPjis-lJ.js",
+      "path": "assets/WorldMapRoute-CiMJlmXL.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "b1a9d2600566fd034ea934c5d85dfd2ca6ddac1d85eaa2abe7b8eb0da14c80f3",
+      "sha256": "6639394e69e68b684464e5b9220c0787a47192ca7e2dbd5fe73045be1c3d5dc1",
       "cachePolicy": "immutable"
     },
     {
@@ -233,7 +233,7 @@
     {
       "path": "index.html",
       "mimeType": "text/html; charset=utf-8",
-      "sha256": "011fe5df0460ac219dd200150b160aabb3445a31e3f035230151e55adc0f21df",
+      "sha256": "c6fd7b0718558dc44c5bb384b5dd1a20719eebc9cf8c894854f6e47dd51eb9a3",
       "cachePolicy": "no-store"
     },
     {
@@ -245,13 +245,13 @@
     {
       "path": "offline-assets.json",
       "mimeType": "application/json; charset=utf-8",
-      "sha256": "f9c1c979dd45fbba186e564cbc6465b99447b2d1494f6411deabf81fcc0311b1",
+      "sha256": "e9f6e3a1fe6baca41d6df70516bbf164cdc708db285869673374bdc3bc44f784",
       "cachePolicy": "no-store"
     },
     {
       "path": "service-worker.js",
       "mimeType": "text/javascript; charset=utf-8",
-      "sha256": "3428919b2e7c0812d76d51fa90a446ef1261711443f930f8e07410d8baa365c4",
+      "sha256": "6a69141842581f596658118b61ec6f7c98b73d264d8150a0577413edcce8cc8b",
       "cachePolicy": "no-store"
     }
   ]

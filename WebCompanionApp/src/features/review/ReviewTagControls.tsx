@@ -17,6 +17,7 @@ import {
 
 type ReviewTagControlsProps = {
   mediaKind: AssetMediaKind;
+  expanded: boolean;
   settings: GeneralSettings | undefined;
   sourceIDs: string[];
   suggestions: TagLibrarySuggestionSnapshot | undefined;
@@ -33,6 +34,7 @@ const activeTagSuggestionPhases = new Set(['preparingCandidates', 'scoring', 'pu
 
 export function ReviewTagControls({
   mediaKind,
+  expanded,
   settings,
   sourceIDs,
   suggestions,
@@ -127,8 +129,7 @@ export function ReviewTagControls({
   }
 
   return (
-    <details className="review-tag-controls">
-      <summary>调整门槛与生成</summary>
+    <div className="review-tag-controls">
       <div className="review-origin-counts" aria-label="待审建议来源">
         {(
           [
@@ -147,7 +148,11 @@ export function ReviewTagControls({
       </div>
 
       {thresholdTag ? (
-        <div className="review-tag-thresholds">
+        <div
+          className="review-tag-thresholds"
+          id={`review-thresholds-${tag.id}`}
+          hidden={!expanded}
+        >
           {thresholdTag.methods.map((row) => {
             const draftKey = row.method;
             const draft = drafts[draftKey] ?? row.effectiveMinScore.toFixed(2);
@@ -329,6 +334,6 @@ export function ReviewTagControls({
           {message}
         </p>
       ) : null}
-    </details>
+    </div>
   );
 }

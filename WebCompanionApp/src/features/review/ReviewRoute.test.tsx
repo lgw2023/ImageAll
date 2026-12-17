@@ -225,8 +225,8 @@ describe('ReviewRoute queue state', () => {
     fireEvent.keyDown(document.body, { key: 'x' });
     expect(writes).not.toHaveBeenCalled();
     nextQueue.finish(queueResult([newItem]));
-    fireEvent.click(await screen.findByRole('button', { name: '稍后处理 new.jpg' }));
-    expect(screen.getByText('稍后处理：本项仍待审核，未提交接受或拒绝。')).toBeVisible();
+    fireEvent.click(await screen.findByRole('button', { name: '跳过 new.jpg' }));
+    expect(screen.getByText('已跳过，未记录标签决定。')).toBeVisible();
     expect(screen.getByRole('button', { name: '接受 new.jpg' })).toBeEnabled();
     expect(writes).not.toHaveBeenCalled();
   });
@@ -260,7 +260,7 @@ describe('ReviewRoute mutation receipts', () => {
     });
     fireEvent.click(await screen.findByRole('checkbox', { name: '选择 old.jpg' }));
     fireEvent.click(screen.getByRole('checkbox', { name: '选择 new.jpg' }));
-    fireEvent.click(screen.getByRole('button', { name: /^接受$/ }));
+    fireEvent.click(screen.getByRole('button', { name: '属于 (P)' }));
     expect(await screen.findByText(/Mac 确认处理 1 \/ 2 项/)).toBeVisible();
     expect(screen.getByText('old.jpg')).toBeVisible();
     expect(screen.getByText('new.jpg')).toBeVisible();
@@ -288,7 +288,7 @@ describe('ReviewRoute mutation receipts', () => {
     fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
     expect(await screen.findByText(/已重新读取当前队列/)).toHaveTextContent(message);
     expect(screen.getByText('old.jpg').closest('article')).toHaveAttribute('aria-current', 'true');
-    expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '撤销' })).toBeDisabled();
     expect(writes).toHaveBeenCalledTimes(1);
   });
 
@@ -332,22 +332,29 @@ describe('ReviewRoute mutation receipts', () => {
         },
       });
       fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
-      expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+      expect(await screen.findByText(/已确认 1 张/)).toBeVisible();
       expect(screen.queryByText('old.jpg')).not.toBeInTheDocument();
       fireEvent.click(await screen.findByRole('button', { name: '撤销' }));
       expect(await screen.findByText(/^未撤销：/)).toBeVisible();
-      expect(screen.queryByRole('button', { name: '撤销' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '撤销' })).toBeDisabled();
       refreshedQueue.finish(queueResult([oldItem]));
       expect(await screen.findByText(/已重新读取当前队列/)).toBeVisible();
       expect(await screen.findByRole('button', { name: '接受 old.jpg' })).toBeEnabled();
       expect(screen.queryByText('new.jpg')).not.toBeInTheDocument();
-      expect(screen.queryByText(/已撤销并恢复/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/^已撤销/)).not.toBeInTheDocument();
       expect(writes).toHaveBeenCalledTimes(2);
       expect(writes).toHaveBeenLastCalledWith(undoPath, expect.stringContaining(undoReceiptID));
     },
   );
 
-  it('keeps the full application and successful undo behavior', async () => {
+  it('restores the confirmed row and scrolls to it after undo', async ({ onTestFinished }) => {
+    const scroll = vi.fn();
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll });
+    onTestFinished(() => {
+      if (original) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', original);
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    });
     const { writes } = renderReview({
       queue: () => queueResult([oldItem, newItem]),
       overview: () => overviewResult(tagA, 2),
@@ -357,10 +364,12 @@ describe('ReviewRoute mutation receipts', () => {
           : Response.json({ operationID, replayed: false, restoredAssetCount: 1 }),
     });
     fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
-    expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+    expect(await screen.findByText(/已确认 1 张/)).toBeVisible();
     expect(screen.queryByText('old.jpg')).not.toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: '撤销' }));
-    expect(await screen.findByText('已撤销并恢复 1 项。')).toBeVisible();
+    expect(await screen.findByText('已撤销 1 张照片的审核。')).toBeVisible();
+    await waitFor(() => expect(scroll).toHaveBeenCalledWith({ block: 'nearest' }));
+    expect(scroll.mock.contexts[0]).toBe(screen.getByText('old.jpg').closest('article'));
     expect(await screen.findByRole('button', { name: '接受 old.jpg' })).toBeEnabled();
     expect(writes).toHaveBeenCalledTimes(2);
   });
@@ -391,7 +400,7 @@ function selectReviewRow(name: string) {
 }
 
 function acceptSelected() {
-  fireEvent.click(screen.getByRole('button', { name: /^接受$/ }));
+  fireEvent.click(screen.getByRole('button', { name: '属于 (P)' }));
 }
 
 describe('explicit review decision retry', () => {
@@ -475,7 +484,7 @@ describe('explicit review decision retry', () => {
     selectReviewRow('old.jpg');
     selectReviewRow('new.jpg');
     acceptSelected();
-    expect(await screen.findByText('已处理 2 项建议。')).toBeVisible();
+    expect(await screen.findByText(/已确认 2 张/)).toBeVisible();
     expect(writes).toHaveBeenCalledTimes(3);
     const lastBody = writes.mock.calls[2]?.[1] as string;
     const firstBody = writes.mock.calls[0]?.[1] as string;
@@ -499,7 +508,7 @@ describe('explicit review decision retry', () => {
     expect(screen.queryByRole('button', { name: '重试同一决定' })).not.toBeInTheDocument();
     expect(writes).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name }));
-    expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+    expect(await screen.findByText(/已确认 1 张/)).toBeVisible();
     expect(writes).toHaveBeenCalledTimes(2);
     const first = reviewCommand(writes.mock.calls[0]?.[1] as string);
     const second = reviewCommand(writes.mock.calls[1]?.[1] as string);
@@ -561,7 +570,7 @@ it('does not replay an old accept after a newer confirmed decision on the same a
   fireEvent.click(await screen.findByRole('button', { name: '接受 old.jpg' }));
   expect(await screen.findByRole('button', { name: '重试同一决定' })).toBeEnabled();
   fireEvent.click(screen.getByRole('button', { name: '拒绝 old.jpg' }));
-  expect(await screen.findByText('已处理 1 项建议。')).toBeVisible();
+  expect(await screen.findByText(/已标记不属于 1 张/)).toBeVisible();
   expect(screen.queryByText('old.jpg')).not.toBeInTheDocument();
 
   // An authoritative refresh returns the item after a later Host-side change.
