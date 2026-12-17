@@ -28,6 +28,8 @@ type ReviewSinglePhotoDialogProps = {
   item: ReviewQueueItem;
   message: string;
   onClose: () => void;
+  onUndo: () => void;
+  canUndo: boolean;
   onDecision: (action: ReviewDecisionAction) => void;
   onDefer: () => void;
   onMove: (offset: number) => void;
@@ -43,6 +45,8 @@ export function ReviewSinglePhotoDialog({
   item,
   message,
   onClose,
+  onUndo,
+  canUndo,
   onDecision,
   onDefer,
   onMove,
@@ -91,12 +95,13 @@ export function ReviewSinglePhotoDialog({
       const target = event.target as HTMLElement | null;
       if (target?.matches('input, select, textarea, video')) return;
       if (target?.matches('button, a') && (event.key === ' ' || event.key === 'Enter')) return;
+      if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
       const key = event.key.toLowerCase();
       if (key === 'p' && !pending) onDecision('accept');
       else if (key === 'x' && !pending) onDecision('reject');
       else if (key === 'u' && !pending) onDefer();
-      else if (event.key === 'ArrowLeft' && canMovePrevious) onMove(-1);
-      else if (event.key === 'ArrowRight' && canMoveNext) onMove(1);
+      else if (event.key === 'ArrowLeft' && canMovePrevious && !pending) onMove(-1);
+      else if (event.key === 'ArrowRight' && canMoveNext && !pending) onMove(1);
       else if (event.key === ' ') onClose();
       else return;
       event.preventDefault();
@@ -223,6 +228,9 @@ export function ReviewSinglePhotoDialog({
         </div>
 
         <footer className="review-single-photo-actions" aria-label="单图审核操作">
+          <button className="button" disabled={!canUndo || pending} onClick={onUndo} type="button">
+            撤销
+          </button>
           <button
             className="button review-decision-accept"
             disabled={pending}
@@ -240,7 +248,7 @@ export function ReviewSinglePhotoDialog({
             <X aria-hidden="true" size={17} /> 不属于 <kbd>X</kbd>
           </button>
           <button className="button" disabled={pending} onClick={onDefer} type="button">
-            <SkipForward aria-hidden="true" size={17} /> 稍后 <kbd>U</kbd>
+            <SkipForward aria-hidden="true" size={17} /> 跳过 <kbd>U</kbd>
           </button>
         </footer>
       </div>

@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import type { ReviewQueueItem } from '@/api/contracts/review';
 
-import { formatSuggestionScore, reviewItemKey, reviewOriginLabels } from './reviewPresentation';
+import {
+  formatSuggestionScore,
+  reviewItemKey,
+  reviewOriginLabels,
+  presentReviewItems,
+  reviewEmptyDescription,
+} from './reviewPresentation';
 
 function item(suggestionOrigin: ReviewQueueItem['suggestionOrigin']): ReviewQueueItem {
   return {
@@ -34,4 +40,13 @@ describe('review presentation', () => {
     expect(reviewOriginLabels.featurePrint).toBe('特征向量');
     expect(reviewOriginLabels.personalAdamW).toBe('超级个人模型');
   });
+});
+
+it('groups duplicate origins without reordering photos or comparing scores', () => {
+  const a = item('featurePrint');
+  const b = { ...item('personalAdamW'), score: 12 };
+  const c = { ...a, assetID: 'second' };
+  expect(presentReviewItems([a, c, b], true)).toEqual([a, c]);
+  expect(presentReviewItems([a, c, b, b], false)).toEqual([a, c, b]);
+  expect(reviewEmptyDescription(null, [])).toContain('选择至少一个来源');
 });
