@@ -283,6 +283,7 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         XCTAssertTrue(capabilities.usesTLS)
         XCTAssertEqual(capabilities.hostID, UUID(uuidString: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"))
         XCTAssertEqual(capabilities.certificateFingerprintSHA256, "deadbeef")
+        XCTAssertEqual(capabilities.videoQueryVersion, 1)
 
         let sources = try await facade.fetchSources()
         XCTAssertEqual(sources.count, 1)
@@ -307,6 +308,10 @@ final class RemoteCatalogFacadeTests: XCTestCase {
             (.embeddedTimeOldest, .embeddedTimeOldest),
             (.fileModifiedNewest, .fileModifiedNewest),
             (.fileModifiedOldest, .fileModifiedOldest),
+            (.durationShortest, .durationShortest),
+            (.durationLongest, .durationLongest),
+            (.fileSizeSmallest, .fileSizeSmallest),
+            (.fileSizeLargest, .fileSizeLargest),
         ] {
             _ = try await facade.fetchAssets(RemoteAssetPageRequest(sort: remoteSort, limit: 10))
             XCTAssertEqual(catalog.lastRequestedSort, catalogSort)
@@ -1106,7 +1111,97 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         XCTAssertEqual(cache.callCount, 1)
     }
 
+    func testVideoSampleSuggestionServicePreservesMediaDomainAndReplaysCompletedActivity() async throws {
+        let operationID = UUID(uuidString: "99666666-6666-6666-6666-666666666666")!
+        let assetID = UUID(uuidString: "99777777-7777-7777-7777-777777777777")!
+        let cache = RemoteEmbeddingCacheStub()
+        let suggester = RemoteSampleSuggesterStub()
+        let catalog = RemoteCatalogServingStub(
+            previewData: Data([1, 2, 3]),
+            detail: AssetInspectorDetail(
+                assetID: assetID,
+                sourceID: UUID(),
+                sourceDisplayName: "Fixture",
+                sourceState: .active,
+                relativePath: "fixture.mov",
+                fileName: "fixture.mov",
+                mediaKind: .video,
+                mediaType: "public.mpeg-4",
+                mediaCreatedAtMs: nil,
+                mediaModifiedAtMs: nil,
+                width: 10,
+                height: 10,
+                availability: .available,
+                contentRevision: 4,
+                acceptedTagCount: 0,
+                rejectedTagCount: 0,
+                fingerprintSizeBytes: nil,
+                fingerprintModifiedAtNs: nil,
+                tags: []
+            )
+        )
+        let service = RemoteTrainingCommandService(
+            catalog: catalog,
+            review: EmptyPersonalizationReviewPort(),
+            centroidRebuilder: nil,
+            adamWRebuilder: nil,
+            embeddingCache: cache,
+            sampleSuggester: suggester,
+            sampleSuggestionLimit: { 12 }
+        )
+        let command = SampleSuggestionCommand(
+            operationID: operationID,
+            mediaKind: .video,
+            assetIDs: [assetID]
+        )
+
+        let isAvailable = await service.sampleSuggestionsAvailable(mediaKind: .video)
+        let maximumCount = await service.sampleSuggestionMaximumCount()
+        XCTAssertTrue(isAvailable)
+        XCTAssertEqual(maximumCount, 12)
+        let first = try await service.generateSampleSuggestions(command)
+        XCTAssertFalse(first.replayed)
+        var activities = await service.sampleSuggestionActivities(mediaKind: .video)
+        for _ in 0..<50 where activities.first?.phase == .running {
+            try await Task.sleep(for: .milliseconds(10))
+            activities = await service.sampleSuggestionActivities(mediaKind: .video)
+        }
+        XCTAssertEqual(activities.first?.phase, .completed)
+        XCTAssertEqual(activities.first?.totalUnitCount, 1)
+        XCTAssertEqual(activities.first?.skippedCount, 1)
+        let requestedCandidates = await suggester.candidates()
+        XCTAssertEqual(requestedCandidates, [
+            PersonalSuggestionCandidate(assetID: assetID, contentRevision: 4),
+        ])
+        XCTAssertEqual(cache.callCount, 1)
+
+        let requestedMedia = await suggester.mediaKind()
+        XCTAssertEqual(requestedMedia, .video)
+        do {
+            _ = try await service.generateSampleSuggestions(SampleSuggestionCommand(
+                operationID: UUID(), mediaKind: .image, assetIDs: [assetID]
+            ))
+            XCTFail("A photo command must reject a video asset")
+        } catch let error as TrainingCommandError {
+            XCTAssertEqual(error, .invalidSelection)
+        }
+        let replay = try await service.generateSampleSuggestions(command)
+        XCTAssertTrue(replay.replayed)
+        XCTAssertEqual(replay.activity.phase, .completed)
+        let suggestionCallCount = await suggester.callCount()
+        XCTAssertEqual(suggestionCallCount, 1)
+        XCTAssertEqual(cache.callCount, 1)
+    }
+
     func testLibrarySuggestionServiceLaunchesValidatedStandardJobAndReplays() async throws {
+        try await verifyStandardLibrarySuggestions(mediaKind: .image)
+    }
+
+    func testVideoStandardLibrarySuggestionsEnqueueVideoAndReplay() async throws {
+        try await verifyStandardLibrarySuggestions(mediaKind: .video)
+    }
+
+    private func verifyStandardLibrarySuggestions(mediaKind: MediaKind) async throws {
         let operationID = UUID(uuidString: "99611111-1111-1111-1111-111111111111")!
         let sourceID = UUID(uuidString: "99622222-2222-2222-2222-222222222222")!
         let jobID = UUID(uuidString: "99633333-3333-3333-3333-333333333333")!
@@ -1166,7 +1261,7 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         let facade = makeFacade(catalog: catalog, review: review, trainingCommands: service)
         let request = RemoteLibrarySuggestionRequest(
             operationID: operationID,
-            mediaKind: .image,
+            mediaKind: mediaKind == .image ? .image : .video,
             track: .standard,
             sourceIDs: [sourceID]
         )
@@ -1174,7 +1269,7 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         let first = try await facade.submitLibrarySuggestions(request)
         let replay = try await facade.submitLibrarySuggestions(request)
         let snapshot = try await facade.fetchLibrarySuggestions(
-            mediaKind: .image,
+            mediaKind: mediaKind == .image ? .image : .video,
             refreshServiceHealth: true
         )
 
@@ -1188,12 +1283,21 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         XCTAssertEqual(client.healthCount, 1)
         XCTAssertEqual(snapshot.service.state, .ready)
         XCTAssertTrue(snapshot.standardAvailable)
-        XCTAssertEqual(snapshot.personalMode, .fullLibrary)
+        XCTAssertEqual(snapshot.personalMode, mediaKind == .image ? .fullLibrary : .unavailable)
+        XCTAssertEqual(review.standardSuggestionMediaKind, mediaKind)
         XCTAssertEqual(snapshot.standardJob?.jobID, jobID)
         XCTAssertEqual(snapshot.standardJob?.availableActions, [.pause, .cancel])
     }
 
     func testAssetLocalStandardSuggestionRunsOncePersistsReviewAndRedactsResponse() async throws {
+        try await verifyAssetStandardSuggestions(mediaKind: .image)
+    }
+
+    func testVideoAssetStandardSuggestionsUsePreviewAndReplay() async throws {
+        try await verifyAssetStandardSuggestions(mediaKind: .video)
+    }
+
+    private func verifyAssetStandardSuggestions(mediaKind: MediaKind) async throws {
         let operationID = UUID(uuidString: "99601111-1111-1111-1111-111111111111")!
         let assetID = UUID(uuidString: "99602222-2222-2222-2222-222222222222")!
         let package = StandardOntologyCatalog.bundledSceneFixture
@@ -1250,7 +1354,8 @@ final class RemoteCatalogFacadeTests: XCTestCase {
                 sourceState: .active,
                 relativePath: "fixture.jpg",
                 fileName: "fixture.jpg",
-                mediaType: "public.jpeg",
+                mediaKind: mediaKind,
+                mediaType: mediaKind == .video ? "public.mpeg-4" : "public.jpeg",
                 mediaCreatedAtMs: nil,
                 mediaModifiedAtMs: nil,
                 width: 1200,
@@ -1550,7 +1655,15 @@ final class RemoteCatalogFacadeTests: XCTestCase {
                     state: .active
                 ),
             ],
-            previewData: Data([1, 2, 3])
+            previewData: Data([1, 2, 3]),
+            detail: AssetInspectorDetail(
+                assetID: assetID, sourceID: sourceID, sourceDisplayName: "Archive",
+                sourceState: .active, relativePath: "fixture.jpg", fileName: "fixture.jpg",
+                mediaKind: .image, mediaType: "public.jpeg", mediaCreatedAtMs: nil,
+                mediaModifiedAtMs: nil, width: 10, height: 10, availability: .available,
+                contentRevision: 3, acceptedTagCount: 0, rejectedTagCount: 0,
+                fingerprintSizeBytes: nil, fingerprintModifiedAtNs: nil, tags: []
+            )
         )
         let service = RemoteTrainingCommandService(
             catalog: catalog,
@@ -1582,6 +1695,26 @@ final class RemoteCatalogFacadeTests: XCTestCase {
     }
 
     func testTagLibrarySuggestionServiceScansSelectedSourcesPublishesAndReplays() async throws {
+        try await verifyTagLibrarySuggestions(mediaKind: .image, method: .personalCentroid)
+    }
+
+    func testVideoCentroidLibrarySuggestionsUseVideoDomainAndReplay() async throws {
+        try await verifyTagLibrarySuggestions(mediaKind: .video, method: .personalCentroid)
+    }
+
+    func testVideoAdamWLibrarySuggestionsUseVideoDomainAndReplay() async throws {
+        try await verifyTagLibrarySuggestions(mediaKind: .video, method: .personalAdamW)
+    }
+
+    func testVideoLibrarySuggestionsRejectPhotoModelBeforePublishing() async throws {
+        try await verifyTagLibrarySuggestions(mediaKind: .video, method: .personalCentroid,
+                                              returnedMediaKind: .image)
+    }
+
+    private func verifyTagLibrarySuggestions(
+        mediaKind: MediaKind, method: TagLibrarySuggestionMethod,
+        returnedMediaKind: MediaKind? = nil
+    ) async throws {
         let operationID = UUID(uuidString: "99911111-1111-1111-1111-111111111111")!
         let tagID = UUID(uuidString: "99922222-2222-2222-2222-222222222222")!
         let sourceID = UUID(uuidString: "99933333-3333-3333-3333-333333333333")!
@@ -1632,7 +1765,7 @@ final class RemoteCatalogFacadeTests: XCTestCase {
             previewData: Data([1, 2, 3])
         )
         let cache = RemoteEmbeddingCacheStub()
-        let suggester = RemoteTagLibrarySuggesterStub(tagID: tagID)
+        let suggester = RemoteTagLibrarySuggesterStub(tagID: tagID, returnedMediaKind: returnedMediaKind)
         let service = RemoteTrainingCommandService(
             catalog: catalog,
             review: review,
@@ -1640,6 +1773,7 @@ final class RemoteCatalogFacadeTests: XCTestCase {
             adamWRebuilder: nil,
             embeddingCache: cache,
             centroidTagSuggester: suggester,
+            adamWTagSuggester: suggester,
             sampleSuggestionLimit: { 17 },
             tagSuggestionMinimumScore: { requestedTagID, method in
                 guard requestedTagID == tagID else {
@@ -1650,30 +1784,37 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         )
 
         let available = await service.tagLibrarySuggestionsAvailable(
-            mediaKind: .image,
-            method: .personalCentroid
+            mediaKind: mediaKind,
+            method: method
         )
         XCTAssertTrue(available)
-        let options = try await service.tagLibrarySuggestionTagOptions(mediaKind: .image)
+        let options = try await service.tagLibrarySuggestionTagOptions(mediaKind: mediaKind)
         XCTAssertEqual(options.first?.personalCentroidMinScore, 0.42)
 
         let command = TagLibrarySuggestionCommand(
             operationID: operationID,
-            mediaKind: .image,
-            method: .personalCentroid,
+            mediaKind: mediaKind,
+            method: method,
             tagID: tagID,
             sourceIDs: [sourceID]
         )
         let first = try await service.generateTagLibrarySuggestions(command)
         XCTAssertFalse(first.replayed)
-        var activities = await service.tagLibrarySuggestionActivities(mediaKind: .image)
+        var activities = await service.tagLibrarySuggestionActivities(mediaKind: mediaKind)
         for _ in 0..<80 where activities.first.map({
             [.preparingCandidates, .scoring, .publishing].contains($0.phase)
         }) == true {
             try await Task.sleep(for: .milliseconds(10))
-            activities = await service.tagLibrarySuggestionActivities(mediaKind: .image)
+            activities = await service.tagLibrarySuggestionActivities(mediaKind: mediaKind)
         }
 
+        if let returnedMediaKind, returnedMediaKind != mediaKind {
+            XCTAssertEqual(activities.first?.phase, .failed)
+            XCTAssertEqual(activities.first?.errorCode, "identityMismatch")
+            XCTAssertNil(review.publishedTagID)
+            XCTAssertTrue(review.publishedHits.isEmpty)
+            return
+        }
         XCTAssertEqual(activities.first?.phase, .completed)
         XCTAssertEqual(activities.first?.completedUnitCount, 2)
         XCTAssertEqual(activities.first?.aboveThresholdCount, 1)
@@ -1688,7 +1829,8 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         XCTAssertEqual(invocation?.tagID, tagID)
         XCTAssertEqual(invocation?.candidates, candidates)
         XCTAssertEqual(invocation?.maximumPendingCount, 17)
-        XCTAssertEqual(invocation?.minimumScore, 0.42)
+        XCTAssertEqual(invocation?.minimumScore, method == .personalCentroid ? 0.42 : 0.61)
+        XCTAssertEqual(invocation?.mediaKind, mediaKind)
 
         let replay = try await service.generateTagLibrarySuggestions(command)
         XCTAssertTrue(replay.replayed)
@@ -2037,6 +2179,69 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         XCTAssertEqual(commands.lastClusterReviewJobID, jobID)
         XCTAssertEqual(commands.lastClusterReviewClusterID, pendingClusterID)
         XCTAssertEqual(commands.lastClusterReviewDisposition, .ignored)
+    }
+
+    func testSourceMaintenanceWithUnwritableResponseDoesNotRunAgainAfterRestart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ledger = directory.appendingPathComponent("idempotency.json")
+        let backup = directory.appendingPathComponent("reserved.json")
+        let sourceID = UUID()
+        let request = RemoteLibrarySlimmingSourceMaintenanceRequest(
+            operationID: UUID(), action: .refreshCatalog, mediaKind: .image, sourceIDs: [sourceID]
+        )
+        let commands = RemoteLibrarySlimmingCommandPortStub(
+            setup: .init(
+                mediaKind: .image,
+                sources: [],
+                thresholds: .factory,
+                factoryThresholds: .factory,
+                sourceSimilarityIndexAvailable: false,
+                sourceSimilarityIndexStatuses: [:]
+            ),
+            receipt: .init(operationID: UUID(), jobID: UUID(), acceptedAtMs: 0, memberCount: 0),
+            onMaintain: {
+                // Keep the committed reservation, then obstruct just the response write.
+                try FileManager.default.moveItem(at: ledger, to: backup)
+                try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: false)
+            }
+        )
+        func make() -> RemoteCatalogFacade {
+            RemoteCatalogFacade(
+                catalog: RemoteCatalogServingStub(), review: EmptyPersonalizationReviewPort(),
+                librarySlimmingCommands: commands, idempotency: .init(storageURL: ledger),
+                hostAppVersion: "test", listenPort: 8787
+            )
+        }
+        func assertUnconfirmed(_ facade: RemoteCatalogFacade, request: RemoteLibrarySlimmingSourceMaintenanceRequest) async throws {
+            do {
+                _ = try await facade.maintainLibrarySlimmingSources(request)
+                XCTFail("expected uncertain outcome, not a confirmed response")
+            } catch let error as RemoteAPIError {
+                XCTAssertEqual(error.code, .conflict)
+                XCTAssertTrue(error.message.contains("来源维护结果未确认"))
+            }
+            XCTAssertEqual(commands.sourceMaintenanceCount, 1)
+        }
+
+        let first = make()
+        try await assertUnconfirmed(first, request: request)
+        try FileManager.default.removeItem(at: ledger)
+        try FileManager.default.moveItem(at: backup, to: ledger)
+        let reopened = make()
+        try await assertUnconfirmed(reopened, request: request)
+
+        let differentPayload = RemoteLibrarySlimmingSourceMaintenanceRequest(
+            operationID: request.operationID, action: .refreshCatalog, mediaKind: .image, sourceIDs: [UUID()]
+        )
+        do {
+            _ = try await reopened.maintainLibrarySlimmingSources(differentPayload)
+            XCTFail("pending operation ID was accepted with a different payload")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+            XCTAssertTrue(error.message.contains("操作 ID 已用于其他"))
+        }
+        XCTAssertEqual(commands.sourceMaintenanceCount, 1)
     }
 
     func testLibrarySlimmingSetupLaunchActionsAndThresholdsAreMappedIdempotently() async throws {
@@ -3116,6 +3321,8 @@ final class RemoteCatalogFacadeTests: XCTestCase {
                 mediaKind: .video,
                 mediaType: "public.mpeg-4",
                 durationMs: 12_345,
+                videoTechnicalMetadata: VideoTechnicalMetadata(codec: "avc1", nominalFrameRate: 29.97,
+                                                               estimatedDataRate: 500_000, audioTrackCount: 1),
                 mediaCreatedAtMs: nil,
                 mediaModifiedAtMs: nil,
                 width: nil,
@@ -3159,7 +3366,11 @@ final class RemoteCatalogFacadeTests: XCTestCase {
 
         let detail = try await facade.fetchInspectorDetail(assetID: assetID)
         XCTAssertEqual(detail.assetID, assetID)
+        XCTAssertEqual(detail.videoTechnicalMetadata?.codec, "avc1")
+        XCTAssertEqual(detail.videoTechnicalMetadata?.audioTrackCount, 1)
         XCTAssertEqual(detail.tags.first?.decision, .accepted)
+        XCTAssertEqual(detail.mediaKind, .video)
+        XCTAssertEqual(detail.mediaType, "public.mpeg-4")
         XCTAssertEqual(detail.durationMs, 12_345)
         XCTAssertEqual(detail.fingerprintSizeBytes, 4_500_000)
         XCTAssertEqual(detail.pendingSuggestions?.first?.tagID, suggestionTagID)
@@ -3326,7 +3537,8 @@ final class RemoteCatalogFacadeTests: XCTestCase {
             cellDegrees: 0.25,
             longitudeBucket: 1_205,
             latitudeBucket: 485,
-            maximumAssets: 36
+            maximumAssets: 36,
+            mediaScope: .videos
         )
         let cluster = WorldMapCatalogCluster(
             id: "shanghai",
@@ -3367,7 +3579,7 @@ final class RemoteCatalogFacadeTests: XCTestCase {
                 unlocatedPhotoCount: 30
             ),
             worldMapSelection: WorldMapCatalogSelection(
-                assets: [WorldMapCatalogAsset(assetID: assetID, fileName: "IMG_0001.HEIC")],
+                assets: [WorldMapCatalogAsset(assetID: assetID, fileName: "clip.mov", mediaKind: .video, contentRevision: 7)],
                 totalPhotoCount: 42
             ),
             favoriteStates: [
@@ -3386,12 +3598,16 @@ final class RemoteCatalogFacadeTests: XCTestCase {
         let facade = makeFacade(catalog: catalog)
 
         let snapshot = try await facade.fetchWorldMapSnapshot(
-            bounds: RemoteWorldMapBounds(west: 118, south: 30, east: 123, north: 33)
+            bounds: RemoteWorldMapBounds(west: 118, south: 30, east: 123, north: 33), mediaScope: .videos
         )
         let selection = try await facade.fetchWorldMapSelection(
             RemoteWorldMapSelectionRequest(query: snapshot.clusters[0].selectionQuery)
         )
 
+        XCTAssertEqual(catalog.lastMapSnapshotQuery?.effectiveMediaScope, .videos)
+        XCTAssertEqual(catalog.lastMapSelectionQuery?.effectiveMediaScope, .videos)
+        XCTAssertEqual(snapshot.clusters.first?.selectionQuery.mediaScope, .videos)
+        XCTAssertEqual(selection.assets.first?.mediaKind, .video)
         XCTAssertEqual(snapshot.clusters.first?.displayName, "上海")
         XCTAssertEqual(snapshot.locatedPhotoCount, 70)
         XCTAssertEqual(selection.totalPhotoCount, 42)
@@ -3511,6 +3727,25 @@ final class RemoteCatalogFacadeTests: XCTestCase {
             )
         )
         XCTAssertEqual(catalog.worldMapLocationBackfillCancelCount, 1)
+        let mixed = RemoteWorldMapLocationBackfillCommandRequest(
+            operationID: UUID(), sourceID: sourceID, action: .start, mediaScope: .all
+        )
+        let mixedResult = try await facade.submitWorldMapLocationBackfillCommand(mixed)
+        XCTAssertEqual(mixedResult.snapshot.mediaScope, .all)
+        XCTAssertEqual(Array(catalog.backfillScopes.suffix(2)), [.all, .all])
+        do {
+            _ = try await facade.submitWorldMapLocationBackfillCommand(
+                RemoteWorldMapLocationBackfillCommandRequest(
+                    operationID: mixed.operationID, sourceID: sourceID,
+                    action: .start, mediaScope: .videos
+                )
+            )
+            XCTFail("Reusing an operation ID with another scope must conflict")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        XCTAssertEqual(catalog.worldMapLocationBackfillStartCount, 2)
+
     }
 
     func testWorldMapPlaceTagsMapSearchConfirmAndReplayWithoutPhotoIdentifiers() async throws {
@@ -3766,7 +4001,7 @@ final class RemoteCatalogFacadeTests: XCTestCase {
     }
 }
 
-private final class RemoteCatalogServingStub: RemoteCatalogServing, @unchecked Sendable {
+final class RemoteCatalogServingStub: RemoteCatalogServing, @unchecked Sendable {
     private let lock = NSLock()
     private let sources: [LibrarySourceSummary]
     private let tags: [TagListItem]
@@ -3799,12 +4034,18 @@ private final class RemoteCatalogServingStub: RemoteCatalogServing, @unchecked S
     private var storedLastCreateTagName: String?
     private var storedLastCreateTagAssetIDs: [UUID]?
     private var storedLastRequestedLimit: Int?
+    private var storedMapSnapshotQuery: WorldMapCatalogQuery?
+    private var storedMapSelectionQuery: WorldMapCatalogSelectionQuery?
+    var lastMapSnapshotQuery: WorldMapCatalogQuery? { lock.withLock { storedMapSnapshotQuery } }
+    var lastMapSelectionQuery: WorldMapCatalogSelectionQuery? { lock.withLock { storedMapSelectionQuery } }
     private var storedLastRequestedFilter: AssetPageFilter?
     private var storedLastRequestedSort: AssetPageSort?
     private var storedAssetPageError: CatalogQueryError?
     private var storedLastJobAction: JobActivityAction?
     private var storedLastJobActionID: UUID?
     private var storedWorldMapLocationBackfillStartCount = 0
+    private var storedBackfillScopes: [WorldMapMediaScope] = []
+    var backfillScopes: [WorldMapMediaScope] { lock.withLock { storedBackfillScopes } }
     private var storedWorldMapLocationBackfillCancelCount = 0
     private var storedWorldMapLocationBackfillRunnerCount = 0
     private var storedWorldMapPlaceSearchCount = 0
@@ -4154,7 +4395,7 @@ private final class RemoteCatalogServingStub: RemoteCatalogServing, @unchecked S
     }
 
     func fetchWorldMapSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
-        _ = query
+        lock.withLock { storedMapSnapshotQuery = query }
         return worldMapSnapshot
     }
 
@@ -4165,7 +4406,7 @@ private final class RemoteCatalogServingStub: RemoteCatalogServing, @unchecked S
     func fetchWorldMapSelection(
         query: WorldMapCatalogSelectionQuery
     ) throws -> WorldMapCatalogSelection {
-        _ = query
+        lock.withLock { storedMapSelectionQuery = query }
         return worldMapSelection
     }
 
@@ -4173,6 +4414,18 @@ private final class RemoteCatalogServingStub: RemoteCatalogServing, @unchecked S
         -> [WorldMapLocationBackfillSnapshot]
     {
         worldMapLocationBackfills
+    }
+
+    func fetchWorldMapLocationBackfillSnapshots(mediaScope: WorldMapMediaScope) throws
+        -> [WorldMapLocationBackfillSnapshot]
+    {
+        lock.withLock { storedBackfillScopes.append(mediaScope) }
+        return worldMapLocationBackfills
+    }
+
+    func startWorldMapLocationBackfill(sourceID: UUID, mediaScope: WorldMapMediaScope) throws {
+        lock.withLock { storedBackfillScopes.append(mediaScope) }
+        try startWorldMapLocationBackfill(sourceID: sourceID)
     }
 
     func startWorldMapLocationBackfill(sourceID: UUID) throws {
@@ -4369,6 +4622,9 @@ private final class RemoteReviewPortStub: PersonalizationReviewPort, @unchecked 
         lock.withLock { storedPendingCountSourceIDs = sourceIDs }
         return totalPendingCount
     }
+    func tagOverviews(mediaKind: MediaKind, sourceIDs: [UUID]?) throws -> [SuggestionTagOverview] {
+        try tagOverviews(sourceIDs: sourceIDs)
+    }
     func tagOverviews(sourceIDs: [UUID]?) throws -> [SuggestionTagOverview] {
         lock.withLock { storedOverviewSourceIDs = sourceIDs }
         return overviews
@@ -4406,6 +4662,14 @@ private final class RemoteReviewPortStub: PersonalizationReviewPort, @unchecked 
     func pendingSuggestionsForAsset(assetID: UUID) throws -> [AssetPendingSuggestion] {
         _ = assetID
         return pendingSuggestions
+    }
+    func personalSuggestionCandidates(
+        mediaKind: MediaKind, afterAssetID: UUID?, limit: Int,
+        sourceIDs: [UUID]?, excludingDecisionsForTagID: UUID?
+    ) throws -> [PersonalSuggestionCandidate] {
+        try personalSuggestionCandidates(afterAssetID: afterAssetID, limit: limit,
+                                         sourceIDs: sourceIDs,
+                                         excludingDecisionsForTagID: excludingDecisionsForTagID)
     }
     func personalSuggestionCandidates(
         afterAssetID: UUID?,
@@ -4484,6 +4748,18 @@ private final class RemoteReviewPortStub: PersonalizationReviewPort, @unchecked 
     }
     func personalLibrarySuggestionJob() throws -> PersonalLibrarySuggestionJobProjection? {
         lock.withLock { storedPersonalSuggestionJob }
+    }
+    private var storedStandardMediaKind: MediaKind = .image
+    var standardSuggestionMediaKind: MediaKind { lock.withLock { storedStandardMediaKind } }
+    func enqueueStandardLibrarySuggestions(
+        mediaKind: MediaKind, target: StandardModelSuggestionTarget, sourceIDs: [UUID]?
+    ) throws -> UUID {
+        lock.withLock { storedStandardMediaKind = mediaKind }
+        return try enqueueStandardLibrarySuggestions(target: target, sourceIDs: sourceIDs)
+    }
+    func standardLibrarySuggestionJob(mediaKind: MediaKind) throws -> StandardLibrarySuggestionJobProjection? {
+        guard mediaKind == standardSuggestionMediaKind else { return nil }
+        return try standardLibrarySuggestionJob()
     }
     func enqueueStandardLibrarySuggestions(
         target: StandardModelSuggestionTarget,
@@ -4813,6 +5089,7 @@ private actor RemoteBatchRebuilderStub: AppPersonalModelRebuilding {
 private actor RemoteSampleSuggesterStub: AppPersonalSampleSuggesting {
     private var storedCandidates: [PersonalSuggestionCandidate] = []
     private var storedCallCount = 0
+    private var storedMediaKind: MediaKind = .image
 
     func suggest(
         candidates: [PersonalSuggestionCandidate],
@@ -4831,12 +5108,26 @@ private actor RemoteSampleSuggesterStub: AppPersonalSampleSuggesting {
         )
     }
 
+    func suggest(
+        mediaKind: MediaKind,
+        candidates: [PersonalSuggestionCandidate],
+        maximumSuggestionsPerAsset: Int,
+        embedding: @escaping @Sendable (PersonalSuggestionCandidate) async throws -> AppCoreMLEmbedding
+    ) async throws -> AppPersonalSampleSuggestionBatch {
+        storedMediaKind = mediaKind
+        return try await suggest(candidates: candidates,
+                                 maximumSuggestionsPerAsset: maximumSuggestionsPerAsset,
+                                 embedding: embedding)
+    }
+
+    func mediaKind() -> MediaKind { storedMediaKind }
     func candidates() -> [PersonalSuggestionCandidate] { storedCandidates }
     func callCount() -> Int { storedCallCount }
 }
 
 private actor RemoteTagLibrarySuggesterStub: AppPersonalTagLibrarySuggesting {
     struct Invocation: Equatable, Sendable {
+        let mediaKind: MediaKind
         let tagID: UUID
         let candidates: [PersonalSuggestionCandidate]
         let maximumPendingCount: Int
@@ -4847,8 +5138,24 @@ private actor RemoteTagLibrarySuggesterStub: AppPersonalTagLibrarySuggesting {
     private var storedInvocation: Invocation?
     private var storedCallCount = 0
 
-    init(tagID: UUID) {
+    private var requestedMediaKind: MediaKind = .image
+    private let returnedMediaKind: MediaKind?
+
+    init(tagID: UUID, returnedMediaKind: MediaKind? = nil) {
         self.tagID = tagID
+        self.returnedMediaKind = returnedMediaKind
+    }
+
+    func suggest(
+        mediaKind: MediaKind, tagID: UUID, candidates: [PersonalSuggestionCandidate],
+        maximumPendingCount: Int, minimumScore: Double,
+        embedding: @escaping @Sendable (PersonalSuggestionCandidate) async throws -> AppCoreMLEmbedding,
+        progress: (@Sendable (Int, Int, Int) -> Void)?
+    ) async throws -> AppPersonalTagLibrarySuggestionBatch {
+        requestedMediaKind = mediaKind
+        return try await suggest(tagID: tagID, candidates: candidates,
+                                 maximumPendingCount: maximumPendingCount, minimumScore: minimumScore,
+                                 embedding: embedding, progress: progress)
     }
 
     func suggest(
@@ -4861,6 +5168,7 @@ private actor RemoteTagLibrarySuggesterStub: AppPersonalTagLibrarySuggesting {
     ) async throws -> AppPersonalTagLibrarySuggestionBatch {
         storedCallCount += 1
         storedInvocation = Invocation(
+            mediaKind: requestedMediaKind,
             tagID: tagID,
             candidates: candidates,
             maximumPendingCount: maximumPendingCount,
@@ -4872,6 +5180,7 @@ private actor RemoteTagLibrarySuggesterStub: AppPersonalTagLibrarySuggesting {
         }
         let target = PersonalModelSuggestionTarget(
             catalogScopeID: "fixture-scope",
+            mediaKind: returnedMediaKind ?? requestedMediaKind,
             bundleID: "fixture-bundle",
             bundleRevision: "1",
             provider: "fixture",
@@ -4986,6 +5295,7 @@ private final class RemoteLibrarySlimmingCommandPortStub:
     private let storedRemovalSnapshot: LibrarySlimmingRemovalCommandSnapshot?
     private let storedRemovalReceipt: LibrarySlimmingRemovalCommandRequestSnapshot?
     private let storedHiddenAssetIDs: Set<UUID>
+    private let onMaintain: (@Sendable () throws -> Void)?
     private var storedLaunchCount = 0
     private var storedThresholdUpdateCount = 0
     private var storedSourceMaintenanceCount = 0
@@ -5027,7 +5337,8 @@ private final class RemoteLibrarySlimmingCommandPortStub:
         recycleReceipt: LibrarySlimmingRecycleCommandRequestSnapshot? = nil,
         removalSnapshot: LibrarySlimmingRemovalCommandSnapshot? = nil,
         removalReceipt: LibrarySlimmingRemovalCommandRequestSnapshot? = nil,
-        hiddenAssetIDs: Set<UUID> = []
+        hiddenAssetIDs: Set<UUID> = [],
+        onMaintain: (@Sendable () throws -> Void)? = nil
     ) {
         storedSetup = setup
         storedReceipt = receipt
@@ -5036,6 +5347,7 @@ private final class RemoteLibrarySlimmingCommandPortStub:
         storedRemovalSnapshot = removalSnapshot
         storedRemovalReceipt = removalReceipt
         storedHiddenAssetIDs = hiddenAssetIDs
+        self.onMaintain = onMaintain
     }
 
     func setup(mediaKind: MediaKind) async throws -> LibrarySlimmingCommandSetupSnapshot {
@@ -5050,6 +5362,7 @@ private final class RemoteLibrarySlimmingCommandPortStub:
             storedSourceMaintenanceCount += 1
             storedLastSourceMaintenance = command
         }
+        try onMaintain?()
         return storedSetup
     }
 

@@ -1,4 +1,5 @@
 let accountAuthorization: string | null = null;
+let mediaAuthorized = false;
 
 export function readAccountAuthorization(): string | null {
   return accountAuthorization;
@@ -6,7 +7,17 @@ export function readAccountAuthorization(): string | null {
 
 export function setAccountAuthorization(value: string | null): void {
   accountAuthorization = value;
-  void updateMediaWorkerAuthorization(value);
+}
+
+export function setMediaAuthorized(value: boolean): void {
+  mediaAuthorized = value;
+  if (!value && 'serviceWorker' in navigator) {
+    // Clear the shared credential in a previous worker while its replacement installs.
+    navigator.serviceWorker.controller?.postMessage({
+      type: 'imageall-media-authorization',
+      authorization: null,
+    });
+  }
 }
 
 export function makeBasicAuthorization(username: string, password: string): string {
@@ -16,27 +27,15 @@ export function makeBasicAuthorization(username: string, password: string): stri
   return `Basic ${btoa(binary)}`;
 }
 
-async function updateMediaWorkerAuthorization(authorization: string | null): Promise<boolean> {
-  if (!('serviceWorker' in navigator)) return false;
-  const worker = navigator.serviceWorker.controller;
-  if (!worker) return false;
-  return new Promise((resolve) => {
-    const channel = new MessageChannel();
-    const timeout = window.setTimeout(() => resolve(false), 2000);
-    channel.port1.onmessage = () => {
-      window.clearTimeout(timeout);
-      resolve(true);
-    };
-    worker.postMessage({ type: 'imageall-media-authorization', authorization }, [channel.port2]);
-  });
-}
-
 export function installMediaAuthorizationResponder(): () => void {
   if (!('serviceWorker' in navigator)) return () => undefined;
   const handler = (event: MessageEvent<unknown>) => {
     const data = event.data as { type?: unknown } | null;
     if (data?.type !== 'imageall-media-authorization-request') return;
-    event.ports[0]?.postMessage({ authorization: accountAuthorization });
+    event.ports[0]?.postMessage({
+      authorized: mediaAuthorized,
+      authorization: mediaAuthorized ? accountAuthorization : null,
+    });
   };
   navigator.serviceWorker.addEventListener('message', handler);
   return () => navigator.serviceWorker.removeEventListener('message', handler);

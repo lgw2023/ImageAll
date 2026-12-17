@@ -37,6 +37,38 @@ final class JobClaimTests: XCTestCase {
         XCTAssertEqual(lease?.leaseExpiresAtMs, JobTestSupport.baseTimeMs + JobTestSupport.leaseDurationMs)
     }
 
+    func testCohortStopsAtIncompatibleJobAndFencesReturnedLease() throws {
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let queue = JobTestSupport.makeQueue(database: database)
+        let first = try JobTestSupport.enqueueDefault(queue: queue, priority: 4)
+        let second = try JobTestSupport.enqueueDefault(queue: queue, priority: 3)
+        let barrier = try JobTestSupport.enqueueDefault(queue: queue, kind: "other-kind", priority: 2)
+        let later = try JobTestSupport.enqueueDefault(queue: queue, priority: 1)
+        let input = ClaimNextInput(owner: "worker-1", leaseDurationMs: JobTestSupport.leaseDurationMs)
+
+        let cohort = try queue.claimCompatiblePrefix(input, maximumCount: 4) { $0.kind == $1.kind }
+        XCTAssertEqual(cohort.map(\.jobID), [first.id, second.id])
+        XCTAssertEqual(try queue.fetchJob(id: barrier.id).state, .pending)
+        XCTAssertEqual(try queue.fetchJob(id: later.id).state, .pending)
+        let previous = try XCTUnwrap(cohort.last)
+        let progress = JobProgress(completed: 1, total: 2)
+        let checkpoint = JobTestSupport.testCheckpoint
+        let oldWrite = SafeBatchCommitInput(lease: previous, outcome: .continue,
+            checkpoint: checkpoint, progress: progress)
+        _ = try queue.submitSafeBatch(oldWrite)
+        try queue.returnCohortLease(previous)
+
+        let next = try queue.claimCompatiblePrefix(input, maximumCount: 4) { $0.kind == $1.kind }
+        let replacement = try XCTUnwrap(next.first)
+        XCTAssertEqual(next.map(\.jobID), [second.id])
+        XCTAssertEqual(replacement.attempts, previous.attempts)
+        XCTAssertEqual(replacement.checkpoint, checkpoint)
+        XCTAssertEqual(try queue.fetchJob(id: second.id).progress, progress)
+        XCTAssertThrowsError(try queue.submitSafeBatch(oldWrite)) { error in
+            XCTAssertEqual(error as? JobQueueError, .staleLease(second.id))
+        }
+    }
+
     func testClaimIncrementsAttemptsAndWritesLease() throws {
         let url = try makeTempDatabaseURL()
         let database = try CatalogDatabase.open(at: url)

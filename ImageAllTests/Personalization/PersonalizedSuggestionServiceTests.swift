@@ -1003,6 +1003,103 @@ final class PersonalizedSuggestionServiceTests: XCTestCase {
         }
     }
 
+    func testExplicitMultiFrameVideoModelPublishesMatchingVersionAndRejectsLegacyMode() async throws {
+        let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+        let accepted = [fixture.ids.assetNewest, fixture.ids.assetMiddle]
+        let rejected = [fixture.ids.assetDuplicateTimeA, fixture.ids.assetDuplicateTimeB]
+        let candidate = fixture.ids.assetNocaseLower
+        _ = try fixture.tags.batchReject(tagID: fixture.ids.tagFamily, assetIDs: rejected,
+            timestampMs: DatabaseTestSupport.timestampMs + 1)
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET state = 'active'")
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video'")
+        }
+        let loader = StubFeatureVectorLoader(database: fixture.database, vectors: [
+            accepted[0]: [0, 0], accepted[1]: [0, 1], rejected[0]: [10, 10],
+            rejected[1]: [10, 9], candidate: [0, 0.5]], preprocessingRevision: 2)
+        let service = PersonalizedSuggestionService(database: fixture.database, featureLoader: loader)
+        let result = try await service.generateSuggestions(tagID: fixture.ids.tagFamily,
+            candidateAssetIDs: [candidate], mediaKind: .video, representation: .videoMultiFrame)
+        XCTAssertEqual(result.predictedCandidateCount, 1)
+        let stored = try await fixture.database.pool.read { db in
+            (try Int.fetchOne(db, sql: "SELECT preprocessing_revision FROM tag_model_revision WHERE media_kind = 'video'"),
+             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tag_model_sample WHERE preprocessing_revision = 2"))
+        }
+        XCTAssertEqual(stored.0, 2)
+        XCTAssertEqual(stored.1, 4)
+        let json = try await fixture.database.pool.read { db in
+            try String.fetchOne(db, sql: "SELECT video_evidence_json FROM prediction WHERE asset_id = ?",
+                arguments: [candidate.uuidString.lowercased()])
+        }
+        let evidence = try JSONDecoder().decode(VideoPredictionEvidence.self, from: Data(try XCTUnwrap(json).utf8))
+        XCTAssertTrue(evidence.isValid(assetID: candidate, revision: 1))
+        XCTAssertEqual(evidence.frames.map(\.actualTimeMs), [500])
+        let reader = VideoPredictionEvidenceReader(database: fixture.database)
+        let missing = try XCTUnwrap(reader.read(assetID: candidate, revision: 1, tagID: fixture.ids.tagFamily))
+        XCTAssertEqual(missing.frames.map(\.actualTimeMs), [500])
+        XCTAssertNil(missing.frames.first?.jpegBytes)
+        XCTAssertNil(try reader.read(assetID: candidate, revision: 2, tagID: fixture.ids.tagFamily))
+        XCTAssertNil(try reader.read(assetID: candidate, revision: 1, tagID: UUID()))
+        // The database digest alone is not trusted: corrupt cached bytes must stay missing.
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "INSERT INTO video_analysis_frame VALUES (?, 1, ?, 'synthetic-evidence', 500, 500, ?, ?, ?)",
+                arguments: [candidate.uuidString.lowercased(), VideoAnalysisSamplingPolicy.identity,
+                            Data([1, 2, 3]), evidence.frames[0].jpegSHA256, DatabaseTestSupport.timestampMs])
+        }
+        XCTAssertNil(try reader.read(assetID: candidate, revision: 1, tagID: fixture.ids.tagFamily)?.frames.first?.jpegBytes)
+        let bytes = Data([10, 20, 30])
+        let matching = VideoPredictionEvidence(assetID: candidate, contentRevision: 1,
+            representation: evidence.representation, vectorSHA256: evidence.vectorSHA256,
+            frames: [.init(actualTimeMs: 500, jpegSHA256: Data(SHA256.hash(data: bytes)))])
+        let matchingJSON = String(decoding: try JSONEncoder().encode(matching), as: UTF8.self)
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE prediction SET video_evidence_json = ? WHERE asset_id = ?",
+                arguments: [matchingJSON, candidate.uuidString.lowercased()])
+            try db.execute(sql: "UPDATE video_analysis_frame SET jpeg = ?, sha256 = ? WHERE asset_id = ?",
+                arguments: [bytes, matching.frames[0].jpegSHA256, candidate.uuidString.lowercased()])
+        }
+        XCTAssertEqual(try reader.read(assetID: candidate, revision: 1, tagID: fixture.ids.tagFamily)?.frames.first?.jpegBytes, bytes)
+        do {
+            _ = try await service.generateSuggestions(tagID: fixture.ids.tagFamily,
+                candidateAssetIDs: [candidate], mediaKind: .video)
+            XCTFail("A legacy request must reject multi-frame inputs")
+        } catch { XCTAssertEqual(error as? PersonalizedSuggestionError, .incompatibleFeatureIdentity) }
+        do {
+            _ = try await service.generateSuggestions(tagID: fixture.ids.tagFamily,
+                candidateAssetIDs: [candidate], mediaKind: .image, representation: .videoMultiFrame)
+            XCTFail("Multi-frame video representation must not enter the photo model")
+        } catch { XCTAssertEqual(error as? PersonalizedSuggestionError, .incompatibleFeatureIdentity) }
+    }
+
+    func testLegacySuggestionsRejectSameDimensionMultiFrameSampleAndCandidateIdentity() async throws {
+        for changeSample in [true, false] {
+            let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+            let accepted = [fixture.ids.assetNewest, fixture.ids.assetMiddle]
+            let rejected = [fixture.ids.assetDuplicateTimeA, fixture.ids.assetDuplicateTimeB]
+            let candidate = fixture.ids.assetNocaseLower
+            _ = try fixture.tags.batchReject(tagID: fixture.ids.tagFamily, assetIDs: rejected,
+                timestampMs: DatabaseTestSupport.timestampMs + 1)
+            try await fixture.database.pool.write { db in
+                try db.execute(sql: "UPDATE source SET state = 'active'")
+            }
+            let stub = StubFeatureVectorLoader(database: fixture.database, vectors: [
+                accepted[0]: [0, 0], accepted[1]: [0, 1], rejected[0]: [10, 10],
+                rejected[1]: [10, 9], candidate: [0, 0.5]])
+            let loader = ChangedRepresentationLoader(base: stub, changedAssetID: changeSample ? accepted[0] : candidate)
+            let service = PersonalizedSuggestionService(database: fixture.database, featureLoader: loader)
+            do {
+                _ = try await service.generateSuggestions(tagID: fixture.ids.tagFamily, candidateAssetIDs: [candidate])
+                XCTFail("A same-dimension multi-frame input must not enter a poster model")
+            } catch { XCTAssertEqual(error as? PersonalizedSuggestionError, .incompatibleFeatureIdentity) }
+            let revisions = try await fixture.database.pool.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tag_model_revision") ?? 0
+            }
+            XCTAssertEqual(revisions, 0)
+            XCTAssertTrue(try GRDBPersonalizationRepository(database: fixture.database)
+                .pendingPredictions(tagID: fixture.ids.tagFamily, limit: 10).isEmpty)
+        }
+    }
+
     func testBuildsVersionedModelAndKeepsManualDecisionAuthoritative() async throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         let accepted = [fixture.ids.assetNewest, fixture.ids.assetMiddle]
@@ -1247,10 +1344,12 @@ private final class ModelSuggestionURLProtocolStub: URLProtocol, @unchecked Send
 private actor StubFeatureVectorLoader: FeatureVectorLoading {
     let database: CatalogDatabase
     let vectors: [UUID: [Float]]
+    let preprocessingRevision: Int
 
-    init(database: CatalogDatabase, vectors: [UUID: [Float]]) {
+    init(database: CatalogDatabase, vectors: [UUID: [Float]], preprocessingRevision: Int = 1) {
         self.database = database
         self.vectors = vectors
+        self.preprocessingRevision = preprocessingRevision
     }
 
     func loadOrGenerate(assetID: UUID) async throws -> FeatureVectorPayload {
@@ -1271,7 +1370,7 @@ private actor StubFeatureVectorLoader: FeatureVectorLoading {
             Data(bytes: buffer.baseAddress!, count: buffer.count * MemoryLayout<Float>.size)
         }
         let digest = Data(SHA256.hash(data: data))
-        let identity = FeatureIdentity(assetID: assetID, contentRevision: contentRevision)
+        let identity = FeatureIdentity(assetID: assetID, preprocessingRevision: preprocessingRevision, contentRevision: contentRevision)
         let canonical = assetID.uuidString.lowercased()
         let shard = String(canonical.replacingOccurrences(of: "-", with: "").prefix(2))
         try GRDBPersonalizationRepository(database: database).registerFeature(
@@ -1289,7 +1388,23 @@ private actor StubFeatureVectorLoader: FeatureVectorLoading {
             elementCount: values.count,
             vectorData: data,
             vectorSHA256: digest,
-            origin: .generated
+            origin: .generated,
+            videoEvidence: preprocessingRevision == 2 ? VideoPredictionEvidence(assetID: assetID,
+                contentRevision: contentRevision, representation: PersonalizationRepresentation.videoMultiFrameIdentity,
+                vectorSHA256: digest, frames: [.init(actualTimeMs: 500, jpegSHA256: Data(repeating: 1, count: 32))]) : nil
         )
+    }
+}
+
+private struct ChangedRepresentationLoader: FeatureVectorLoading {
+    let base: StubFeatureVectorLoader
+    let changedAssetID: UUID
+    func loadOrGenerate(assetID: UUID) async throws -> FeatureVectorPayload {
+        let value = try await base.loadOrGenerate(assetID: assetID)
+        guard assetID == changedAssetID else { return value }
+        return FeatureVectorPayload(identity: FeatureIdentity(assetID: assetID,
+            provider: VideoMultiFrameFeatureSet.identity, contentRevision: value.identity.contentRevision),
+            elementCount: value.elementCount, vectorData: value.vectorData,
+            vectorSHA256: value.vectorSHA256, origin: value.origin)
     }
 }

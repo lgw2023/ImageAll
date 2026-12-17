@@ -36,6 +36,68 @@ enum RemoteHTTPRangeSelection: Sendable, Equatable {
     case unsatisfiable
 }
 
+/// Incremental, bounded client-frame reader for the server-push event channel.
+/// TCP receive boundaries need not coincide with WebSocket frame boundaries.
+struct RemoteWebSocketControlDecoder: Sendable {
+    enum Action: Equatable { case pong(Data), close(Data) }
+    enum Failure: Error { case protocolViolation, tooLarge }
+    private var bytes: [UInt8] = []
+    private var fragmentedMessage = false
+
+    mutating func append(_ data: Data) throws -> [Action] {
+        guard bytes.count + data.count <= 2 * 65_536 + 14 else { throw Failure.tooLarge }
+        bytes.append(contentsOf: data)
+        var cursor = 0
+        var actions: [Action] = []
+        defer { bytes.removeFirst(cursor) }
+        while bytes.count - cursor >= 2 {
+            let first = bytes[cursor], second = bytes[cursor + 1]
+            let opcode = first & 0x0f, final = first & 0x80 != 0
+            guard first & 0x70 == 0, second & 0x80 != 0,
+                  [0, 1, 2, 8, 9, 10].contains(opcode) else { throw Failure.protocolViolation }
+            let control = opcode >= 8
+            var length = UInt64(second & 0x7f)
+            var header = 2
+            if control && (!final || length > 125) { throw Failure.protocolViolation }
+            if length == 126 {
+                guard bytes.count - cursor >= 4 else { break }
+                length = UInt64(bytes[cursor + 2]) << 8 | UInt64(bytes[cursor + 3]); header = 4
+                guard length >= 126 else { throw Failure.protocolViolation }
+            } else if length == 127 {
+                guard bytes.count - cursor >= 10 else { break }
+                length = bytes[(cursor + 2)..<(cursor + 10)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }; header = 10
+                guard length >= 65_536, length >> 63 == 0 else { throw Failure.protocolViolation }
+            }
+            guard length <= 65_536 else { throw Failure.tooLarge }
+            let size = Int(length)
+            guard bytes.count - cursor >= header + 4 + size else { break }
+            let mask = cursor + header, payloadStart = mask + 4
+            let payload = Data((0..<size).map { bytes[payloadStart + $0] ^ bytes[mask + $0 % 4] })
+            cursor += header + 4 + size
+            switch opcode {
+            case 8:
+                guard size != 1 else { throw Failure.protocolViolation }
+                if size >= 2 {
+                    let code = UInt16(payload[0]) << 8 | UInt16(payload[1])
+                    guard ((1000...1014).contains(code) && ![1004, 1005, 1006].contains(code))
+                            || (3000...4999).contains(code),
+                          String(data: payload.dropFirst(2), encoding: .utf8) != nil else { throw Failure.protocolViolation }
+                }
+                actions.append(.close(payload)); return actions
+            case 9: actions.append(.pong(payload))
+            case 10: break
+            case 0:
+                guard fragmentedMessage else { throw Failure.protocolViolation }
+                if final { fragmentedMessage = false }
+            default:
+                guard !fragmentedMessage else { throw Failure.protocolViolation }
+                fragmentedMessage = !final
+            }
+        }
+        return actions
+    }
+}
+
 private actor RemoteCloudPreviewDownloadCoordinator {
     private struct Entry {
         var snapshot: RemoteCloudPreviewSnapshot
@@ -214,11 +276,20 @@ actor RemoteHTTPServer {
     static let maximumRequestBytes = 256 * 1_024
     static let maximumHeaderBytes = 32 * 1_024
     static let requestTimeout: Duration = .seconds(15)
+    static let transferChunkTimeout: Duration = .seconds(90)
     private static let webSocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
     private let facade: RemoteCatalogFacade
     private let cloudPreviewDownloads: RemoteCloudPreviewDownloadCoordinator
     private let pairingStore: RemotePairingStore
+    private let localLibrarySyncStore: RemoteLocalLibrarySyncStore?
+    private let phoneCopyAuditor: (@Sendable (RemotePhoneCleanupSourceReport) async throws -> Void)?
+    private let migrationTransferStore: ImageAllMigrationTransferStore?
+    private let migrationHandoffAccepted: (@Sendable () async -> Void)?
+    private let automaticCleanupProvider: (@Sendable (RemoteImportTaskQuery, UUID, UUID) async throws -> RemoteExportCleanupReceipt)?
+    private let exportCleanupReceiptProvider: (@Sendable (RemoteImportTaskQuery, UUID, UUID) async throws -> RemoteExportCleanupReceipt)?
+    private let importTaskStatusProvider: (@Sendable (RemoteImportTaskQuery) async throws -> RemoteImportTaskStatus?)?
+    private var migrationTransferScopeURL: URL?
     private let accessAccountStore: RemoteAccessAccountStore
     private let eventBroker: RemoteEventBroker
     private let mediaResources: any RemoteMediaResourceProviding
@@ -233,14 +304,39 @@ actor RemoteHTTPServer {
     private var listener: NWListener?
     private var localWebListener: NWListener?
     private var webSocketConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var webSocketDeviceIDs: [ObjectIdentifier: UUID] = [:]
+
+    /// Current authenticated event connections, never inferred from saved snapshots.
+    func connectedDeviceIDs() -> Set<UUID> {
+        Set(webSocketDeviceIDs.compactMap { key, deviceID in
+            guard let connection = webSocketConnections[key],
+                  case .ready = connection.state else { return nil }
+            return deviceID
+        })
+    }
+    private var activeTransferUploads = 0
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
+    #if DEBUG
+    private var transportRequests: [ObjectIdentifier: (stage: String, started: TimeInterval)] = [:]
+    private var transportDiagnosticTask: Task<Void, Never>?
+    private var acceptedTransportRequests = 0
+    private var closedTransportRequests = 0
+    #endif
 
     var usesTLS: Bool { secIdentity != nil }
 
     init(
         facade: RemoteCatalogFacade,
         pairingStore: RemotePairingStore,
+        localLibrarySyncStore: RemoteLocalLibrarySyncStore? = nil,
+        phoneCopyAuditor: (@Sendable (RemotePhoneCleanupSourceReport) async throws -> Void)? = nil,
+        migrationTransferStore: ImageAllMigrationTransferStore? = nil,
+        migrationHandoffAccepted: (@Sendable () async -> Void)? = nil,
+        automaticCleanupProvider: (@Sendable (RemoteImportTaskQuery, UUID, UUID) async throws -> RemoteExportCleanupReceipt)? = nil,
+        exportCleanupReceiptProvider: (@Sendable (RemoteImportTaskQuery, UUID, UUID) async throws -> RemoteExportCleanupReceipt)? = nil,
+        importTaskStatusProvider: (@Sendable (RemoteImportTaskQuery) async throws -> RemoteImportTaskStatus?)? = nil,
+        migrationTransferScopeURL: URL? = nil,
         accessAccountStore: RemoteAccessAccountStore,
         eventBroker: RemoteEventBroker,
         mediaResources: any RemoteMediaResourceProviding = UnavailableRemoteMediaResourceProvider(),
@@ -255,6 +351,14 @@ actor RemoteHTTPServer {
         self.facade = facade
         cloudPreviewDownloads = RemoteCloudPreviewDownloadCoordinator(facade: facade)
         self.pairingStore = pairingStore
+        self.localLibrarySyncStore = localLibrarySyncStore
+        self.phoneCopyAuditor = phoneCopyAuditor
+        self.migrationTransferStore = migrationTransferStore
+        self.migrationHandoffAccepted = migrationHandoffAccepted
+        self.automaticCleanupProvider = automaticCleanupProvider
+        self.exportCleanupReceiptProvider = exportCleanupReceiptProvider
+        self.importTaskStatusProvider = importTaskStatusProvider
+        self.migrationTransferScopeURL = migrationTransferScopeURL
         self.accessAccountStore = accessAccountStore
         self.eventBroker = eventBroker
         self.mediaResources = mediaResources
@@ -306,7 +410,16 @@ actor RemoteHTTPServer {
         Task { await eventBroker.startPingLoop() }
     }
 
-    func stop() {
+    func updateMigrationTransferMaximumBytes(_ bytes: Int64) async throws -> Bool {
+        guard let migrationTransferStore else { return false }
+        try await migrationTransferStore.updateMaximumSessionBytes(bytes)
+        return true
+    }
+
+    func stop() async {
+        #if DEBUG
+        transportDiagnosticTask?.cancel(); transportDiagnosticTask = nil
+        #endif
         listener?.cancel()
         listener = nil
         localWebListener?.cancel()
@@ -315,6 +428,10 @@ actor RemoteHTTPServer {
             connection.cancel()
         }
         webSocketConnections.removeAll()
+        webSocketDeviceIDs.removeAll()
+        migrationTransferScopeURL?.stopAccessingSecurityScopedResource()
+        migrationTransferScopeURL = nil
+        await localLibrarySyncStore?.invalidateCopyAudits()
         Task { await cloudPreviewDownloads.cancelAll() }
         Task { await eventBroker.stopPingLoop() }
     }
@@ -382,6 +499,19 @@ actor RemoteHTTPServer {
     }
 
     private func handle(connection: NWConnection) {
+        #if DEBUG
+        let key = ObjectIdentifier(connection)
+        acceptedTransportRequests += 1
+        transportRequests[key] = ("request-header", ProcessInfo.processInfo.systemUptime)
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                Task { await self?.closeTransportDiagnostic(key) }
+            default: break
+            }
+        }
+        startTransportDiagnostics()
+        #endif
         connection.start(queue: .global(qos: .utility))
         let timeoutTask = Task {
             // `try?` alone would swallow `CancellationError` from an *intentional* early
@@ -399,6 +529,41 @@ actor RemoteHTTPServer {
         receiveRequest(on: connection, buffer: Data(), timeoutTask: timeoutTask)
     }
 
+    #if DEBUG
+    private func closeTransportDiagnostic(_ key: ObjectIdentifier) {
+        if transportRequests.removeValue(forKey: key) != nil { closedTransportRequests += 1 }
+    }
+    private func startTransportDiagnostics() {
+        guard transportDiagnosticTask == nil else { return }
+        transportDiagnosticTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.saveTransportDiagnostics()
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
+    }
+    private func saveTransportDiagnostics() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var stages: [String: Int] = [:]
+        var ages: [String: Double] = [:]
+        for request in transportRequests.values {
+            stages[request.stage, default: 0] += 1
+            ages[request.stage] = max(ages[request.stage, default: 0], now - request.started)
+        }
+        let report: [String: Any] = ["atMs": Int64(Date().timeIntervalSince1970 * 1000),
+            "accepted": acceptedTransportRequests, "closed": closedTransportRequests,
+            "stages": stages, "oldestSeconds": ages, "uploads": activeTransferUploads,
+            "webSockets": webSocketConnections.count]
+        guard let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let root = directory.appendingPathComponent("ImageAll/USBTransportDiagnostics")
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if let bytes = try? JSONSerialization.data(withJSONObject: report, options: .sortedKeys) {
+            try? bytes.write(to: root.appendingPathComponent("mac-latest.json"), options: .atomic)
+        }
+    }
+    #endif
+
     private func receiveRequest(on connection: NWConnection, buffer: Data, timeoutTask: Task<Void, Never>) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             Task {
@@ -415,6 +580,12 @@ actor RemoteHTTPServer {
                 var next = buffer
                 if let data, !data.isEmpty {
                     next.append(data)
+                }
+                if Self.isTransferChunkRequest(next) {
+                    await self.receiveTransferChunk(
+                        on: connection, buffer: next, timeoutTask: timeoutTask
+                    )
+                    return
                 }
                 switch Self.parseRequest(buffer: next, isComplete: isComplete) {
                 case .incomplete:
@@ -559,12 +730,214 @@ actor RemoteHTTPServer {
         )
     }
 
+    private struct TransferChunkHead {
+        let migrationID: UUID
+        let relativePath: String
+        let offset: Int64
+        let sha256: String
+        let contentLength: Int
+        let bodyStart: Int
+        let headers: [String: String]
+    }
+
+    private static func migrationTransferID(from path: String, suffix: String? = nil) -> UUID? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        let expectedCount = suffix == nil ? 4 : 5
+        guard parts.count == expectedCount, parts[0].isEmpty,
+              parts[1] == "v1", parts[2] == "migration-transfers" else { return nil }
+        if let suffix, parts[4] != Substring(suffix) { return nil }
+        return UUID(uuidString: String(parts[3]))
+    }
+
+    private static func isTransferChunkRequest(_ buffer: Data) -> Bool {
+        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)),
+              headerEnd.upperBound <= maximumHeaderBytes,
+              let firstLineEnd = buffer.range(of: Data("\r\n".utf8)),
+              firstLineEnd.lowerBound < headerEnd.lowerBound,
+              let line = String(data: buffer[..<firstLineEnd.lowerBound], encoding: .utf8)
+        else { return false }
+        let parts = line.split(separator: " ")
+        return parts.count == 3 && parts[0] == "PUT"
+            && migrationTransferID(from: String(parts[1]), suffix: "chunks") != nil
+    }
+
+    private static func parseTransferChunkHead(_ buffer: Data) throws -> TransferChunkHead {
+        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)),
+              headerEnd.upperBound <= maximumHeaderBytes,
+              let headerText = String(data: buffer[..<headerEnd.lowerBound], encoding: .utf8)
+        else { throw RemoteAPIError(code: .badRequest, message: "invalid transfer headers") }
+        let lines = headerText.split(separator: "\r\n", omittingEmptySubsequences: false)
+        guard let requestLine = lines.first else {
+            throw RemoteAPIError(code: .badRequest, message: "missing transfer request")
+        }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count == 3, parts[0] == "PUT",
+              ["HTTP/1.0", "HTTP/1.1"].contains(String(parts[2])),
+              let migrationID = migrationTransferID(from: String(parts[1]), suffix: "chunks")
+        else { throw RemoteAPIError(code: .badRequest, message: "invalid transfer route") }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let separator = line.firstIndex(of: ":") else {
+                throw RemoteAPIError(code: .badRequest, message: "invalid transfer header")
+            }
+            let key = line[..<separator].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty, headers[key] == nil else {
+                throw RemoteAPIError(code: .badRequest, message: "duplicate transfer header")
+            }
+            headers[key] = value
+        }
+        guard headers["transfer-encoding"] == nil,
+              let contentLength = Int(headers["content-length"] ?? ""),
+              (1...ImageAllMigrationTransferStore.defaultMaximumChunkBytes).contains(contentLength),
+              let relativePath = headers["x-imageall-file"], !relativePath.isEmpty,
+              let offset = Int64(headers["x-imageall-offset"] ?? ""), offset >= 0,
+              let sha256 = headers["x-imageall-sha256"], sha256.count == 64,
+              sha256.allSatisfy({ $0.isASCII && ($0.isNumber || ("a"..."f").contains(String($0))) })
+        else { throw RemoteAPIError(code: .badRequest, message: "invalid transfer chunk") }
+        return .init(
+            migrationID: migrationID, relativePath: relativePath,
+            offset: offset, sha256: sha256, contentLength: contentLength,
+            bodyStart: headerEnd.upperBound, headers: headers
+        )
+    }
+
+    private func receiveTransferChunk(
+        on connection: NWConnection, buffer: Data, timeoutTask: Task<Void, Never>
+    ) async {
+        #if DEBUG
+        transportRequests[ObjectIdentifier(connection)]?.stage = "receiving-resource"
+        #endif
+        var responseTimeoutTask = timeoutTask
+        var temporaryURL: URL?
+        defer { if let temporaryURL { try? FileManager.default.removeItem(at: temporaryURL) } }
+        do {
+            let head = try Self.parseTransferChunkHead(buffer)
+            guard buffer.count - head.bodyStart <= head.contentLength else {
+                throw RemoteAPIError(code: .badRequest, message: "unexpected trailing bytes")
+            }
+            guard case let .deviceBearer(deviceID) = await authenticateRequest(headers: head.headers)
+            else { throw RemoteAPIError(code: .unauthorized, message: "paired bearer required") }
+            guard let migrationTransferStore else {
+                throw RemoteAPIError(code: .notFound, message: "migration transfer unavailable")
+            }
+            guard activeTransferUploads < 2 else {
+                throw RemoteAPIError(code: .conflict, message: "transfer receiver busy")
+            }
+            activeTransferUploads += 1
+            defer { activeTransferUploads -= 1 }
+            do {
+                temporaryURL = try await migrationTransferStore.allocateIncomingChunk(
+                    migrationID: head.migrationID, authenticatedDeviceID: deviceID,
+                    relativePath: head.relativePath, byteCount: head.contentLength
+                )
+                timeoutTask.cancel()
+                let transferTimeout = Task {
+                    do { try await Task.sleep(for: Self.transferChunkTimeout) }
+                    catch { return }
+                    connection.cancel()
+                }
+                responseTimeoutTask = transferTimeout
+                guard let temporaryURL else {
+                    throw RemoteAPIError(code: .internalError, message: "transfer staging unavailable")
+                }
+                let handle = try FileHandle(forWritingTo: temporaryURL)
+                defer { try? handle.close() }
+                let initial = buffer.subdata(in: head.bodyStart..<buffer.count)
+                if !initial.isEmpty { try handle.write(contentsOf: initial) }
+                var received = initial.count
+                while received < head.contentLength {
+                    let (next, complete) = try await Self.receiveTransferBlock(on: connection)
+                    guard !next.isEmpty, received + next.count <= head.contentLength else {
+                        throw RemoteAPIError(code: .badRequest, message: "incomplete transfer body")
+                    }
+                    try handle.write(contentsOf: next)
+                    received += next.count
+                    if complete && received < head.contentLength {
+                        throw RemoteAPIError(code: .badRequest, message: "incomplete transfer body")
+                    }
+                }
+                try handle.synchronize()
+                try handle.close()
+                #if DEBUG
+                transportRequests[ObjectIdentifier(connection)]?.stage = "committing-resource"
+                #endif
+                let progress = try await migrationTransferStore.commitIncomingChunk(
+                    migrationID: head.migrationID, authenticatedDeviceID: deviceID,
+                    relativePath: head.relativePath, offset: head.offset,
+                    temporaryURL: temporaryURL, byteCount: head.contentLength,
+                    sha256: head.sha256,
+                    fileProgressOnly: head.headers["x-imageall-progress-scope"] == "file"
+                )
+                await respondJSON(
+                    connection, status: 200, value: progress,
+                    timeoutTask: responseTimeoutTask
+                )
+            } catch let transferError as ImageAllMigrationTransferError {
+                throw Self.transferAPIError(transferError)
+            }
+        } catch let cleanup as ImageAllMigrationCleanupError {
+            await respond(connection, status: 409,
+                error: .init(code: .conflict, message: cleanup.localizedDescription), timeoutTask: responseTimeoutTask)
+        } catch let api as RemoteAPIError {
+            let status: Int = {
+                switch api.code {
+                case .unauthorized: 401
+                case .notFound: 404
+                case .badRequest: 400
+                case .conflict: 409
+                case .internalError: 500
+                }
+            }()
+            await respond(connection, status: status, error: api, timeoutTask: responseTimeoutTask)
+        } catch {
+            await respond(
+                connection, status: 500,
+                error: .init(code: .internalError, message: "transfer receive failed"),
+                timeoutTask: responseTimeoutTask
+            )
+        }
+    }
+
+    private static func receiveTransferBlock(
+        on connection: NWConnection
+    ) async throws -> (Data, Bool) {
+        try await withCheckedThrowingContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1_024) {
+                data, _, isComplete, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: (data ?? Data(), isComplete)) }
+            }
+        }
+    }
+
+    private static func transferAPIError(
+        _ error: ImageAllMigrationTransferError
+    ) -> RemoteAPIError {
+        switch error {
+        case .quotaExceeded:
+            .init(code: .badRequest, message: "已达到 Mac 每批接收容量上限；请在 Mac 的 iPhone 原件归档设置中提高上限后重试续传。已接收数据保留。")
+        case .insufficientSpace:
+            .init(code: .badRequest, message: "Mac 接收卷空间不足，需要保留至少 1 GiB 余量；释放目标卷空间后可继续原批次。")
+        case .unsafeRoot, .unsafePath, .invalidSession, .chunkTooLarge, .changedChunk:
+            .init(code: .badRequest, message: String(describing: error))
+        case .identityConflict, .offsetConflict, .sealed, .incompleteArchive:
+            .init(code: .conflict, message: String(describing: error))
+        }
+    }
+
     // MARK: - Routing
 
     private static let unauthenticatedPaths: Set<String> = [
         RemoteHTTPPaths.pairingComplete,
         RemoteHTTPPaths.pairingRefresh,
     ]
+
+    static func photoImportProcessingSeconds(method: String, path: String,
+                                             pairedBearer: Bool) -> TimeInterval? {
+        guard pairedBearer else { return nil }
+        return RemotePhotoImportRequestBudget.processingSeconds(method: method, path: path)
+    }
 
     private func route(
         connection: NWConnection,
@@ -574,7 +947,11 @@ actor RemoteHTTPServer {
         body: Data,
         timeoutTask: Task<Void, Never>
     ) async {
+        var timeoutTask = timeoutTask
         let (path, query) = Self.splitPathAndQuery(pathAndQuery)
+        #if DEBUG
+        transportRequests[ObjectIdentifier(connection)]?.stage = path.hasPrefix("/v1/migration-transfers") ? "archive-request" : "other-request"
+        #endif
 
         if ["GET", "HEAD"].contains(method), ["/", "/index.html"].contains(path) {
             await respond(
@@ -825,7 +1202,8 @@ actor RemoteHTTPServer {
         if method == "GET",
            path == RemoteHTTPPaths.eventsWebSocket,
            Self.isWebSocketUpgrade(headers: headers) {
-            guard (await authenticateRequest(headers: headers)).isAuthorized else {
+            let authentication = await authenticateRequest(headers: headers)
+            guard authentication.isAuthorized else {
                 timeoutTask.cancel()
                 await respond(connection, status: 401, error: .init(code: .unauthorized, message: "invalid credentials"))
                 return
@@ -838,7 +1216,7 @@ actor RemoteHTTPServer {
             // WebSocket connections are long-lived by design: cancel the generic
             // request-parse timeout before completing the handshake.
             timeoutTask.cancel()
-            await upgradeToWebSocket(connection: connection, secWebSocketKey: secWebSocketKey)
+            await upgradeToWebSocket(connection: connection, secWebSocketKey: secWebSocketKey, deviceID: authentication.deviceID)
             return
         }
 
@@ -864,10 +1242,228 @@ actor RemoteHTTPServer {
             }
         }
 
+        // Only a completely parsed, authenticated paired-device request gets
+        // a disk-work deadline. Slow headers and unauthorized clients stay at 15s.
+        if case .deviceBearer = requestAuthentication,
+           let seconds = Self.photoImportProcessingSeconds(method: method, path: path, pairedBearer: true) {
+            timeoutTask.cancel()
+            timeoutTask = Task {
+                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                connection.cancel()
+            }
+        }
+
         do {
             switch (method, path) {
             case ("GET", RemoteHTTPPaths.capabilities):
-                let payload = await facade.capabilities()
+                let payload = await facade.capabilities(
+                    supportsLocalLibrarySnapshot: localLibrarySyncStore != nil,
+                    supportsMigrationTransfer: migrationTransferStore != nil,
+                    supportsMigrationHandoff: migrationTransferStore != nil && migrationHandoffAccepted != nil,
+                    supportsRevisionedVideoRanges: mediaResources.supportsRevisionedVideoRanges
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("GET", RemoteHTTPPaths.phoneCleanupRecheck):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let payload = await localLibrarySyncStore.cleanupRecheck(authenticatedDeviceID: deviceID)
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.phoneCleanupCopyAudit):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore, let phoneCopyAuditor else {
+                    throw RemoteAPIError(code: .notFound, message: "Mac 副本复核暂不可用")
+                }
+                let audit = try jsonDecoder.decode(RemotePhoneCopyAuditRequest.self, from: body)
+                let payload = try await localLibrarySyncStore.startCopyAudit(audit,
+                    authenticatedDeviceID: deviceID, auditor: phoneCopyAuditor)
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("GET", RemoteHTTPPaths.phoneCleanupCopyAudit):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore, let raw = query["id"], let id = UUID(uuidString: raw) else {
+                    throw RemoteAPIError(code: .badRequest, message: "invalid copy audit lookup")
+                }
+                let payload = try await localLibrarySyncStore.copyAudit(id: id, authenticatedDeviceID: deviceID)
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.phoneSourceRetirement):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let report = try jsonDecoder.decode(RemotePhoneSourceRetirement.self, from: body)
+                let receipt = try await localLibrarySyncStore.submitSourceRetirement(report, authenticatedDeviceID: deviceID)
+                await respondJSON(connection, status: 200, value: receipt, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.phoneCleanupSourceReport):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let report = try jsonDecoder.decode(RemotePhoneCleanupSourceReport.self, from: body)
+                let payload = try await localLibrarySyncStore.submitCleanupSourceReport(report,
+                    authenticatedDeviceID: deviceID)
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibrarySnapshot):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let request = try jsonDecoder.decode(
+                    RemoteLocalLibrarySnapshotRequest.self, from: body
+                )
+                let payload = try await localLibrarySyncStore.submit(
+                    request, authenticatedDeviceID: deviceID
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibrarySnapshotChunk):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let chunk = try jsonDecoder.decode(RemoteLocalLibrarySnapshotChunk.self, from: body)
+                let payload = try await localLibrarySyncStore.submitChunk(chunk, authenticatedDeviceID: deviceID)
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibrarySnapshotReceipt):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let lookup = try jsonDecoder.decode(
+                    RemoteLocalLibrarySnapshotReceiptLookup.self, from: body
+                )
+                let payload = try await localLibrarySyncStore.lookupSnapshotReceipt(
+                    lookup, authenticatedDeviceID: deviceID
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibraryTagDecision):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let request = try jsonDecoder.decode(
+                    RemoteLocalLibraryTagDecisionRequest.self, from: body
+                )
+                let payload = try await localLibrarySyncStore.submitTagDecision(
+                    request, authenticatedDeviceID: deviceID
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibraryCollectionMembership):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let request = try jsonDecoder.decode(
+                    RemoteLocalLibraryCollectionMembershipRequest.self, from: body
+                )
+                let payload = try await localLibrarySyncStore.submitCollectionMembership(
+                    request, authenticatedDeviceID: deviceID
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibraryCollectionRename):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let request = try jsonDecoder.decode(RemoteLocalCollectionRenameRequest.self, from: body)
+                let payload = try await localLibrarySyncStore.submitCollectionRename(
+                    request, authenticatedDeviceID: deviceID
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibraryFavoriteTarget):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                let request = try jsonDecoder.decode(
+                    RemoteLocalLibraryFavoriteTargetRequest.self, from: body
+                )
+                let payload = try await localLibrarySyncStore.submitFavoriteTarget(
+                    request, authenticatedDeviceID: deviceID
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("GET", RemoteHTTPPaths.localLibraryTagChanges):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                guard let epochRaw = query["sourceEpoch"],
+                      let sourceEpoch = UUID(uuidString: epochRaw),
+                      let scopeRaw = query["scopeRevision"],
+                      let scopeRevision = Int64(scopeRaw),
+                      let cursorRaw = query["afterCursor"],
+                      let afterCursor = Int64(cursorRaw) else {
+                    throw RemoteAPIError(code: .badRequest, message: "invalid shared tag cursor")
+                }
+                let payload = try await localLibrarySyncStore.tagChanges(
+                    deviceID: deviceID, sourceEpoch: sourceEpoch,
+                    scopeRevision: scopeRevision, afterCursor: afterCursor
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("GET", RemoteHTTPPaths.localLibraryCollectionChanges):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                guard let epochRaw = query["sourceEpoch"],
+                      let sourceEpoch = UUID(uuidString: epochRaw),
+                      let scopeRaw = query["scopeRevision"],
+                      let scopeRevision = Int64(scopeRaw),
+                      let cursorRaw = query["afterCursor"],
+                      let afterCursor = Int64(cursorRaw) else {
+                    throw RemoteAPIError(code: .badRequest, message: "invalid shared collection cursor")
+                }
+                let payload = try await localLibrarySyncStore.collectionChanges(
+                    deviceID: deviceID, sourceEpoch: sourceEpoch,
+                    scopeRevision: scopeRevision, afterCursor: afterCursor
+                )
+                await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("GET", RemoteHTTPPaths.localLibraryFavoriteChanges):
+                guard let deviceID = requestAuthentication.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                guard let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .notFound, message: "local library sync unavailable")
+                }
+                guard let epochRaw = query["sourceEpoch"],
+                      let sourceEpoch = UUID(uuidString: epochRaw),
+                      let scopeRaw = query["scopeRevision"],
+                      let scopeRevision = Int64(scopeRaw),
+                      let cursorRaw = query["afterCursor"],
+                      let afterCursor = Int64(cursorRaw) else {
+                    throw RemoteAPIError(code: .badRequest, message: "invalid shared favorite cursor")
+                }
+                let payload = try await localLibrarySyncStore.favoriteChanges(
+                    deviceID: deviceID, sourceEpoch: sourceEpoch,
+                    scopeRevision: scopeRevision, afterCursor: afterCursor
+                )
                 await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
             case ("GET", RemoteHTTPPaths.workspaceNotice):
                 let payload = await facade.fetchWorkspaceNotice()
@@ -954,7 +1550,8 @@ actor RemoteHTTPServer {
             case ("GET", RemoteHTTPPaths.worldMapSnapshot):
                 let payload = try await facade.fetchWorldMapSnapshot(
                     bounds: try Self.parseWorldMapBounds(query: query),
-                    maximumClusters: Int(query["maximumClusters"] ?? "") ?? 2_000
+                    maximumClusters: Int(query["maximumClusters"] ?? "") ?? 2_000,
+                    mediaScope: try Self.parseWorldMapMediaScope(query["mediaScope"])
                 )
                 await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
             case ("POST", RemoteHTTPPaths.worldMapSelection):
@@ -965,7 +1562,9 @@ actor RemoteHTTPServer {
                 let payload = try await facade.fetchWorldMapSelection(request)
                 await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
             case ("GET", RemoteHTTPPaths.worldMapLocationBackfill):
-                let payload = try await facade.fetchWorldMapLocationBackfillSnapshots()
+                let payload = try await facade.fetchWorldMapLocationBackfillSnapshots(
+                    mediaScope: try Self.parseWorldMapMediaScope(query["mediaScope"])
+                )
                 await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
             case ("POST", RemoteHTTPPaths.worldMapLocationBackfillRequests):
                 let request = try jsonDecoder.decode(
@@ -1282,7 +1881,203 @@ actor RemoteHTTPServer {
                 let payload = await pairingStore.listDevices()
                 await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
             default:
-                if ["GET", "HEAD"].contains(method),
+                let cleanupID = method == "POST" ? Self.migrationTransferID(from: path, suffix: "automatic-cleanup") : nil
+                let observationID = method == "GET" ? (Self.migrationTransferID(from: path, suffix: "import-status") ?? Self.migrationTransferID(from: path, suffix: "export-cleanup-receipt")) : nil
+                if let migrationID = cleanupID ?? observationID {
+                    guard case let .deviceBearer(deviceID) = requestAuthentication else {
+                        throw RemoteAPIError(code: .unauthorized, message: "paired bearer required")
+                    }
+                    guard let taskID = headers["x-imageall-task-id"].flatMap(UUID.init(uuidString:)),
+                          let installID = headers["x-imageall-source-install-id"].flatMap(UUID.init(uuidString:)),
+                          let epoch = headers["x-imageall-source-epoch"].flatMap(UUID.init(uuidString:)),
+                          let digest = headers["x-imageall-manifest-sha256"],
+                          digest.count == 64, digest.allSatisfy({ "0123456789abcdef".contains($0) }) else {
+                        throw RemoteAPIError(code: .badRequest, message: "invalid task binding")
+                    }
+                    guard let localLibrarySyncStore,
+                          let source = await localLibrarySyncStore.projection(deviceID: deviceID),
+                          source.installID == installID, source.sourceEpoch == epoch else {
+                        throw RemoteAPIError(code: .conflict, message: "paired source identity changed")
+                    }
+                    guard let importTaskStatusProvider else {
+                        throw RemoteAPIError(code: .notFound, message: "import status unavailable")
+                    }
+                    let query = RemoteImportTaskQuery(taskID: taskID, migrationID: migrationID,
+                        sourceInstallID: installID, sourceEpoch: epoch, manifestSHA256: digest)
+                    if cleanupID != nil {
+                        guard activeTransferUploads == 0 else { throw ImageAllMigrationCleanupError.busy }
+                        guard let nonce = headers["x-imageall-cleanup-nonce"].flatMap(UUID.init(uuidString:)),
+                              let automaticCleanupProvider else {
+                            throw RemoteAPIError(code: .badRequest, message: "automatic cleanup unavailable or invalid nonce")
+                        }
+                        let result = try await automaticCleanupProvider(query, nonce, deviceID)
+                        await respondJSON(connection, status: 200, value: result, timeoutTask: timeoutTask)
+                        return
+                    }
+                    if path.hasSuffix("/export-cleanup-receipt") {
+                        guard let nonce = headers["x-imageall-cleanup-nonce"].flatMap(UUID.init(uuidString:)),
+                              let exportCleanupReceiptProvider else {
+                            throw RemoteAPIError(code: .badRequest, message: "cleanup receipt unavailable or invalid nonce")
+                        }
+                        let result = try await exportCleanupReceiptProvider(query, nonce, deviceID)
+                        await respondJSON(connection, status: 200, value: result, timeoutTask: timeoutTask)
+                        return
+                    }
+                    if let result = try await importTaskStatusProvider(query) {
+                        if result.phase == .verifying || result.phase == .publishing {
+                            guard let migrationTransferStore else {
+                                throw RemoteAPIError(code: .notFound, message: "active transfer unavailable")
+                            }
+                            do {
+                                _ = try await migrationTransferStore.recordedSealState(
+                                    migrationID: migrationID, authenticatedDeviceID: deviceID, sourceInstallID: installID)
+                            } catch let error as ImageAllMigrationTransferError {
+                                throw Self.transferAPIError(error)
+                            }
+                        }
+                        await respondJSON(connection, status: 200, value: result, timeoutTask: timeoutTask)
+                    } else {
+                        guard let migrationTransferStore else {
+                            throw RemoteAPIError(code: .notFound, message: "import status unavailable")
+                        }
+                        do {
+                            let sealed = try await migrationTransferStore.recordedSealState(
+                                migrationID: migrationID, authenticatedDeviceID: deviceID, sourceInstallID: installID)
+                            let result = RemoteImportTaskStatus(query: query,
+                                phase: sealed ? .awaitingImport : .needsAttention)
+                            await respondJSON(connection, status: 200, value: result, timeoutTask: timeoutTask)
+                        } catch let error as ImageAllMigrationTransferError {
+                            throw Self.transferAPIError(error)
+                        }
+                    }
+                } else if let migrationID = Self.migrationTransferID(from: path),
+                   ["GET", "POST"].contains(method) {
+                    guard case let .deviceBearer(deviceID) = requestAuthentication else {
+                        throw RemoteAPIError(code: .unauthorized, message: "paired bearer required")
+                    }
+                    guard let migrationTransferStore else {
+                        throw RemoteAPIError(code: .notFound, message: "migration transfer unavailable")
+                    }
+                    do {
+                        let payload: ImageAllMigrationTransferProgress
+                        if method == "POST" {
+                            guard body.isEmpty else {
+                                throw RemoteAPIError(code: .badRequest, message: "body must be empty")
+                            }
+                            var sourceInstallID: UUID?
+                            if let raw = headers["x-imageall-source-install-id"] {
+                                guard let declared = UUID(uuidString: raw),
+                                      let localLibrarySyncStore,
+                                      let source = await localLibrarySyncStore.projection(deviceID: deviceID),
+                                      source.installID == declared else {
+                                    throw RemoteAPIError(code: .conflict,
+                                        message: "请先将此 iPhone 的目录与整理信息同步到 Mac，再传输归档；来源安装身份尚未确认。")
+                                }
+                                sourceInstallID = declared
+                            }
+                            payload = try await migrationTransferStore.begin(
+                                migrationID: migrationID, authenticatedDeviceID: deviceID,
+                                sourceInstallID: sourceInstallID
+                            )
+                        } else {
+                            payload = try await migrationTransferStore.status(
+                                migrationID: migrationID, authenticatedDeviceID: deviceID
+                            )
+                        }
+                        await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+                    } catch let error as ImageAllMigrationTransferError {
+                        throw Self.transferAPIError(error)
+                    }
+                } else if method == "GET",
+                          let migrationID = Self.migrationTransferID(from: path, suffix: "resume") {
+                    guard case let .deviceBearer(deviceID) = requestAuthentication else {
+                        throw RemoteAPIError(code: .unauthorized, message: "paired bearer required")
+                    }
+                    guard let migrationTransferStore else {
+                        throw RemoteAPIError(code: .notFound, message: "migration transfer unavailable")
+                    }
+                    do {
+                        let checkpoint = try await migrationTransferStore.resumeCheckpoint(
+                            migrationID: migrationID, authenticatedDeviceID: deviceID,
+                            allowDurableCustody: query["custody"] == "1")
+                        await respondJSON(connection, status: 200, value: checkpoint, timeoutTask: timeoutTask)
+                    } catch let error as ImageAllMigrationTransferError {
+                        throw Self.transferAPIError(error)
+                    }
+                } else if method == "POST",
+                          let migrationID = Self.migrationTransferID(from: path, suffix: "accept-resource") {
+                    guard case let .deviceBearer(deviceID) = requestAuthentication else {
+                        throw RemoteAPIError(code: .unauthorized, message: "paired bearer required")
+                    }
+                    guard let migrationTransferStore, migrationHandoffAccepted != nil else {
+                        throw RemoteAPIError(code: .notFound, message: "Mac custody handoff unavailable")
+                    }
+                    let request = try jsonDecoder.decode(ImageAllMigrationResourceVerificationRequest.self, from: body)
+                    do {
+                        let receipt = try await migrationTransferStore.acceptResource(migrationID: migrationID,
+                            authenticatedDeviceID: deviceID, request: request)
+                        await respondJSON(connection, status: 200, value: receipt, timeoutTask: timeoutTask)
+                    } catch let error as ImageAllMigrationTransferError { throw Self.transferAPIError(error) }
+                } else if method == "POST",
+                          let migrationID = Self.migrationTransferID(from: path, suffix: "verify-resource") {
+                    guard case let .deviceBearer(deviceID) = requestAuthentication else {
+                        throw RemoteAPIError(code: .unauthorized, message: "paired bearer required")
+                    }
+                    guard let migrationTransferStore else {
+                        throw RemoteAPIError(code: .notFound, message: "migration transfer unavailable")
+                    }
+                    let request = try jsonDecoder.decode(
+                        ImageAllMigrationResourceVerificationRequest.self, from: body)
+                    do {
+                        let receipt = try await migrationTransferStore.verifyResource(
+                            migrationID: migrationID, authenticatedDeviceID: deviceID, request: request)
+                        await respondJSON(connection, status: 200, value: receipt, timeoutTask: timeoutTask)
+                    } catch let error as ImageAllMigrationTransferError {
+                        throw Self.transferAPIError(error)
+                    }
+                } else if ["POST", "GET"].contains(method),
+                          let migrationID = Self.migrationTransferID(from: path, suffix: "handoff") {
+                    guard case let .deviceBearer(deviceID) = requestAuthentication else {
+                        throw RemoteAPIError(code: .unauthorized, message: "paired bearer required")
+                    }
+                    guard let migrationTransferStore, let migrationHandoffAccepted else {
+                        throw RemoteAPIError(code: .notFound, message: "Mac 本地导入任务尚未就绪，请更新 Mac。")
+                    }
+                    do {
+                        if method == "POST" {
+                            let request = try jsonDecoder.decode(ImageAllMigrationHandoffRequest.self, from: body)
+                            let receipt = try await migrationTransferStore.acceptHandoff(migrationID: migrationID,
+                                authenticatedDeviceID: deviceID, manifestSHA256: request.manifestSHA256)
+                            await migrationHandoffAccepted()
+                            await respondJSON(connection, status: 200, value: receipt, timeoutTask: timeoutTask)
+                        } else {
+                            let receipt = try await migrationTransferStore.handoffReceipt(migrationID: migrationID,
+                                authenticatedDeviceID: deviceID)
+                            if receipt != nil { await migrationHandoffAccepted() }
+                            await respondJSON(connection, status: 200, value: receipt, timeoutTask: timeoutTask)
+                        }
+                    } catch let error as ImageAllMigrationTransferError { throw Self.transferAPIError(error) }
+                } else if method == "POST",
+                          let migrationID = Self.migrationTransferID(from: path, suffix: "seal") {
+                    guard case let .deviceBearer(deviceID) = requestAuthentication else {
+                        throw RemoteAPIError(code: .unauthorized, message: "paired bearer required")
+                    }
+                    guard body.isEmpty, let migrationTransferStore else {
+                        throw RemoteAPIError(code: .badRequest, message: "invalid transfer seal")
+                    }
+                    do {
+                        let (_, verification) = try await migrationTransferStore.sealVerifiedArchive(
+                            migrationID: migrationID, authenticatedDeviceID: deviceID
+                        )
+                        await respondJSON(
+                            connection, status: 200,
+                            value: ImageAllMigrationTransferSealReceipt(verification: verification),
+                            timeoutTask: timeoutTask
+                        )
+                    } catch let error as ImageAllMigrationTransferError {
+                        throw Self.transferAPIError(error)
+                    }
+                } else if ["GET", "HEAD"].contains(method),
                    let assetID = Self.originalAssetID(from: path)
                 {
                     let resource = try await mediaResources.openOriginalResource(assetID: assetID)
@@ -1295,6 +2090,13 @@ actor RemoteHTTPServer {
                     )
                 } else if ["GET", "HEAD"].contains(method), let assetID = Self.mediaAssetID(from: path) {
                     let resource = try await mediaResources.openMediaResource(assetID: assetID)
+                    if let rawRevision = query["revision"] {
+                        guard let expectedRevision = Int(rawRevision), expectedRevision >= 0,
+                              resource.contentRevision == expectedRevision else {
+                            resource.release()
+                            throw RemoteAPIError(code: .conflict, message: "video revision changed or unavailable")
+                        }
+                    }
                     await respondMedia(
                         connection,
                         method: method,
@@ -1571,12 +2373,17 @@ actor RemoteHTTPServer {
                         await respond(connection, status: 404, error: .init(code: .notFound, message: "unknown route"), timeoutTask: timeoutTask)
                     }
                 } else if method == "DELETE", let deviceID = Self.pairingDeviceID(from: path) {
-                    await pairingStore.revoke(deviceID: deviceID)
+                    // DELETE remains idempotent for an absent device, but a failed
+                    // durable write must reach the sanitized HTTP error handler.
+                    try await pairingStore.revoke(deviceID: deviceID)
                     await respond(connection, status: 204, contentType: "application/json", body: Data(), timeoutTask: timeoutTask)
                 } else {
                     await respond(connection, status: 404, error: .init(code: .notFound, message: "unknown route"), timeoutTask: timeoutTask)
                 }
             }
+        } catch let cleanup as ImageAllMigrationCleanupError {
+            await respond(connection, status: 409,
+                error: .init(code: .conflict, message: cleanup.localizedDescription), timeoutTask: timeoutTask)
         } catch is DecodingError {
             await respond(connection, status: 400, error: .init(code: .badRequest, message: "malformed request body"), timeoutTask: timeoutTask)
         } catch let pairingError as RemotePairingStore.PairingError {
@@ -1630,12 +2437,13 @@ actor RemoteHTTPServer {
     private func authenticateRequest(
         headers: [String: String]
     ) async -> RemoteRequestAuthentication {
+        let bearer = bearerToken(headers: headers)
         let pairingOutcome = await pairingStore.authenticate(
             bearer: authenticationToken(headers: headers)
         )
         switch pairingOutcome {
         case let .device(deviceID):
-            return .device(deviceID)
+            return bearer.isEmpty ? .deviceCookie(deviceID) : .deviceBearer(deviceID)
         case .legacyDebugToken:
             return .legacyDebugToken
         case .unauthorized:
@@ -1670,7 +2478,10 @@ actor RemoteHTTPServer {
         return Data(digest).base64EncodedString()
     }
 
-    private func upgradeToWebSocket(connection: NWConnection, secWebSocketKey: String) async {
+    private func upgradeToWebSocket(connection: NWConnection, secWebSocketKey: String, deviceID: UUID?) async {
+        #if DEBUG
+        transportRequests[ObjectIdentifier(connection)]?.stage = "events"
+        #endif
         let accept = Self.webSocketAcceptValue(secWebSocketKey: secWebSocketKey)
         var header = "HTTP/1.1 101 Switching Protocols\r\n"
         header += "Upgrade: websocket\r\n"
@@ -1689,35 +2500,66 @@ actor RemoteHTTPServer {
 
         let key = ObjectIdentifier(connection)
         webSocketConnections[key] = connection
+        webSocketDeviceIDs[key] = deviceID
         let subscriberID = await eventBroker.subscribe { event in
             guard let data = try? JSONEncoder().encode(event) else { return }
             let text = String(data: data, encoding: .utf8) ?? "{}"
             let frame = Self.encodeWebSocketTextFrame(text)
-            connection.send(content: frame, completion: .contentProcessed { _ in })
+            connection.send(content: frame, completion: .contentProcessed { error in
+                // Cancellation completes the pending receive and releases the
+                // subscriber as well as its bounded USB pipe.
+                if error != nil { connection.cancel() }
+            })
         }
         logger.info("Remote WebSocket client connected (subscriberID=\(subscriberID.uuidString, privacy: .private))")
         watchWebSocketConnection(connection, key: key, subscriberID: subscriberID)
     }
 
-    /// Best-effort connection-close detection: the server does not need to interpret
-    /// client-sent WebSocket frames (this channel is server-push only), only notice when
-    /// the socket goes away so it can unsubscribe from the broker and stop retaining it.
-    private func watchWebSocketConnection(_ connection: NWConnection, key: ObjectIdentifier, subscriberID: RemoteEventBroker.SubscriberID) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] _, _, isComplete, error in
+    /// A WebSocket Close is an application frame, not a TCP FIN. Reply and
+    /// release the connection even when the client waits for our half-close.
+    private func watchWebSocketConnection(_ connection: NWConnection, key: ObjectIdentifier,
+        subscriberID: RemoteEventBroker.SubscriberID, decoder: RemoteWebSocketControlDecoder = .init()) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             Task {
-                guard let self else { return }
-                if isComplete || error != nil {
+                guard let self else { connection.cancel(); return }
+                if error != nil {
                     await self.cleanupWebSocketConnection(key: key, subscriberID: subscriberID)
                     connection.cancel()
-                } else {
-                    await self.watchWebSocketConnection(connection, key: key, subscriberID: subscriberID)
+                    return
                 }
+                var next = decoder
+                do {
+                    for action in try next.append(data ?? Data()) {
+                        switch action {
+                        case let .pong(payload):
+                            guard await self.send(connection, content: Data([0x8a, UInt8(payload.count)]) + payload, isFinal: false) else {
+                                await self.cleanupWebSocketConnection(key: key, subscriberID: subscriberID)
+                                connection.cancel(); return
+                            }
+                        case let .close(payload):
+                            await self.cleanupWebSocketConnection(key: key, subscriberID: subscriberID)
+                            _ = await self.send(connection, content: Data([0x88, UInt8(payload.count)]) + payload, isFinal: true)
+                            connection.cancel(); return
+                        }
+                    }
+                } catch {
+                    await self.cleanupWebSocketConnection(key: key, subscriberID: subscriberID)
+                    let tooLarge = (error as? RemoteWebSocketControlDecoder.Failure) == .tooLarge
+                    _ = await self.send(connection, content: Data([0x88, 2, 3, tooLarge ? 0xf1 : 0xea]), isFinal: true)
+                    connection.cancel(); return
+                }
+                if isComplete {
+                    await self.cleanupWebSocketConnection(key: key, subscriberID: subscriberID)
+                    connection.cancel(); return
+                }
+                await self.watchWebSocketConnection(connection, key: key, subscriberID: subscriberID, decoder: next)
             }
         }
     }
 
     private func cleanupWebSocketConnection(key: ObjectIdentifier, subscriberID: RemoteEventBroker.SubscriberID) async {
         webSocketConnections.removeValue(forKey: key)
+        webSocketDeviceIDs.removeValue(forKey: key)
         await eventBroker.unsubscribe(subscriberID)
     }
 
@@ -1800,6 +2642,9 @@ actor RemoteHTTPServer {
         includeBody: Bool = true
     ) async {
         timeoutTask?.cancel()
+        #if DEBUG
+        transportRequests[ObjectIdentifier(connection)]?.stage = "sending-response"
+        #endif
         let reason: String = {
             switch status {
             case 200: "OK"
@@ -1886,6 +2731,9 @@ actor RemoteHTTPServer {
         header += "Cache-Control: no-store\r\n"
         header += "Pragma: no-cache\r\n"
         header += "X-Content-Type-Options: nosniff\r\n"
+        if let revision = resource.contentRevision {
+            header += "X-ImageAll-Content-Revision: \(revision)\r\n"
+        }
         if status == 206 {
             header += "Content-Range: bytes \(selectedRange.lowerBound)-\(selectedRange.upperBound)/\(resource.contentLength)\r\n"
         }
@@ -1976,7 +2824,15 @@ actor RemoteHTTPServer {
         let excludedTagIDs = (query["excludedTagIDs"] ?? "")
             .split(separator: ",")
             .compactMap { UUID(uuidString: String($0)) }
-        let sort = RemoteAssetSort(rawValue: query["sort"] ?? "") ?? .fileNameAscending
+        guard let sort = RemoteAssetSort(rawValue: query["sort"] ?? "fileNameAscending") else {
+            throw RemoteAPIError(code: .badRequest, message: "未知排序条件")
+        }
+        let videoDuration = query["videoDuration"].flatMap(RemoteVideoDurationFilter.init(rawValue:))
+        let videoOrientation = query["videoOrientation"].flatMap(RemoteVideoOrientationFilter.init(rawValue:))
+        guard query["videoDuration"] == nil || videoDuration != nil,
+              query["videoOrientation"] == nil || videoOrientation != nil else {
+            throw RemoteAPIError(code: .badRequest, message: "未知视频筛选条件")
+        }
         let limit = Int(query["limit"] ?? "60") ?? 60
         return RemoteAssetPageRequest(
             sourceIDs: sourceIDs,
@@ -2000,6 +2856,8 @@ actor RemoteHTTPServer {
             mediaTypes: (query["mediaTypes"] ?? "")
                 .split(separator: ",")
                 .map(String.init),
+            videoDuration: videoDuration,
+            videoOrientation: videoOrientation,
             tagPresence: RemoteAssetTagPresence(rawValue: query["tagPresence"] ?? "") ?? .any,
             favorite: RemoteAssetFavoriteFilter(rawValue: query["favorite"] ?? ""),
             worldMapSelection: try parseAssetWorldMapSelection(query: query),
@@ -2049,7 +2907,7 @@ actor RemoteHTTPServer {
             "worldMapLatitudeBucket",
         ]
         let supplied = keys.compactMap { query[$0] }
-        guard !supplied.isEmpty else { return nil }
+        guard !supplied.isEmpty || query["worldMapMediaScope"] != nil else { return nil }
         guard supplied.count == keys.count,
               let cellDegrees = Double(query["worldMapCellDegrees"] ?? ""),
               cellDegrees.isFinite,
@@ -2073,8 +2931,17 @@ actor RemoteHTTPServer {
             latitudeBucket: latitudeBucket,
             bounds: bounds,
             maximumAssets: Int(query["worldMapMaximumAssets"] ?? "")
-                ?? WorldMapCatalogSelectionQuery.defaultAssetLimit
+                ?? WorldMapCatalogSelectionQuery.defaultAssetLimit,
+            mediaScope: try parseWorldMapMediaScope(query["worldMapMediaScope"])
         )
+    }
+
+    private static func parseWorldMapMediaScope(_ raw: String?) throws -> RemoteWorldMapMediaScope? {
+        guard let raw else { return nil }
+        guard let scope = RemoteWorldMapMediaScope(rawValue: raw) else {
+            throw RemoteAPIError(code: .badRequest, message: "未知地图媒体范围")
+        }
+        return scope
     }
 
     private static func parseWorldMapBounds(
@@ -2352,14 +3219,15 @@ actor RemoteHTTPServer {
 }
 
 private enum RemoteRequestAuthentication {
-    case device(UUID)
+    case deviceBearer(UUID)
+    case deviceCookie(UUID)
     case legacyDebugToken
     case account(String)
     case unauthorized
 
     var isAuthorized: Bool {
         switch self {
-        case .device, .legacyDebugToken, .account:
+        case .deviceBearer, .deviceCookie, .legacyDebugToken, .account:
             true
         case .unauthorized:
             false
@@ -2367,8 +3235,10 @@ private enum RemoteRequestAuthentication {
     }
 
     var deviceID: UUID? {
-        guard case let .device(deviceID) = self else { return nil }
-        return deviceID
+        switch self {
+        case let .deviceBearer(deviceID), let .deviceCookie(deviceID): return deviceID
+        case .legacyDebugToken, .account, .unauthorized: return nil
+        }
     }
 
     var username: String? {
@@ -2378,7 +3248,7 @@ private enum RemoteRequestAuthentication {
 
     var authMode: String {
         switch self {
-        case .device:
+        case .deviceBearer, .deviceCookie:
             "pairedDevice"
         case .legacyDebugToken:
             "debug"
@@ -2391,8 +3261,10 @@ private enum RemoteRequestAuthentication {
 
     var requiresSameOriginMutationCheck: Bool {
         switch self {
-        case .device:
+        case .deviceCookie:
             true
+        case .deviceBearer:
+            false
         case .account:
             true
         case .legacyDebugToken, .unauthorized:

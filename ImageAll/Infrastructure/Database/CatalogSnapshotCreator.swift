@@ -124,6 +124,7 @@ struct CatalogSnapshotCreator: Sendable {
                 } catch {
                     throw Self.mapIntegritySeamError(error)
                 }
+                try CatalogDatabase.convergeToDeleteJournalOnQueue(queue)
                 do {
                     try dependencies.quickCheckFailureHook?(queue)
                 } catch {
@@ -135,7 +136,6 @@ struct CatalogSnapshotCreator: Sendable {
                     try CatalogSnapshotManifestValidator.validateMigrationPrefix(migrations)
                     return migrations
                 }
-                try CatalogDatabase.convergeToDeleteJournalOnQueue(queue, recheckQuickCheck: true)
             } catch let error as CatalogSnapshotError {
                 throw error
             } catch {

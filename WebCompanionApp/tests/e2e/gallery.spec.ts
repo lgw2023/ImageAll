@@ -158,6 +158,108 @@ test('workspace inspector retries a failed tag decision with the same operation 
   expect(submitted[0]?.operationID).toBe(submitted[1]?.operationID);
 });
 
+test('gallery replay keeps the newer batch tag undo ticket', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'Uses the inspector and grid together');
+  await installSyntheticAuthenticatedHost(page);
+  const newerUndo = '67ae59af-fec4-4dc3-a384-b39d26edc37a';
+  const commands: { operationID: string; assetIDs: string[]; action: string }[] = [];
+  await page.route('**/v1/tag-decisions/batch', (route) => {
+    const request = route.request().postDataJSON() as (typeof commands)[number];
+    commands.push(request);
+    if (commands.length === 1) {
+      return route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        json: { message: '标签回执未收到' },
+      });
+    }
+    const replayed = request.operationID === commands[0]?.operationID;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      json: {
+        operationID: request.operationID,
+        appliedAssetCount: request.assetIDs.length,
+        replayed,
+        undoID: replayed ? null : newerUndo,
+      },
+    });
+  });
+  await page.goto('gallery');
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '选择 IMG_0002.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '显示检视器' }).click();
+  const inspector = page.getByRole('complementary', { name: '检视器' });
+  await inspector.getByRole('button', { name: /^标签 风景，/ }).click();
+  const retry = inspector.getByRole('button', { name: '重试标签决定' });
+  await expect(retry).toBeEnabled();
+
+  await page
+    .getByRole('region', { name: '批量选择操作' })
+    .getByRole('button', { name: '拒绝', exact: true })
+    .click();
+  await expect(page.getByRole('button', { name: '撤销', exact: true })).toBeVisible();
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  expect(commands).toHaveLength(3);
+  expect(commands[2]).toEqual(commands[0]);
+  expect(commands[1]?.operationID).not.toBe(commands[0]?.operationID);
+
+  const undoButton = page.getByRole('button', { name: '撤销', exact: true });
+  await expect(undoButton).toBeVisible();
+  await expect(
+    inspector.getByText('Mac 已确认先前处理 2 项标签决定（未重复提交）。'),
+  ).toBeVisible();
+
+  const undo = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === '/v1/tag-decisions/undo',
+  );
+  await undoButton.click();
+  expect((await undo).postDataJSON()).toMatchObject({ undoID: newerUndo });
+});
+
+test('workspace inspector expires a failed tag action when the selection changes', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'Uses the inspector and grid together');
+  await installSyntheticAuthenticatedHost(page);
+  const submitted: { operationID: string; action: string; assetIDs: string[] }[] = [];
+  await page.route('**/v1/tag-decisions/batch', (route) => {
+    submitted.push(route.request().postDataJSON() as (typeof submitted)[number]);
+    return route.fulfill({
+      status: submitted.length === 1 ? 503 : 409,
+      contentType: 'application/json',
+      json: { message: submitted.length === 1 ? 'Mac 暂未确认标签写入' : 'Mac 拒绝这次标签操作' },
+    });
+  });
+  await page.goto('gallery');
+
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '选择 IMG_0002.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '显示检视器' }).click();
+  const inspector = page.getByRole('complementary', { name: '检视器' });
+  const landscape = inspector.getByRole('button', { name: /^标签 风景，/ });
+  await landscape.click();
+  await expect(inspector.getByText('Mac 暂未确认标签写入')).toBeVisible();
+  await expect(inspector.getByRole('button', { name: '重试标签决定' })).toBeVisible();
+
+  await page.getByRole('button', { name: '取消选择 IMG_0001.jpg', exact: true }).click();
+  await page.getByRole('button', { name: '选择 IMG_0003.jpg', exact: true }).click();
+  await expect(inspector.getByRole('button', { name: '重试标签决定' })).toHaveCount(0);
+  await expect(inspector.getByText('Mac 暂未确认标签写入')).toHaveCount(0);
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0]?.assetIDs).toEqual([assetIDs[0], assetIDs[1]]);
+
+  await expect(landscape).toBeEnabled();
+  await landscape.press('x');
+  await expect(inspector.getByText('Mac 拒绝这次标签操作')).toBeVisible();
+  await expect(inspector.getByRole('button', { name: '重试标签决定' })).toHaveCount(0);
+  expect(submitted).toHaveLength(2);
+  expect(submitted[1]?.assetIDs).toEqual([assetIDs[1], assetIDs[2]]);
+  expect(submitted[1]?.action).toBe('reject');
+  expect(submitted[1]?.operationID).not.toBe(submitted[0]?.operationID);
+});
+
 test('workspace inspector preserves selection and returns focus when its drawer closes', async ({
   page,
 }, testInfo) => {
@@ -237,6 +339,51 @@ test('workspace inspector exposes the frozen selection favorite and delete actio
   await inspector.getByRole('button', { name: '清除选择' }).click();
   await expect(page.getByText('已选择 2 项')).toBeHidden();
   await expect(inspector.getByRole('heading', { name: '工作区状态' })).toBeVisible();
+});
+
+test('gallery history invalidates an unsubmitted deletion before another selection', async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'chromium-desktop',
+    'Uses the desktop gallery and inspector together',
+  );
+  await installSyntheticAuthenticatedHost(page);
+  const removalRequests: string[][] = [];
+  await page.route('**/v1/library-slimming/removals', (route) => {
+    if (route.request().method() === 'POST') {
+      const { assetIDs } = route.request().postDataJSON() as { assetIDs: string[] };
+      removalRequests.push(assetIDs);
+    }
+    return route.fallback(); // The synthetic Host handles every request.
+  });
+  await page.goto('gallery');
+
+  const searchbox = page.getByRole('searchbox', { name: '搜索文件名或相对路径' });
+  await searchbox.fill('IMG_0001');
+  await searchbox.press('Enter');
+  await expect(page).toHaveURL(/\?q=IMG_0001/);
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg' }).click();
+  await page.getByRole('button', { name: '显示检视器' }).click();
+  const inspector = page.getByRole('complementary', { name: '检视器' });
+  const deleteTrigger = inspector.getByRole('button', { name: '删除所选 1 项' });
+  await deleteTrigger.click();
+  const confirmation = page.getByRole('alertdialog', { name: '删除 1 个所选项目？' });
+  await expect(confirmation).toBeVisible();
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/gallery$/);
+  await expect(confirmation).toBeHidden();
+  await page.getByRole('button', { name: '选择 IMG_0002.jpg' }).click();
+  await expect(page.getByText('已选择 1 项')).toBeVisible();
+  await expect(deleteTrigger).toBeVisible();
+  await expect(confirmation).toHaveCount(0);
+  expect(removalRequests).toEqual([]);
+
+  await deleteTrigger.click();
+  await confirmation.getByRole('button', { name: '提交给 Mac 确认删除' }).click();
+  await expect(confirmation).toBeHidden();
+  expect(removalRequests).toEqual([[assetIDs[1]]]);
 });
 
 test('single-photo inspector groups tags by the Host catalog order', async ({ page }, testInfo) => {
@@ -381,7 +528,9 @@ test('single-photo inspector tag body supports Mac click, right-click, and keybo
     }),
   );
   await page.route('**/v1/tag-decisions/batch', (route) => {
-    const body = route.request().postDataJSON() as (typeof actions)[number];
+    const body = route.request().postDataJSON() as (typeof actions)[number] & {
+      operationID: string;
+    };
     actions.push(body);
     decisions.set(
       body.tagID,
@@ -391,7 +540,7 @@ test('single-photo inspector tag body supports Mac click, right-click, and keybo
       status: 200,
       contentType: 'application/json',
       json: {
-        operationID: '2cba0aa1-e0c3-4421-bb0f-4f7edab5c3b0',
+        operationID: body.operationID,
         appliedAssetCount: 1,
         replayed: false,
         undoID: '9de47499-1ca0-4cc2-84bc-a881018e8b0c',
@@ -963,6 +1112,48 @@ test('gallery supports select-all, modifier selection, context menus, and explic
   await expect(page.getByText('已选择 2 项')).toBeVisible();
 });
 
+test('cancelled gallery box selection clears the drag without selecting or swallowing the next click', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'Tests mouse pointer capture');
+  await installSyntheticAuthenticatedHost(page);
+  await page.goto('gallery');
+  const first = page.getByRole('button', { name: '查看 IMG_0001.jpg' });
+  await page.getByRole('button', { name: '选择 IMG_0001.jpg', exact: true }).click();
+  await expect(page.getByText('已选择 1 项')).toBeVisible();
+  const boxToggle = page.getByRole('button', { name: '框选' });
+  await boxToggle.click();
+  const grid = page.getByRole('grid', { name: '照片网格' });
+  await grid.evaluate((element: HTMLElement) => {
+    window.addEventListener(
+      'pointerdown',
+      (event) => {
+        element.dataset.testPointerId = String(event.pointerId);
+      },
+      { capture: true, once: true },
+    );
+  });
+  const box = await first.boundingBox();
+  if (!box) throw new Error('first asset is not visible');
+  await page.mouse.move(box.x + 4, box.y + 4);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
+  const rectangle = grid.locator('.asset-selection-rectangle');
+  await expect(rectangle).toBeVisible();
+  await grid.evaluate((element: HTMLElement) => {
+    const pointerId = Number(element.dataset.testPointerId);
+    if (!Number.isInteger(pointerId)) throw new Error('captured pointer not observed');
+    element.dispatchEvent(new PointerEvent('pointercancel', { pointerId, bubbles: true }));
+  });
+  await expect(rectangle).toBeHidden();
+  await page.mouse.up();
+  await expect(page.getByText('已选择 1 项')).toBeVisible();
+
+  await boxToggle.click();
+  await first.click();
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+});
+
 test('viewer preloads adjacent items and supports keyboard navigation and image zoom', async ({
   page,
 }) => {
@@ -979,6 +1170,74 @@ test('viewer preloads adjacent items and supports keyboard navigation and image 
   await expect(page.getByRole('heading', { name: 'IMG_0002.jpg' })).toBeVisible();
   await page.keyboard.press('ArrowLeft');
   await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+});
+
+test('closing the viewer restores keyboard focus to the gallery heading when its opener disappears', async ({
+  page,
+}) => {
+  const host = await installSyntheticAuthenticatedHost(page);
+  let sourceUnavailable = false;
+  await page.route(/\/v1\/assets\?.*/, (route) =>
+    sourceUnavailable ? route.fulfill({ json: { items: [], nextCursor: null } }) : route.fallback(),
+  );
+
+  await page.goto('gallery');
+  await expect(page.getByText('已连接')).toBeVisible();
+  const opener = page.getByRole('button', { name: '查看 IMG_0001.jpg' });
+  const openerID = assetIDs[0];
+  if (!openerID) throw new Error('Synthetic gallery requires an opener');
+  const openerNode = page.locator(`[data-asset-focus="${openerID}"]`);
+  await expect(openerNode).toHaveCount(1);
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+
+  // Change the Host's gallery projection while keeping the open viewer's detail available.
+  sourceUnavailable = true;
+  host.sendEvent('assetsChanged');
+  await expect(openerNode).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toBeHidden();
+
+  const heading = page.getByRole('heading', { name: '全部照片', level: 2 });
+  await expect(heading).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('searchbox', { name: '搜索文件名或相对路径' })).toBeFocused();
+});
+
+test('viewer shortcuts leave tag editing and nested deletion confirmation in control', async ({
+  page,
+}) => {
+  await installSyntheticAuthenticatedHost(page);
+  await page.goto('gallery');
+  await page.getByRole('button', { name: '查看 IMG_0001.jpg' }).dblclick();
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+
+  const input = page.getByRole('textbox', { name: '为当前照片新建标签' });
+  await input.fill('AB');
+  await input.press('Home');
+  await input.press('ArrowRight');
+  await expect(input).toBeFocused();
+  expect(await input.evaluate((element: HTMLInputElement) => element.selectionStart)).toBe(1);
+  await page.keyboard.type('+-');
+  await expect(input).toHaveValue('A+-B');
+  await expect(page.getByText('100%', { exact: true })).toBeVisible();
+
+  const deleteButton = page.getByRole('button', { name: '删除当前照片' });
+  await deleteButton.click();
+  const confirmation = page.getByRole('alertdialog', { name: '删除 IMG_0001.jpg？' });
+  await expect(confirmation.getByRole('button', { name: '取消' })).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowLeft');
+  await expect(confirmation).toBeVisible();
+  await expect(page).toHaveURL(/\/assets\/[^/]+$/);
+
+  await page.keyboard.press('Escape');
+  await expect(confirmation).toBeHidden();
+  await expect(page.getByRole('heading', { name: 'IMG_0001.jpg' })).toBeVisible();
+  await expect(deleteButton).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('heading', { name: 'IMG_0002.jpg' })).toBeVisible();
 });
 
 test('viewer only downloads an iCloud preview after an explicit user request', async ({
@@ -1268,12 +1527,15 @@ test('viewer exposes all Host pending suggestions and applies a decision in plac
     }),
   );
   await page.route('**/v1/tag-decisions/batch', (route) => {
-    decisionBody = route.request().postDataJSON() as typeof decisionBody;
+    const body = route.request().postDataJSON() as NonNullable<typeof decisionBody> & {
+      operationID: string;
+    };
+    decisionBody = body;
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
       json: {
-        operationID: '2cba0aa1-e0c3-4421-bb0f-4f7edab5c3b0',
+        operationID: body.operationID,
         appliedAssetCount: 1,
         replayed: false,
         undoID: '9de47499-1ca0-4cc2-84bc-a881018e8b0c',
@@ -1351,12 +1613,15 @@ test('viewer runs Host local models for the current photo and decides personal r
     });
   });
   await page.route('**/v1/tag-decisions/batch', (route) => {
-    decisionBody = route.request().postDataJSON() as typeof decisionBody;
+    const body = route.request().postDataJSON() as NonNullable<typeof decisionBody> & {
+      operationID: string;
+    };
+    decisionBody = body;
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
       json: {
-        operationID: '2cba0aa1-e0c3-4421-bb0f-4f7edab5c3b0',
+        operationID: body.operationID,
         appliedAssetCount: 1,
         replayed: false,
         undoID: '9de47499-1ca0-4cc2-84bc-a881018e8b0c',

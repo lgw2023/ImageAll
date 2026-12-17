@@ -159,6 +159,8 @@ struct AppOwnedAssetPixelCachePurger: Sendable {
 struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
     let database: CatalogDatabase
     let mutationAccess: any FolderMutationAccessing
+    let originalVideoDigest: OriginalVideoDigestService?
+    let photosVideoOriginals: (any PhotosOriginalVideoContentPort)?
     let photosMutation: (any PhotosLibraryMutationPort)?
     let quarantineRootURL: URL
     let clock: any JobClock
@@ -175,6 +177,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         clock: any JobClock,
         jobQueue: (any JobQueue)? = nil,
         photosMutation: (any PhotosLibraryMutationPort)? = nil,
+        originalVideoDigest: OriginalVideoDigestService? = nil,
+        photosVideoOriginals: (any PhotosOriginalVideoContentPort)? = nil,
         pixelCachePurger: AppOwnedAssetPixelCachePurger? = nil,
         interactiveIOGate: InteractiveIOPriorityGate? = nil,
         quarantineIO: FolderQuarantineIO = FolderQuarantineIO(),
@@ -183,6 +187,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         self.database = database
         self.mutationAccess = mutationAccess
         self.photosMutation = photosMutation
+        self.originalVideoDigest = originalVideoDigest
+        self.photosVideoOriginals = photosVideoOriginals
         self.quarantineRootURL = quarantineRootURL
         self.clock = clock
         self.jobQueue = jobQueue
@@ -232,7 +238,9 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
             )
         }
 
-        let facts = try loadIdenticalCleanupFacts(assetIDs: assetIDs)
+        let facts = try loadIdenticalCleanupFacts(assetIDs: assetIDs).filter {
+            !isKnownMigrationProtected($0.proof)
+        }
         let factsByAssetID = Dictionary(
             facts.map { ($0.proof.assetID, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -271,6 +279,16 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         )
     }
 
+    private func isKnownMigrationProtected(_ proof: LibrarySlimmingIdenticalCleanupAssetProof) -> Bool {
+        guard proof.sourceKind == .file else { return false }
+        // Preview can still show inaccessible sources for the existing permission
+        // flow. A failed lookup never authorizes I/O: the final gate is throwing.
+        return (try? mutationAccess.withReadableSourceRoot(sourceID: proof.sourceID) { root in
+            try MigrationCleanupProtection.isProtected(database: database,
+                url: root.appendingPathComponent(proof.locatorIdentity))
+        }) ?? false
+    }
+
     private struct IdenticalCleanupFact {
         let candidate: LibrarySlimmingIdenticalCleanupCandidate
         let proof: LibrarySlimmingIdenticalCleanupAssetProof
@@ -299,8 +317,14 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                         COALESCE(a.relative_path, a.photos_local_identifier) AS locator_identity,
                         a.content_revision AS content_revision,
                         s.display_name AS source_display_name,
-                        sf.content_sha256 AS content_sha256,
-                        COALESCE(file_fingerprint.size_bytes, photos_original.byte_size)
+                        a.media_kind AS media_kind,
+                        a.file_name AS file_name,
+                        a.duration_ms AS duration_ms,
+                        COALESCE(original.descriptor_identity, photos_video.resource_identity) AS original_descriptor_identity,
+                        COALESCE(photos_video.has_adjustments, 0) AS has_video_adjustments,
+                        CASE WHEN a.media_kind = 'video' THEN COALESCE(original.sha256, photos_video.sha256)
+                             ELSE sf.content_sha256 END AS content_sha256,
+                        COALESCE(file_fingerprint.size_bytes, photos_video.size_bytes, photos_original.byte_size)
                             AS encoded_byte_count,
                         COALESCE(a.media_created_at_ms, a.media_modified_at_ms)
                             AS media_date_ms,
@@ -314,11 +338,27 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                              THEN 1 ELSE 0 END AS is_favorite_protected
                     FROM asset a
                     JOIN source s ON s.id = a.source_id
-                    JOIN asset_similarity_fingerprint sf
+                    LEFT JOIN asset_similarity_fingerprint sf
                       ON sf.asset_id = a.id
                      AND sf.content_revision = a.content_revision
                     LEFT JOIN file_fingerprint
                       ON file_fingerprint.asset_id = a.id
+                    LEFT JOIN asset_original_content_digest original
+                      ON original.asset_id = a.id
+                     AND original.content_revision = a.content_revision
+                     AND original.source_id = a.source_id
+                     AND original.relative_path = a.relative_path
+                     AND original.size_bytes = file_fingerprint.size_bytes
+                     AND original.modified_at_ns = file_fingerprint.modified_at_ns
+                     AND original.catalog_resource_id IS file_fingerprint.resource_id
+                     AND original.provenance = 'folder-original-sha256-v1'
+                    LEFT JOIN asset_photos_original_video_digest photos_video
+                      ON photos_video.asset_id = a.id
+                     AND photos_video.content_revision = a.content_revision
+                     AND photos_video.source_id = a.source_id
+                     AND photos_video.photos_local_identifier = a.photos_local_identifier
+                     AND photos_video.status = 'verified'
+                     AND photos_video.provenance = 'photokit-video-resource-sha256-v1'
                     LEFT JOIN photos_original_cache_entry photos_original
                       ON photos_original.asset_id = a.id
                      AND photos_original.content_revision = a.content_revision
@@ -329,14 +369,20 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                     WHERE a.id IN (\(placeholders))
                       AND a.locator_state = 'current'
                       AND a.availability = 'available'
-                      AND a.media_kind = 'image'
+                      AND a.media_kind IN ('image', 'video')
                       AND s.state = 'active'
                       AND (
                         (a.locator_kind = 'file' AND s.kind = 'folder')
                         OR (a.locator_kind = 'photos' AND s.kind = 'photos')
                       )
-                      AND sf.content_digest_origin = 'verifiedOriginalBytes'
-                      AND sf.content_sha256 IS NOT NULL
+                      AND (
+                        (a.media_kind = 'image'
+                         AND sf.content_digest_origin = 'verifiedOriginalBytes'
+                         AND sf.content_sha256 IS NOT NULL)
+                        OR (a.media_kind = 'video' AND (
+                            (a.locator_kind = 'file' AND original.sha256 IS NOT NULL)
+                            OR (a.locator_kind = 'photos' AND photos_video.sha256 IS NOT NULL)))
+                      )
                     """,
                     arguments: StatementArguments(chunk)
                 )
@@ -371,7 +417,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                                 sourceDisplayName: row["source_display_name"],
                                 encodedByteCount: row["encoded_byte_count"],
                                 mediaDateMs: row["media_date_ms"],
-                                isFavoriteProtected: (row["is_favorite_protected"] as Int) == 1
+                                isFavoriteProtected: (row["is_favorite_protected"] as Int) == 1,
+                                isEditProtected: (row["has_video_adjustments"] as Int) == 1
                             ),
                             proof: LibrarySlimmingIdenticalCleanupAssetProof(
                                 assetID: assetID,
@@ -380,6 +427,12 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                                 locatorIdentity: locatorIdentity,
                                 contentRevision: row["content_revision"],
                                 verifiedOriginalSHA256: sha256,
+                                mediaKind: MediaKind(rawValue: row["media_kind"]) ?? .image,
+                                originalDescriptorIdentity: row["original_descriptor_identity"],
+                                hasOriginalVideoAdjustments: (row["has_video_adjustments"] as Int) == 1,
+                                fileName: row["file_name"],
+                                sourceDisplayName: row["source_display_name"],
+                                durationMs: row["duration_ms"],
                                 encodedByteCount: row["encoded_byte_count"],
                                 mediaDateMs: row["media_date_ms"],
                                 perceptualAlgoVersion: row["perceptual_algo_version"],
@@ -402,9 +455,12 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         kind: SlimmingClusterKind,
         facts: [IdenticalCleanupFact]
     ) -> Bool {
+        let proofs = facts.map(\.proof)
+        guard Set(proofs.map(\.mediaKind)).count == 1 else { return false }
         switch kind {
         case .byteIdentical:
-            return Set(facts.map(\.proof.verifiedOriginalSHA256)).count == 1
+            return Set(proofs.map(\.verifiedOriginalSHA256)).count == 1
+                && (proofs.first?.mediaKind != .video || Set(proofs.compactMap(\.encodedByteCount)).count == 1)
         case .perceptualDuplicate:
             return isVerifiedPerfectVisualMatch(facts.map(\.proof))
         case .nearDuplicateScene:
@@ -415,7 +471,7 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
     private func isVerifiedPerfectVisualMatch(
         _ proofs: [LibrarySlimmingIdenticalCleanupAssetProof]
     ) -> Bool {
-        guard proofs.count >= 2 else { return false }
+        guard proofs.count >= 2, proofs.allSatisfy({ $0.mediaKind == .image }) else { return false }
         let hashes = proofs.compactMap(\.perceptualHash)
         guard hashes.count == proofs.count,
               Set(hashes).count == 1,
@@ -659,7 +715,9 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
     private func moveAssetsToRecycleWithInteractivePriority(
         assetIDs: [UUID],
         reporter: RecycleMoveProgressReporter,
-        mode: LibrarySlimmingRemovalMode
+        mode: LibrarySlimmingRemovalMode,
+        beforeAssetMutation: ((UUID) throws -> Void)? = nil,
+        beforePhotosMutation: (([UUID]) throws -> Void)? = nil
     ) throws -> LibrarySlimmingRecycleMoveOutcome {
         var outcome = LibrarySlimmingRecycleMoveOutcome(
             recycledEntryIDs: [],
@@ -680,6 +738,7 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         for assetID in assetIDs {
             var reachedTerminalOutcome = true
             do {
+                try beforeAssetMutation?(assetID)
                 let asset = try loadAssetForRecycle(assetID: assetID)
                 guard asset.availability == AssetAvailability.available.rawValue else {
                     throw asset.availability == AssetAvailability.recycled.rawValue
@@ -744,6 +803,7 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
             var reachedTerminalOutcome = true
             do {
                 reporter.report(.photosSystemMutation)
+                try beforePhotosMutation?(photosAssetIDs)
                 outcome.recycledEntryIDs.append(
                     contentsOf: try recyclePhotosAssets(photosAssets)
                 )
@@ -786,10 +846,7 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         if let blocked = preflightIdenticalCleanupMutationAuthorization(plan) {
             return blocked
         }
-        return try moveAssetsToRecycle(
-            assetIDs: plan.assetIDsToRecycle,
-            onProgress: onProgress
-        )
+        return try executeIdenticalCleanup(plan: plan, mode: .recoverableRecycle, onProgress: onProgress)
     }
 
     func deleteIdenticalCleanupAssetsImmediately(
@@ -800,10 +857,107 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         if let blocked = preflightIdenticalCleanupMutationAuthorization(plan) {
             return blocked
         }
-        return try deleteAssetsImmediately(
-            assetIDs: plan.assetIDsToRecycle,
-            onProgress: onProgress
-        )
+        return try executeIdenticalCleanup(plan: plan, mode: .releaseSourceSpace, onProgress: onProgress)
+    }
+
+    private func executeIdenticalCleanup(
+        plan: LibrarySlimmingIdenticalCleanupPlan,
+        mode: LibrarySlimmingRemovalMode,
+        onProgress: @escaping LibrarySlimmingRecycleMoveProgressHandler
+    ) throws -> LibrarySlimmingRecycleMoveOutcome {
+        let reporter = RecycleMoveProgressReporter(
+            totalAssetCount: plan.assetIDsToRecycle.count,
+            totalFileBytes: mode == .recoverableRecycle
+                ? ((try? estimatedTotalFileBytes(assetIDs: plan.assetIDsToRecycle)) ?? 0) : 0,
+            handler: onProgress)
+        let operation = {
+            // Recheck after any wait for background I/O and before any mutation.
+            try validateIdenticalCleanupProofs(plan)
+            reporter.report(.verifyingSource)
+            try validateVideoCleanupEvidence(plan.assetProofs)
+            try validateIdenticalCleanupProofs(plan)
+            return try moveAssetsToRecycleWithInteractivePriority(
+                assetIDs: plan.assetIDsToRecycle, reporter: reporter, mode: mode,
+                beforeAssetMutation: { assetID in
+                    guard let decision = plan.decisions.first(where: {
+                        $0.assetIDsToRecycle.contains(assetID)
+                    }) else { throw LibrarySlimmingRecycleError.cleanupPlanChanged }
+                    let ids = Set(decision.retainedAssetIDs + [assetID])
+                    let proofs = plan.assetProofs.filter { ids.contains($0.assetID) }
+                    guard !proofs.contains(where: { isKnownMigrationProtected($0) }) else {
+                        throw LibrarySlimmingRecycleError.cleanupPlanChanged
+                    }
+                    guard proofs.contains(where: { $0.mediaKind == .video }) else { return }
+                    do {
+                        try validateCurrentCleanupSubset(proofs, deletionIDs: [assetID])
+                        // Photos are re-read together immediately before their system batch.
+                        if proofs.first(where: { $0.assetID == assetID })?.sourceKind == .file {
+                            try validateVideoCleanupEvidence(proofs)
+                            try validateCurrentCleanupSubset(proofs, deletionIDs: [assetID])
+                        }
+                    } catch {
+                        throw LibrarySlimmingRecycleError.sourceChanged
+                    }
+                }, beforePhotosMutation: { assetIDs in
+                    let deletionIDs = Set(assetIDs)
+                    let relevant = plan.decisions.filter { !Set($0.assetIDsToRecycle).isDisjoint(with: deletionIDs) }
+                    let ids = deletionIDs.union(relevant.flatMap(\.retainedAssetIDs))
+                    let proofs = plan.assetProofs.filter { ids.contains($0.assetID) }
+                    do {
+                        try validateCurrentCleanupSubset(proofs, deletionIDs: deletionIDs)
+                        reporter.report(.verifyingSource)
+                        try validateVideoCleanupEvidence(proofs)
+                        try validateCurrentCleanupSubset(proofs, deletionIDs: deletionIDs)
+                    } catch { throw LibrarySlimmingRecycleError.sourceChanged }
+                })
+        }
+        if let interactiveIOGate {
+            return try interactiveIOGate.withInteractiveWork(
+                onWaitingForBackground: { reporter.report(.waitingForBackgroundIO) },
+                onReady: { reporter.report(.preparing) }, operation)
+        }
+        reporter.report(.preparing)
+        return try operation()
+    }
+
+    private func validateCurrentCleanupSubset(_ proofs: [LibrarySlimmingIdenticalCleanupAssetProof],
+        deletionIDs: Set<UUID>) throws {
+        let current = try loadIdenticalCleanupFacts(assetIDs: proofs.map(\.assetID))
+        guard !current.contains(where: { isKnownMigrationProtected($0.proof) }) else {
+            throw LibrarySlimmingRecycleError.cleanupPlanChanged
+        }
+        guard current.count == proofs.count, current.allSatisfy({ fact in
+            proofs.contains(fact.proof) && (!deletionIDs.contains(fact.proof.assetID) || !fact.candidate.isProtected)
+        }) else { throw LibrarySlimmingRecycleError.cleanupPlanChanged }
+    }
+
+    private func validateVideoCleanupEvidence(_ proofs: [LibrarySlimmingIdenticalCleanupAssetProof]) throws {
+        for proof in proofs where proof.mediaKind == .video {
+            guard let identity = proof.originalDescriptorIdentity else {
+                throw LibrarySlimmingRecycleError.cleanupPlanChanged
+            }
+            do {
+                switch proof.sourceKind {
+                case .file:
+                    guard let originalVideoDigest else { throw LibrarySlimmingRecycleError.cleanupPlanChanged }
+                    try originalVideoDigest.validateFolderVideoEvidence(
+                        assetID: proof.assetID, contentRevision: proof.contentRevision,
+                        sha256: proof.verifiedOriginalSHA256, descriptorIdentity: identity)
+                case .photos:
+                    guard let photosVideoOriginals else { throw LibrarySlimmingRecycleError.cleanupPlanChanged }
+                    let current = try photosVideoOriginals.requestLocalOriginalVideoDigest(
+                        localIdentifier: proof.locatorIdentity, checkCancellation: {}, onByteProgress: { _, _ in })
+                    guard current.sha256 == proof.verifiedOriginalSHA256,
+                          current.byteCount == proof.encodedByteCount,
+                          current.resourceIdentity == identity,
+                          current.hasAdjustments == proof.hasOriginalVideoAdjustments else {
+                        throw LibrarySlimmingRecycleError.cleanupPlanChanged
+                    }
+                }
+            } catch {
+                throw LibrarySlimmingRecycleError.cleanupPlanChanged
+            }
+        }
     }
 
     private func preflightIdenticalCleanupMutationAuthorization(
@@ -886,6 +1040,17 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
             throw LibrarySlimmingRecycleError.cleanupPlanChanged
         }
         let current = try loadIdenticalCleanupFacts(assetIDs: Array(plannedAssetIDs))
+        guard !current.contains(where: { isKnownMigrationProtected($0.proof) }) else {
+            throw LibrarySlimmingRecycleError.cleanupPlanChanged
+        }
+        // Favorites can change after preview without changing content identity.
+        // Abort the entire plan before any file or PhotoKit mutation.
+        let deletionIDs = Set(plan.assetIDsToRecycle)
+        guard !current.contains(where: {
+            deletionIDs.contains($0.candidate.assetID) && $0.candidate.isProtected
+        }) else {
+            throw LibrarySlimmingRecycleError.cleanupPlanChanged
+        }
         let currentProofs = Dictionary(
             current.map { ($0.proof.assetID, $0.proof) },
             uniquingKeysWith: { first, _ in first }
@@ -921,9 +1086,11 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         _ decision: LibrarySlimmingIdenticalCleanupDecision,
         proofs: [LibrarySlimmingIdenticalCleanupAssetProof]
     ) -> Bool {
+        guard Set(proofs.map(\.mediaKind)).count == 1 else { return false }
         switch decision.matchKind {
         case .byteIdentical:
             return Set(proofs.map(\.verifiedOriginalSHA256)).count == 1
+                && (proofs.first?.mediaKind != .video || Set(proofs.compactMap(\.encodedByteCount)).count == 1)
         case .perceptualDuplicate:
             return isVerifiedPerfectVisualMatch(proofs)
         case .nearDuplicateScene:
@@ -1453,6 +1620,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         let assetID: UUID
         let sourceID: UUID
         let locatorKind: String
+        let contentRevision: Int
+        let mediaKind: String
         let relativePath: String?
         let photosLocalIdentifier: String?
         let fileName: String?
@@ -1461,6 +1630,7 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
         let modifiedAtNs: Int64?
         let resourceID: Data?
         let sha256: Data?
+        let requiresDigestVerification: Bool
     }
 
     private struct EntrySnapshot {
@@ -1504,7 +1674,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
             sizeBytes: sizeBytes,
             modifiedAtNs: modifiedAtNs,
             resourceID: asset.resourceID,
-            sha256: asset.sha256
+            sha256: asset.sha256,
+            requiresDigestVerification: asset.requiresDigestVerification
         )
 
         try database.pool.write { db in
@@ -1559,14 +1730,20 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                     existingBytesCopied(copiedBytes)
                     reporter.recordCopiedBytes(copiedBytes)
                 }
-                try instrumentedIO.moveIntoQuarantine(
-                    sourceRootURL: sourceRoot,
-                    sourceRelativePath: relativePath,
-                    quarantineRootURL: quarantineRootURL,
-                    quarantineRelativePath: quarantineRelative,
-                    expectedIdentity: expectedIdentity
-                )
+                try MigrationCleanupProtection.withUnprotectedFile(database: database,
+                    url: sourceRoot.appendingPathComponent(relativePath)) {
+                    try instrumentedIO.moveIntoQuarantine(
+                        sourceRootURL: sourceRoot,
+                        sourceRelativePath: relativePath,
+                        quarantineRootURL: quarantineRootURL,
+                        quarantineRelativePath: quarantineRelative,
+                        expectedIdentity: expectedIdentity
+                    )
+                }
             }
+        } catch MigrationCleanupProtection.ProtectionError.protectedLocation {
+            try markFailed(entryID: entryID, code: RecycleFailureCode.migrationProtected)
+            throw MigrationCleanupProtection.ProtectionError.protectedLocation
         } catch LibrarySlimmingRecycleError.mutationAuthorizationRequired {
             try markFailed(
                 entryID: entryID,
@@ -1640,7 +1817,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
             sizeBytes: sizeBytes,
             modifiedAtNs: modifiedAtNs,
             resourceID: asset.resourceID,
-            sha256: asset.sha256
+            sha256: asset.sha256,
+            requiresDigestVerification: asset.requiresDigestVerification
         )
 
         try database.pool.write { db in
@@ -1690,12 +1868,18 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                 instrumentedIO.onPhaseCompleted = { phase, elapsedMs in
                     existingCompleted(phase, elapsedMs)
                 }
-                try instrumentedIO.deleteSourceImmediately(
-                    sourceRootURL: sourceRoot,
-                    sourceRelativePath: relativePath,
-                    expectedIdentity: expectedIdentity
-                )
+                try MigrationCleanupProtection.withUnprotectedFile(database: database,
+                    url: sourceRoot.appendingPathComponent(relativePath)) {
+                    try instrumentedIO.deleteSourceImmediately(
+                        sourceRootURL: sourceRoot,
+                        sourceRelativePath: relativePath,
+                        expectedIdentity: expectedIdentity
+                    )
+                }
             }
+        } catch MigrationCleanupProtection.ProtectionError.protectedLocation {
+            try markFailed(entryID: entryID, code: RecycleFailureCode.migrationProtected)
+            throw MigrationCleanupProtection.ProtectionError.protectedLocation
         } catch LibrarySlimmingRecycleError.mutationAuthorizationRequired {
             try markFailed(
                 entryID: entryID,
@@ -1867,6 +2051,9 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                     JOIN source ON source.id = asset.source_id
                     WHERE asset.id = ?
                       AND asset.source_id = ?
+                      AND asset.content_revision = ?
+                      AND asset.media_kind = ?
+                      AND asset.photos_local_identifier = ?
                       AND asset.locator_state = 'current'
                       AND asset.availability = 'available'
                       AND source.kind = 'photos'
@@ -1882,6 +2069,9 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                         now,
                         pending.asset.assetID.uuidString.lowercased(),
                         pending.asset.sourceID.uuidString.lowercased(),
+                        pending.asset.contentRevision,
+                        pending.asset.mediaKind,
+                        pending.localIdentifier,
                     ]
                 )
                 guard db.changesCount == 1 else {
@@ -1998,7 +2188,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
             sizeBytes: sizeBytes,
             modifiedAtNs: modifiedAtNs,
             resourceID: nil,
-            sha256: asset.sha256
+            sha256: asset.sha256,
+            requiresDigestVerification: asset.requiresDigestVerification
         )
         try transitionEntry(
             entryID: snapshot.id,
@@ -2688,11 +2879,11 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                 db,
                 sql: """
                 SELECT
-                    a.id, a.source_id, a.locator_kind, a.relative_path,
+                    a.id, a.source_id, a.locator_kind, a.relative_path, a.content_revision, a.media_kind,
                     a.photos_local_identifier, a.file_name, a.availability,
                     f.size_bytes, f.modified_at_ns, f.resource_id,
                     CASE a.media_kind
-                        WHEN 'video' THEN f.sha256
+                        WHEN 'video' THEN CASE WHEN evidence.asset_id IS NOT NULL THEN original.sha256 ELSE f.sha256 END
                         ELSE COALESCE(
                             f.sha256,
                             CASE
@@ -2700,9 +2891,17 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                                 THEN sf.content_sha256
                             END
                         )
-                    END AS sha256
+                    END AS sha256,
+                    CASE WHEN a.media_kind = 'video' AND evidence.asset_id IS NOT NULL THEN 1 ELSE 0 END AS requires_digest
                 FROM asset a
                 LEFT JOIN file_fingerprint f ON f.asset_id = a.id
+                LEFT JOIN asset_original_content_digest evidence ON evidence.asset_id = a.id
+                LEFT JOIN asset_original_content_digest original
+                    ON original.asset_id = a.id AND original.content_revision = a.content_revision
+                   AND original.source_id = a.source_id AND original.relative_path = a.relative_path
+                   AND original.size_bytes = f.size_bytes AND original.modified_at_ns = f.modified_at_ns
+                   AND original.catalog_resource_id IS f.resource_id
+                   AND original.provenance = 'folder-original-sha256-v1'
                 LEFT JOIN asset_similarity_fingerprint sf
                     ON sf.asset_id = a.id
                    AND sf.content_revision = a.content_revision
@@ -2719,6 +2918,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                 assetID: id,
                 sourceID: sourceID,
                 locatorKind: row["locator_kind"],
+                contentRevision: row["content_revision"],
+                mediaKind: row["media_kind"],
                 relativePath: row["relative_path"],
                 photosLocalIdentifier: row["photos_local_identifier"],
                 fileName: row["file_name"],
@@ -2726,7 +2927,8 @@ struct LibrarySlimmingRecycleService: LibrarySlimmingRecyclePort {
                 sizeBytes: row["size_bytes"],
                 modifiedAtNs: row["modified_at_ns"],
                 resourceID: row["resource_id"],
-                sha256: row["sha256"]
+                sha256: row["sha256"],
+                requiresDigestVerification: (row["requires_digest"] as Int) == 1
             )
         }
     }

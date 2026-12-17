@@ -214,3 +214,31 @@ build 通过。测试和 fixture 不含图片、模型权重或本机路径，�
 - SigLIP2 固定 revision：
   `https://huggingface.co/google/siglip2-base-patch32-256/tree/94dffa8cb1179de3e03f091dbc3917e5d5a9ae84`
 - Places365 论文：`https://arxiv.org/abs/1610.02055`
+
+## 2026-11-30 首包候选复核
+
+首包拟使用已有概念「户外」和「水域」，面向出游与水边照片的人工审核。首选 TinyCLIP 的 224 像素视觉编码器加冻结的 365 类文本向量；后者需要在查看留出集前固定提示词、类序和映射。两项概念分别适用 §4.2 的支持数和精度门槛。当前停在公开评测数据门。
+
+| 候选 | 固定来源与证据 | 本轮处置 |
+|---|---|---|
+| TinyCLIP ViT-8M/16 Text-3M，YFCC15M | [权重和作者模型卡 a2a8c6ea](https://huggingface.co/wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M/tree/a2a8c6eaa2549ad66eb7c31b85022bf58273a26c)，[上游许可全文](https://github.com/microsoft/Cream/blob/4a13c4091e78f9abd2160e7e01c02e48c1cf8fb9/TinyCLIP/LICENSE) | 模型卡标 MIT，分发时随附版权与许可。已取得并复核 safetensors 原始 93,812,468 字节及 SHA-256。该文件包含图文双塔；视觉塔加类向量的编译体积仍待测。verifier 返回 research，原因 dataset_unverified。 |
+| Apple MobileCLIP-S0 | [权重版本 71aa3e13 及许可证](https://huggingface.co/apple/MobileCLIP-S0/blob/71aa3e13dda93115871afbd017336535ba29886c/LICENSE) | Apple 的模型研究许可限定非商业科学研究，明确排除产品开发，衍生模型同样受限。使用这一版需要权利人另授产品用途。仅核对元数据和条款。 |
+| timm MobileNetV3 Small 100 LAMB | [权重版本 76b303ec](https://huggingface.co/timm/mobilenetv3_small_100.lamb_in1k/tree/76b303ec28c466e9df37f4745dfb7aef20ab87ae) | 模型卡标 Apache-2.0，safetensors 为 10,241,912 字节，现有分类头输出 1,000 个 ImageNet 类。需要另有许可可核验的场景训练集、365 类新分类头及独立留出集。 |
+
+[Places365-Standard](https://places2.csail.mit.edu/download.html) 有对应的场景真值，但官方将旧版获取限定为研究申请，现有证据没有覆盖本产品评测的授权。[Open Images V7](https://storage.googleapis.com/openimages/web/download_v7.html) 的人工标签采用另一套词表。对照公开类名文件（SHA-256 为 `84a4373a0efb7fd6d93fe19b0e7ceb6c1b855c233d13b9b78a9a33655c9fdce3`），把斜线与下划线转为空格并忽略大小写，仅 130/365 个场景名直接匹配。其余 235 项需要独立审核对应关系和图像级真值；词名匹配本身也不能证明场景类别。[数据发布方](https://storage.googleapis.com/openimages/web/factsfigures.html) 对标注给出 CC BY 4.0，图像列作 CC BY 2.0 并要求使用者逐张核实授权。
+
+解除数据门需要一份可用于产品评测的冻结场景数据，含 365 类真值、每图唯一 ID、内容与许可摘要、来源与署名、预先分开的校准和留出集，并为两个拟启用概念各保留至少 25 个支持样本。此次没有取得满足这些条件的数据，权重只做文件摘要校验。未测量的质量、校准、转换一致性、实际包体积、冷加载和资源指标均保持未测。Mac 的精确能力校验仍使用原有获准身份，未安装候选或写入审核决定。
+
+从仓库根目录可复核本次准入判断。预期退出码为 2。
+
+```sh
+PYTHONPATH=ModelBackend/src python3 -c 'from imageall_model_backend.standard_admission_cli import main; raise SystemExit(main())' --report ModelBackend/fixtures/standard-admission/tinyclip-yfcc15m-research-v1.json
+```
+
+### 自建公开场景评测集和 TinyCLIP commons-v1 准入
+
+本轮采用 Wikimedia Commons 上许可明确的照片。每张入选照片留存作者、署名、许可原文摘要、文件页 revision、原文件标识、实测图像 SHA-256 及画面审核理由。转载照片另存原始授权证据。检索词只用于发现候选，审核以画面和可核对的来源说明确定场景。数据和逐图记录保存在仓库外。照片由同一审核方逐张判定，场景分层样本反映本评测集，不能估计日常图库的场景分布。
+
+在运行模型前冻结提示词、类序、映射、分组和阈值选择规则。749 张入选照片中，校准集 266 张，留出集 483 张、365 类。按稳定 Commons ID 分配，剔除重复照片，64 位感知哈希距离不大于 10 的留存照片对为零。公开清单摘要为 `9f347e31a2937725c8e6f15914f4ece2ff7ea863f1b8ec643224a3078a7d79e7`。设备上复验使用研究目录的 freeze_commons_scenes.py，参数为本轮逐图审核目录和冻结输出目录。
+
+首包采用「户外」和「水域」直接建议。校准集选择阈值后封存，留出集 micro precision 82.53%，至少收到一条建议的照片占 76.19%。两个概念的留出支持数分别为 305 和 78。编译后的视觉塔在目标 Mac 的 CPU_ONLY 和 ALL 下均通过 491 项一致性核对和 1,000 次顺序推理。离线 verifier 对 tinyclip-yfcc15m-commons-v1.json 返回 approvedSuggestedOnly。模型只生成审核建议，人工决定沿用原有事务。完整输入摘要和逐项数值见该报告。

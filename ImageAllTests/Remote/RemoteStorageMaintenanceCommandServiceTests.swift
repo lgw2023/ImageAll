@@ -115,10 +115,13 @@ final class RemoteStorageMaintenanceCommandServiceTests: XCTestCase {
                ![.awaitingMac, .running].contains(request.phase) {
                 return request
             }
-            await Task.yield()
+            try await Task.sleep(for: .milliseconds(10))
         }
         let finalSnapshot = try await service.snapshot()
-        return try XCTUnwrap(finalSnapshot.requests.first(where: { $0.id == id }))
+        return try XCTUnwrap(
+            finalSnapshot.requests.first { $0.id == id && $0.phase != .awaitingMac && $0.phase != .running },
+            "Storage maintenance request did not reach a terminal phase"
+        )
     }
 }
 

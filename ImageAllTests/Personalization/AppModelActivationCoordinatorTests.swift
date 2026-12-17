@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import ImageAll
@@ -294,7 +295,7 @@ final class AppModelActivationCoordinatorTests: XCTestCase {
     }
 
     @MainActor
-    func testSettingsShowsReferenceWithoutApplyingUntilUserConfirms() {
+    func testSettingsShowsReferenceWithoutApplyingUntilUserConfirms() async {
         let tagID = UUID()
         let thresholds = FakeSuggestionThresholdPort(
             rows: [
@@ -324,7 +325,16 @@ final class AppModelActivationCoordinatorTests: XCTestCase {
             )
         )
 
+        let loaded = expectation(description: "Background references loaded")
+        let subscription = model.$suggestionReferences.first(where: { !$0.isEmpty }).sink { _ in loaded.fulfill() }
         model.attachSuggestionThresholds(thresholds)
+        XCTAssertTrue(model.suggestionOverrides.isEmpty)
+        model.refreshSuggestionThresholds()
+        XCTAssertTrue(model.suggestionOverrides.isEmpty)
+
+        model.openSuggestionOverrides()
+        await fulfillment(of: [loaded], timeout: 2)
+        subscription.cancel()
 
         XCTAssertEqual(model.suggestionOverrides.first?.tagID, tagID)
         XCTAssertEqual(
@@ -337,6 +347,11 @@ final class AppModelActivationCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(thresholds.overrideValue(tagID: tagID, method: .featureKnn), 0.42)
         XCTAssertEqual(model.suggestionOverrides.first?.overrides[.featureKnn], 0.42)
+
+        model.closeSuggestionOverrides()
+        model.refreshSuggestionThresholds()
+        XCTAssertTrue(model.suggestionOverrides.isEmpty)
+        XCTAssertTrue(model.suggestionReferences.isEmpty)
     }
 
     @MainActor

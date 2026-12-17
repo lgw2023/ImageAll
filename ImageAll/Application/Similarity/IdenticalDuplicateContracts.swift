@@ -74,9 +74,19 @@ protocol FingerprintCompletionPort: Sendable {
     /// requested scope need durable original storage but no write location is configured.
     func validatePrerequisites(assetIDs: [UUID]) throws
 
+    /// Returns assets whose current catalog evidence already satisfies ordinary fingerprint completion.
+    func completedAssetIDs(in assetIDs: [UUID]) throws -> Set<UUID>
+
     /// Completes durable content + perceptual verification for one folder or
     /// Photos asset. Missing Photos originals require a user-configured durable root.
     func completeAsset(assetID: UUID) throws -> AssetContentFingerprint
+
+    /// User-initiated analysis may read original video bytes; background poster work must not.
+    func completeExplicitAnalysisAsset(assetID: UUID, checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void) throws
+
+    func completeExplicitAnalysisAsset(assetID: UUID, includePhotosOriginals: Bool,
+        checkCancellation: () throws -> Void, onByteProgress: (Int64, Int64) -> Void) throws
 
     /// Backward-compatible folder-only entry point.
     func completeFolderAsset(assetID: UUID) throws -> AssetContentFingerprint
@@ -90,6 +100,21 @@ protocol FingerprintCompletionPort: Sendable {
 
 extension FingerprintCompletionPort {
     func validatePrerequisites(assetIDs _: [UUID]) throws {}
+
+    func completedAssetIDs(in _: [UUID]) throws -> Set<UUID> { [] }
+
+    func completeExplicitAnalysisAsset(assetID: UUID, includePhotosOriginals: Bool,
+        checkCancellation: () throws -> Void, onByteProgress: (Int64, Int64) -> Void) throws {
+        try completeExplicitAnalysisAsset(assetID: assetID,
+            checkCancellation: checkCancellation, onByteProgress: onByteProgress)
+    }
+
+
+    func completeExplicitAnalysisAsset(assetID: UUID, checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void) throws {
+        try checkCancellation()
+        _ = try completeAsset(assetID: assetID)
+    }
 }
 
 protocol IdenticalDuplicateScanPort: Sendable {

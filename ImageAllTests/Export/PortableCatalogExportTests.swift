@@ -146,6 +146,10 @@ final class PortableCatalogExportTests: XCTestCase {
         try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: true)
         let database = try CatalogDatabase.open(at: databaseURL)
         try insertPortableFacts(into: database)
+        let longSourceName = String(repeating: "相机\n", count: 20_000)
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = ? WHERE kind = 'photos'", arguments: [longSourceName])
+        }
 
         let result = try PortableCatalogExporter(database: database).export(
             PortableCatalogExportRequest(
@@ -205,6 +209,7 @@ final class PortableCatalogExportTests: XCTestCase {
             "00000000-0000-0000-0000-000000000001",
             "00000000-0000-0000-0000-000000000002",
         ])
+        XCTAssertEqual(sources[1]["display_name"] as? String, longSourceName)
         let assets = try jsonLines(at: result.bundleURL.appendingPathComponent("assets.jsonl"))
         XCTAssertTrue(assets[0]["photos_local_identifier"] is NSNull)
         XCTAssertTrue(assets[1]["relative_path"] is NSNull)
@@ -231,6 +236,32 @@ final class PortableCatalogExportTests: XCTestCase {
         ] {
             XCTAssertFalse(exportedText.contains(excludedSecret), excludedSecret)
         }
+    }
+
+    func testExportsLegacyScalarValuesWithTheOriginalConversions() throws {
+        let databaseURL = try makeTempDatabaseURL()
+        let exportParent = databaseURL.deletingLastPathComponent().appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: true)
+        let database = try CatalogDatabase.open(at: databaseURL)
+        try insertPortableFacts(into: database)
+        try database.pool.write { db in
+            try db.execute(sql: """
+                UPDATE source SET display_name = CAST(X'616C62756D0068696464656E' AS TEXT) WHERE kind = 'folder';
+                UPDATE asset SET file_modified_at_ms = 9223372036854775807 WHERE locator_kind = 'file';
+                UPDATE asset SET photos_local_identifier = CAST(X'61FF62' AS TEXT) WHERE locator_kind = 'photos';
+                """)
+        }
+
+        let result = try PortableCatalogExporter(database: database).export(
+            .init(parentDirectoryURL: exportParent, bundleName: "ImageAll-Export-Legacy-Scalars",
+                createdAtMs: 1, appVersion: "test")
+        )
+
+        let sources = try jsonLines(at: result.bundleURL.appendingPathComponent("sources.jsonl"))
+        XCTAssertEqual(sources[0]["display_name"] as? String, "album")
+        let assets = try jsonLines(at: result.bundleURL.appendingPathComponent("assets.jsonl"))
+        XCTAssertEqual(assets[0]["file_modified_at_ms"] as? Int64, Int64.max)
+        XCTAssertEqual(assets[1]["photos_local_identifier"] as? String, "a\u{fffd}b")
     }
 
     func testScaleExportConfigurationAcceptsOnlySupportedCounts() throws {
@@ -343,6 +374,10 @@ final class PortableCatalogExportTests: XCTestCase {
         XCTAssertLessThan(elapsed, threshold)
 
         let byteCount = manifest.files.reduce(Int64(0)) { $0 + $1.byteCount }
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_PORTABLE_EXPORT"] == "1" {
+            let digests = manifest.files.map { "\($0.filename)=\($0.sha256)" }.joined(separator: " ")
+            print("portable_export assets=\(assetCount) elapsed=\(elapsed) bytes=\(byteCount) \(digests)")
+        }
         let attachment = XCTAttachment(
             string: "assets=\(assetCount) export_seconds=\(elapsed) export_bytes=\(byteCount)"
         )
@@ -416,6 +451,39 @@ final class PortableCatalogExportTests: XCTestCase {
             XCTAssertEqual(error as? PortableCatalogExportError, .writeFailed)
         }
 
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: exportParent.path), [])
+    }
+
+    func testRejectsAValidJSONLineChangedAfterWriting() throws {
+        struct ChangeWrittenFile: PortableExportFaultInjecting {
+            let exportParent: URL
+
+            func beforeWritingFile(filename: String) throws {
+                guard filename == "decisions.jsonl" else { return }
+                let directories = try FileManager.default.contentsOfDirectory(at: exportParent, includingPropertiesForKeys: nil)
+                let directory = try XCTUnwrap(directories.first)
+                let file = directory.appendingPathComponent("assets.jsonl")
+                var bytes = try Data(contentsOf: file)
+                let range = try XCTUnwrap(bytes.range(of: Data("photo.jpg".utf8)))
+                bytes.replaceSubrange(range, with: "other.jpg".utf8)
+                try bytes.write(to: file)
+            }
+
+            func beforePublication() throws {}
+        }
+
+        let databaseURL = try makeTempDatabaseURL()
+        let exportParent = databaseURL.deletingLastPathComponent().appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: true)
+        let database = try CatalogDatabase.open(at: databaseURL)
+        try insertPortableFacts(into: database)
+
+        XCTAssertThrowsError(try PortableCatalogExporter(database: database).export(
+            .init(parentDirectoryURL: exportParent, bundleName: "ImageAll-Export-Changed", createdAtMs: 1, appVersion: "test"),
+            faultInjector: ChangeWrittenFile(exportParent: exportParent)
+        )) { error in
+            XCTAssertEqual(error as? PortableCatalogExportError, .validationFailed)
+        }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: exportParent.path), [])
     }
 

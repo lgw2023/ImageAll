@@ -7,6 +7,7 @@ public struct RemotePairingOffer: Codable, Sendable, Equatable {
     public let usesTLS: Bool
     public let certificateFingerprintSHA256: String
     public let pairingToken: String
+    public let restoresUSBSource: Bool?
     public let expiresAtMs: Int64
     public let protocolVersion: Int
     public let publicBaseURL: String?
@@ -20,8 +21,10 @@ public struct RemotePairingOffer: Codable, Sendable, Equatable {
         pairingToken: String,
         expiresAtMs: Int64,
         protocolVersion: Int = RemoteProtocolVersion.current,
-        publicBaseURL: String? = nil
+        publicBaseURL: String? = nil,
+        restoresUSBSource: Bool? = nil
     ) {
+        self.restoresUSBSource = restoresUSBSource
         self.hostID = hostID
         self.hostDisplayName = hostDisplayName
         self.listenPort = listenPort
@@ -39,7 +42,10 @@ public struct RemotePairingCompleteRequest: Codable, Sendable, Equatable {
     public let deviceName: String
     public let devicePublicKeySPKI_SHA256: String
 
-    public init(pairingToken: String, deviceName: String, devicePublicKeySPKI_SHA256: String) {
+    public let restoringDeviceID: UUID?
+
+    public init(pairingToken: String, deviceName: String, devicePublicKeySPKI_SHA256: String, restoringDeviceID: UUID? = nil) {
+        self.restoringDeviceID = restoringDeviceID
         self.pairingToken = pairingToken
         self.deviceName = deviceName
         self.devicePublicKeySPKI_SHA256 = devicePublicKeySPKI_SHA256
@@ -83,10 +89,18 @@ public struct RemoteSessionTokens: Codable, Sendable, Equatable {
 public struct RemoteTokenRefreshRequest: Codable, Sendable, Equatable {
     public let deviceID: UUID
     public let refreshToken: String
+    public let replacementRefreshToken: String?
 
-    public init(deviceID: UUID, refreshToken: String) {
+    public init(deviceID: UUID, refreshToken: String, replacementRefreshToken: String? = nil) {
         self.deviceID = deviceID
         self.refreshToken = refreshToken
+        self.replacementRefreshToken = replacementRefreshToken
+    }
+
+    public static func isValidReplacementRefreshToken(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { byte in
+            (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 || byte == 95
+        }
     }
 }
 

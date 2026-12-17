@@ -59,6 +59,7 @@ enum AssetPageSort: String, Sendable, Equatable, Codable {
     case fileModifiedNewest
     case fileModifiedOldest
     case fileNameAscending
+    case durationShortest, durationLongest, fileSizeSmallest, fileSizeLargest
 }
 
 enum TagMatchMode: String, Sendable, Equatable {
@@ -155,6 +156,30 @@ struct LibrarySourceFolderPage: Sendable, Equatable {
     let nextOffset: Int?
 }
 
+enum VideoDurationFilter: String, Sendable, Equatable, Codable, CaseIterable {
+    case any, underMinute, oneToTenMinutes, tenMinutesOrMore
+    var title: String {
+        switch self {
+        case .any: "全部时长"
+        case .underMinute: "少于 1 分钟"
+        case .oneToTenMinutes: "1 至 10 分钟（不含 10）"
+        case .tenMinutesOrMore: "10 分钟及以上"
+        }
+    }
+}
+
+enum VideoOrientationFilter: String, Sendable, Equatable, Codable, CaseIterable {
+    case any, landscape, portrait, square
+    var title: String {
+        switch self {
+        case .any: "全部方向"
+        case .landscape: "横屏"
+        case .portrait: "竖屏"
+        case .square: "正方形"
+        }
+    }
+}
+
 struct AssetPageFilter: Sendable, Equatable {
     var sourceIDs: [UUID] = []
     var folderScope: AssetFolderScope?
@@ -164,6 +189,8 @@ struct AssetPageFilter: Sendable, Equatable {
     var availabilities: [AssetAvailability] = []
     var mediaKinds: [MediaKind] = []
     var mediaTypes: [String] = []
+    var videoDuration: VideoDurationFilter = .any
+    var videoOrientation: VideoOrientationFilter = .any
     var tagPresence: TagPresenceFilter = .any
     var favorite: FavoriteFilter = .any
     var searchText: String?
@@ -178,6 +205,8 @@ struct AssetPageFilter: Sendable, Equatable {
         availabilities: [AssetAvailability] = [],
         mediaKinds: [MediaKind] = [],
         mediaTypes: [String] = [],
+        videoDuration: VideoDurationFilter = .any,
+        videoOrientation: VideoOrientationFilter = .any,
         tagPresence: TagPresenceFilter = .any,
         favorite: FavoriteFilter = .any,
         searchText: String? = nil,
@@ -191,6 +220,8 @@ struct AssetPageFilter: Sendable, Equatable {
         self.availabilities = availabilities
         self.mediaKinds = mediaKinds
         self.mediaTypes = mediaTypes
+        self.videoDuration = videoDuration
+        self.videoOrientation = videoOrientation
         self.tagPresence = tagPresence
         self.favorite = favorite
         self.searchText = searchText
@@ -199,6 +230,7 @@ struct AssetPageFilter: Sendable, Equatable {
 }
 
 enum AssetPageCursorPayload: Sendable, Equatable, Codable {
+    case numericSort(emptyMarker: Int, value: Int64?, assetID: UUID)
     case timeSort(timeEmptyMarker: Int, coalescedTimeMs: Int64?, assetID: UUID)
     case embeddedTimeSort(timeEmptyMarker: Int, embeddedTimeMs: Int64?, assetID: UUID)
     case fileModifiedTimeSort(timeEmptyMarker: Int, fileModifiedTimeMs: Int64?, assetID: UUID)
@@ -398,6 +430,25 @@ struct InspectorTagState: Sendable, Equatable {
     let decision: TagDecisionQueryState
 }
 
+
+/// Container observations, not a promise of constant frame rate or playable audio.
+struct VideoTechnicalMetadata: Codable, Sendable, Equatable {
+    let codec: String?
+    let nominalFrameRate: Double?
+    let estimatedDataRate: Double?
+    let audioTrackCount: Int?
+
+    var encodedJSON: String? {
+        guard let bytes = try? JSONEncoder().encode(self) else { return nil }
+        return String(data: bytes, encoding: .utf8)
+    }
+
+    static func decode(_ raw: String?) -> Self? {
+        guard let raw, raw.utf8.count <= 4096 else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: Data(raw.utf8))
+    }
+}
+
 struct AssetInspectorDetail: Sendable, Equatable {
     let assetID: UUID
     let sourceID: UUID
@@ -407,6 +458,7 @@ struct AssetInspectorDetail: Sendable, Equatable {
     let fileName: String?
     let mediaKind: MediaKind
     let mediaType: String
+    let videoTechnicalMetadata: VideoTechnicalMetadata?
     let durationMs: Int64?
     let mediaCreatedAtMs: Int64?
     let mediaModifiedAtMs: Int64?
@@ -420,6 +472,7 @@ struct AssetInspectorDetail: Sendable, Equatable {
     let fingerprintSizeBytes: Int64?
     let fingerprintModifiedAtNs: Int64?
     let tags: [InspectorTagState]
+    let gpsCoordinate: AssetLocationCoordinate?
 
     init(
         assetID: UUID,
@@ -431,6 +484,7 @@ struct AssetInspectorDetail: Sendable, Equatable {
         mediaKind: MediaKind = .image,
         mediaType: String,
         durationMs: Int64? = nil,
+        videoTechnicalMetadata: VideoTechnicalMetadata? = nil,
         mediaCreatedAtMs: Int64?,
         mediaModifiedAtMs: Int64?,
         fileModifiedAtMs: Int64? = nil,
@@ -442,7 +496,8 @@ struct AssetInspectorDetail: Sendable, Equatable {
         rejectedTagCount: Int,
         fingerprintSizeBytes: Int64?,
         fingerprintModifiedAtNs: Int64?,
-        tags: [InspectorTagState]
+        tags: [InspectorTagState],
+        gpsCoordinate: AssetLocationCoordinate? = nil
     ) {
         self.assetID = assetID
         self.sourceID = sourceID
@@ -453,6 +508,7 @@ struct AssetInspectorDetail: Sendable, Equatable {
         self.mediaKind = mediaKind
         self.mediaType = mediaType
         self.durationMs = durationMs
+        self.videoTechnicalMetadata = videoTechnicalMetadata
         self.mediaCreatedAtMs = mediaCreatedAtMs
         self.mediaModifiedAtMs = mediaModifiedAtMs
         self.fileModifiedAtMs = fileModifiedAtMs
@@ -465,6 +521,7 @@ struct AssetInspectorDetail: Sendable, Equatable {
         self.fingerprintSizeBytes = fingerprintSizeBytes
         self.fingerprintModifiedAtNs = fingerprintModifiedAtNs
         self.tags = tags
+        self.gpsCoordinate = gpsCoordinate?.isValid == true ? gpsCoordinate : nil
     }
 }
 
@@ -487,19 +544,36 @@ struct WorldMapCatalogBounds: Sendable, Equatable, Hashable, Codable {
     let north: Double
 }
 
+enum WorldMapMediaScope: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case photos, videos, all
+
+    var title: String {
+        switch self {
+        case .photos: "照片"
+        case .videos: "视频"
+        case .all: "照片与视频"
+        }
+    }
+}
+
 struct WorldMapCatalogQuery: Sendable, Equatable, Hashable, Codable {
     static let maximumClusterLimit = 2_000
     static let global = WorldMapCatalogQuery(bounds: nil)
 
     let bounds: WorldMapCatalogBounds?
     let maximumClusters: Int
+    /// Absent in legacy persisted queries; keeps their photo-only semantics.
+    let mediaScope: WorldMapMediaScope?
+    var effectiveMediaScope: WorldMapMediaScope { mediaScope ?? .photos }
 
     init(
         bounds: WorldMapCatalogBounds?,
-        maximumClusters: Int = WorldMapCatalogQuery.maximumClusterLimit
+        maximumClusters: Int = WorldMapCatalogQuery.maximumClusterLimit,
+        mediaScope: WorldMapMediaScope? = nil
     ) {
         self.bounds = bounds
         self.maximumClusters = maximumClusters
+        self.mediaScope = mediaScope
     }
 }
 
@@ -512,19 +586,23 @@ struct WorldMapCatalogSelectionQuery: Sendable, Equatable, Codable {
     let latitudeBucket: Int
     let bounds: WorldMapCatalogBounds?
     let maximumAssets: Int
+    let mediaScope: WorldMapMediaScope?
+    var effectiveMediaScope: WorldMapMediaScope { mediaScope ?? .photos }
 
     init(
         cellDegrees: Double,
         longitudeBucket: Int,
         latitudeBucket: Int,
         bounds: WorldMapCatalogBounds? = nil,
-        maximumAssets: Int = WorldMapCatalogSelectionQuery.defaultAssetLimit
+        maximumAssets: Int = WorldMapCatalogSelectionQuery.defaultAssetLimit,
+        mediaScope: WorldMapMediaScope? = nil
     ) {
         self.cellDegrees = cellDegrees
         self.longitudeBucket = longitudeBucket
         self.latitudeBucket = latitudeBucket
         self.bounds = bounds
         self.maximumAssets = maximumAssets
+        self.mediaScope = mediaScope
     }
 
     func limited(to maximumAssets: Int) -> WorldMapCatalogSelectionQuery {
@@ -533,7 +611,8 @@ struct WorldMapCatalogSelectionQuery: Sendable, Equatable, Codable {
             longitudeBucket: longitudeBucket,
             latitudeBucket: latitudeBucket,
             bounds: bounds,
-            maximumAssets: maximumAssets
+            maximumAssets: maximumAssets,
+            mediaScope: mediaScope
         )
     }
 }
@@ -561,6 +640,8 @@ struct WorldMapCatalogAsset: Sendable, Equatable, Identifiable {
 
     let assetID: UUID
     let fileName: String?
+    var mediaKind: MediaKind = .image
+    var contentRevision: Int = 1
 }
 
 struct WorldMapCatalogSelection: Sendable, Equatable {

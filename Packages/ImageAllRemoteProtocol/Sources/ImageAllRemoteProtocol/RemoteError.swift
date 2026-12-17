@@ -8,13 +8,20 @@ public enum RemoteAPIErrorCode: String, Codable, Sendable, Equatable {
     case internalError
 }
 
+public enum RemoteMediaFailureReason: String, Codable, Sendable, Equatable {
+    case cloudVideoOriginalRequired
+    case unsupportedVideoRepresentation
+}
+
 public struct RemoteAPIError: Codable, Sendable, Equatable, Error {
     public let code: RemoteAPIErrorCode
     public let message: String
+    public let mediaFailureReason: RemoteMediaFailureReason?
 
-    public init(code: RemoteAPIErrorCode, message: String) {
+    public init(code: RemoteAPIErrorCode, message: String, mediaFailureReason: RemoteMediaFailureReason? = nil) {
         self.code = code
         self.message = message
+        self.mediaFailureReason = mediaFailureReason
     }
 }
 
@@ -23,6 +30,24 @@ extension RemoteAPIError: LocalizedError {
 }
 
 public enum RemoteHTTPPaths {
+    public static func migrationTransfer(_ migrationID: UUID) -> String {
+        "/v1/migration-transfers/\(migrationID.uuidString.lowercased())"
+    }
+
+    public static func migrationTransferChunks(_ migrationID: UUID) -> String {
+        migrationTransfer(migrationID) + "/chunks"
+    }
+
+    public static func migrationTransferVerifyResource(_ migrationID: UUID) -> String {
+        migrationTransfer(migrationID) + "/verify-resource"
+    }
+
+    public static func migrationTransferSeal(_ migrationID: UUID) -> String {
+        migrationTransfer(migrationID) + "/seal"
+    }
+    public static func migrationTransferResume(_ migrationID: UUID) -> String {
+        migrationTransfer(migrationID) + "/resume"
+    }
     public static let capabilities = "/v1/capabilities"
     public static let sources = "/v1/sources"
     public static let sourceFolders = "/v1/source-folders"

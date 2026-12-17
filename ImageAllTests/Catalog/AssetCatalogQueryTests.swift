@@ -1,7 +1,159 @@
+import CryptoKit
+import GRDB
 import XCTest
 @testable import ImageAll
 
 final class AssetCatalogQueryTests: XCTestCase {
+    func testFavoritesPageUsesDesiredStateAcrossSparseAndDenseIndex() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 512)
+        let id = CatalogQueryTestSupport.scaleAssetID
+        try fixture.database.pool.write { db in
+            for index in [0, 1, 2, 4, 8] {
+                try db.execute(sql: """
+                    INSERT INTO asset_favorite_state (
+                        asset_id, desired_value, photos_observed_value, sync_status, requested_at_ms, updated_at_ms
+                    ) VALUES (?, ?, 1, 'pending', 1, 1)
+                    """, arguments: [id(index).uuidString.lowercased(), index != 1])
+            }
+            try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?",
+                           arguments: [id(4).uuidString.lowercased()])
+            try db.execute(sql: """
+                INSERT INTO file_fingerprint (asset_id, size_bytes, modified_at_ns) VALUES (?, 20, 1), (?, 500, 1)
+                """, arguments: [id(0).uuidString.lowercased(), id(8).uuidString.lowercased()])
+        }
+
+        func checkPages(sort: AssetPageSort, expected: [Int]) throws -> [AssetPageResult] {
+            let filter = AssetPageFilter(mediaKinds: [.image], favorite: .favorited)
+            let first = try fixture.query.fetchAssetPage(.init(filter: filter, sort: sort, cursor: nil, limit: 2))
+            XCTAssertEqual(first.items.map(\.assetID), expected.prefix(2).map(id))
+            let cursor = try XCTUnwrap(first.nextCursor)
+            let second = try fixture.query.fetchAssetPage(.init(filter: filter, sort: sort, cursor: cursor, limit: 2))
+            XCTAssertEqual(second.items.map(\.assetID), expected.dropFirst(2).map(id))
+            XCTAssertNil(second.nextCursor)
+            return [first, second]
+        }
+        let sparseByDate = try checkPages(sort: .newest, expected: [8, 2, 0])
+        let sparseBySize = try checkPages(sort: .fileSizeLargest, expected: [8, 0, 2])
+
+        // Observed favorites can remain ahead of a pending deselection. Keep those
+        // entries outside the results when they fill the bounded index probe.
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO asset_favorite_state (
+                    asset_id, desired_value, photos_observed_value, sync_status, requested_at_ms, updated_at_ms
+                )
+                SELECT id, 0, 1, 'pending', 1, 1 FROM asset WHERE id > ?
+                """, arguments: [id(8).uuidString.lowercased()])
+        }
+        XCTAssertEqual(try checkPages(sort: .newest, expected: [8, 2, 0]), sparseByDate)
+        XCTAssertEqual(try checkPages(sort: .fileSizeLargest, expected: [8, 0, 2]), sparseBySize)
+    }
+
+    func testVideoDurationOrientationAndNumericSortsHaveStableNullLastPages() throws {
+        let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+        let ids = [fixture.ids.assetNewest, fixture.ids.assetMiddle, fixture.ids.assetOldest, fixture.ids.assetNoTime]
+        let durations: [Int64?] = [59_999, 60_000, 600_000, nil]
+        let sizes: [Int64?] = [100, 100, 200, nil]
+        let widths: [Int?] = [640, 480, 640, nil]
+        let heights: [Int?] = [480, 640, 640, nil]
+        try fixture.database.pool.write { db in
+            for (index, id) in ids.enumerated() {
+                try db.execute(sql: "UPDATE asset SET media_kind = 'video', media_type = 'public.mpeg-4', duration_ms = ?, width = ?, height = ?, availability = 'available' WHERE id = ?",
+                               arguments: [durations[index], widths[index], heights[index], id.uuidString.lowercased()])
+                try db.execute(sql: "DELETE FROM file_fingerprint WHERE asset_id = ?", arguments: [id.uuidString.lowercased()])
+                if let size = sizes[index] {
+                    try db.execute(sql: "INSERT INTO file_fingerprint(asset_id, size_bytes, modified_at_ns) VALUES (?, ?, 1)", arguments: [id.uuidString.lowercased(), size])
+                }
+            }
+        }
+        func page(_ filter: AssetPageFilter, sort: AssetPageSort = .durationShortest, cursor: AssetPageCursor? = nil, limit: Int = 100) throws -> AssetPageResult {
+            try fixture.query.fetchAssetPage(AssetPageRequest(filter: filter, sort: sort, cursor: cursor, limit: limit))
+        }
+        let base = AssetPageFilter(mediaKinds: [.video])
+        XCTAssertEqual(try Set(fixture.query.fetchAssetIDs(matching: base)), Set(ids))
+        XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoDuration: .underMinute)).items.map(\.assetID), [ids[0]])
+        XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoDuration: .oneToTenMinutes)).items.map(\.assetID), [ids[1]])
+        XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoDuration: .tenMinutesOrMore)).items.map(\.assetID), [ids[2]])
+        XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoOrientation: .square)).items.map(\.assetID), [ids[2]])
+        XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoOrientation: .portrait)).items.map(\.assetID), [ids[1]])
+        XCTAssertEqual(try page(AssetPageFilter(mediaKinds: [.video], videoOrientation: .landscape)).items.map(\.assetID), [ids[0]])
+        XCTAssertTrue(try page(AssetPageFilter(mediaKinds: [.image], videoDuration: .underMinute)).items.isEmpty)
+        let ascendingTie = [ids[0], ids[1]].sorted { $0.uuidString < $1.uuidString }
+        let expected: [(AssetPageSort, [UUID])] = [
+            (.durationShortest, ids), (.durationLongest, [ids[2], ids[1], ids[0], ids[3]]),
+            (.fileSizeSmallest, ascendingTie + [ids[2], ids[3]]),
+            (.fileSizeLargest, [ids[2]] + ascendingTie.reversed() + [ids[3]])
+        ]
+        for (sort, expectedIDs) in expected {
+            XCTAssertEqual(try page(base, sort: sort).items.map(\.assetID), expectedIDs)
+            var collected: [UUID] = []
+            var cursor: AssetPageCursor?
+            repeat {
+                let next = try page(base, sort: sort, cursor: cursor, limit: 1)
+                collected += next.items.map(\.assetID)
+                cursor = next.nextCursor
+                XCTAssertLessThanOrEqual(collected.count, ids.count)
+            } while cursor != nil && collected.count <= ids.count
+            XCTAssertEqual(collected, expectedIDs)
+        }
+        let first = try page(base, sort: .durationShortest, limit: 1)
+        XCTAssertThrowsError(try page(base, sort: .fileSizeSmallest, cursor: first.nextCursor))
+        XCTAssertTrue(try page(AssetPageFilter(mediaKinds: [.image])).items.allSatisfy { $0.mediaKind == .image })
+    }
+
+    func testLargeSizePagesUseVisibleKeysAndPreserveTiesAndUnknowns() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 66_000)
+        defer { try? CatalogDatabase.closePool(fixture.database.pool) }
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO file_fingerprint (asset_id, size_bytes, modified_at_ns)
+                SELECT id, (rowid - 1) / 4, 1 FROM asset
+                WHERE locator_kind = 'file' ORDER BY rowid
+                """)
+            try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE rowid > 65000")
+        }
+        let bounded = CatalogSQLStatementCounter()
+        try fixture.database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event,
+                   statement.sql.contains("AND (page_fingerprint.size_bytes, page_fingerprint.asset_id) >=") {
+                    bounded.increment()
+                }
+            }
+        }
+        let id = CatalogQueryTestSupport.scaleAssetID
+        let first = try fixture.query.fetchAssetPage(.init(filter: .init(), sort: .fileSizeLargest, cursor: nil, limit: 101))
+        XCTAssertEqual(first.items.map(\.assetID), stride(from: 64_998, through: 64_798, by: -2).map(id))
+        let cursor = try XCTUnwrap(first.nextCursor)
+        XCTAssertEqual(cursor.payload, .numericSort(emptyMarker: 0, value: 16_199, assetID: id(64_798)))
+        let next = try fixture.query.fetchAssetPage(.init(filter: .init(), sort: .fileSizeLargest, cursor: cursor, limit: 10))
+        XCTAssertEqual(next.items.map(\.assetID), stride(from: 64_796, through: 64_778, by: -2).map(id))
+        XCTAssertEqual(bounded.value, 2)
+
+        // One known-size asset remains after this cursor. An underfilled sample
+        // must leave that asset in the result before the unknown-size segment.
+        let nearEnd = AssetPageCursor(sort: .fileSizeSmallest, payload: .numericSort(
+            emptyMarker: 0, value: 16_249, assetID: id(64_996)
+        ))
+        let tail = try fixture.query.fetchAssetPage(.init(filter: .init(), sort: .fileSizeSmallest, cursor: nearEnd, limit: 5))
+        XCTAssertEqual(tail.items.map(\.assetID), [64_998, 1, 3, 5, 7].map(id))
+        XCTAssertEqual(tail.nextCursor?.payload, .numericSort(emptyMarker: 1, value: nil, assetID: id(7)))
+
+        // Native photo browsing sends an empty string. Check both sides of
+        // the known/unknown boundary against the same all-image fixture.
+        for text in ["", " \u{3000}"] {
+            let filter = AssetPageFilter(mediaKinds: [.image], searchText: text)
+            let crossing = try fixture.query.fetchAssetPage(.init(
+                filter: filter, sort: .fileSizeSmallest, cursor: nearEnd, limit: 5
+            ))
+            XCTAssertEqual(crossing, tail)
+            let unknown = try fixture.query.fetchAssetPage(.init(
+                filter: filter, sort: .fileSizeSmallest, cursor: crossing.nextCursor, limit: 5
+            ))
+            XCTAssertEqual(unknown.items.map(\.assetID), [9, 11, 13, 15, 17].map(id))
+        }
+    }
+
     func testSourceFolderPagesLoadOnlyDirectChildrenWithinLimit() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         let sourceID = fixture.ids.sourceA
@@ -216,9 +368,112 @@ final class AssetCatalogQueryTests: XCTestCase {
             }
         }
 
-        _ = try fixture.query.fetchGalleryOverview()
-
+        let original = try fixture.query.fetchGalleryOverview()
         XCTAssertEqual(counter.value, 1)
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), original)
+        XCTAssertEqual(counter.value, 1)
+
+        enum TestFailure: Error { case rollback }
+        XCTAssertThrowsError(try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Rolled back' WHERE kind = 'folder'")
+            throw TestFailure.rollback
+        })
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), original)
+
+        // A commit from another pool must invalidate the same reader's result.
+        let writer = try DatabaseQueue(path: fixture.database.pool.path)
+        try writer.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Renamed' WHERE kind = 'folder'")
+        }
+        let updated = try fixture.query.fetchGalleryOverview()
+        XCTAssertNotEqual(updated, original)
+        XCTAssertTrue(updated.sources.contains { $0.displayName == "Renamed" })
+        XCTAssertEqual(counter.value, 2)
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), updated)
+        XCTAssertEqual(counter.value, 2)
+
+        try writer.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Pinned' WHERE kind = 'folder'")
+        }
+        let racingReads = CatalogSQLStatementCounter()
+        try fixture.database.pool.read { db in
+            db.trace { event in
+                guard case let .statement(statement) = event,
+                      statement.sql.uppercased().hasPrefix("WITH OVERVIEW_ASSET")
+                else { return }
+                racingReads.increment()
+                if racingReads.value == 1 {
+                    do {
+                        try writer.write { writerDB in
+                            try writerDB.execute(sql: "UPDATE source SET display_name = 'Committed during read' WHERE kind = 'folder'")
+                        }
+                    } catch {
+                        XCTFail("Concurrent commit failed: \(error)")
+                    }
+                }
+            }
+        }
+        let pinned = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(pinned.sources.contains { $0.displayName == "Pinned" })
+        DispatchQueue.concurrentPerform(iterations: 6) { _ in
+            do {
+                let latest = try fixture.query.fetchGalleryOverview()
+                XCTAssertTrue(latest.sources.contains { $0.displayName == "Committed during read" })
+            } catch {
+                XCTFail("Concurrent read failed: \(error)")
+            }
+        }
+        XCTAssertEqual(racingReads.value, 2)
+
+        try writer.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Reopened' WHERE kind = 'folder'")
+        }
+        fixture.database.pool.invalidateReadOnlyConnections()
+        let reopened = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(reopened.sources.contains { $0.displayName == "Reopened" })
+        try fixture.database.pool.close()
+        XCTAssertThrowsError(try fixture.query.fetchGalleryOverview())
+    }
+
+    func testGalleryOverviewTracksChangesDuringThumbnailBookkeeping() throws {
+        let fixture = try CatalogQueryTestSupport.openGalleryOverviewDatabase()
+        let cacheID = UUID()
+        let derived = GRDBDerivedImageCacheRepository(database: fixture.database)
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO derived_image_cache_entry (
+                    id, asset_id, content_revision, representation_version, variant,
+                    storage_format, pixel_width, pixel_height, byte_size, encoded_sha256,
+                    created_at_ms, last_accessed_at_ms
+                ) VALUES (?, '42000000-0000-4000-8000-000000000001',
+                    1, 1, 'gridSmall', 'jpeg', 256, 256, 8192, zeroblob(32), 1, 1)
+                """, arguments: [cacheID.uuidString.lowercased()])
+        }
+        let original = try fixture.query.fetchGalleryOverview()
+        try derived.touchEntry(id: cacheID, accessedAtMs: 2)
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), original)
+
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Local rename' WHERE kind = 'folder'")
+        }
+        let updated = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(updated.sources.contains { $0.displayName == "Local rename" })
+        XCTAssertEqual(updated, try GRDBAssetCatalogQueryRepository(database: fixture.database).fetchGalleryOverview())
+
+        try fixture.database.pool.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER test_thumbnail_touch_source_change
+                AFTER UPDATE OF last_accessed_at_ms ON derived_image_cache_entry
+                BEGIN
+                    UPDATE source SET display_name = 'Changed by trigger' WHERE kind = 'folder';
+                END
+                """)
+        }
+        XCTAssertEqual(try fixture.query.fetchGalleryOverview(), updated)
+        try derived.touchEntry(id: cacheID, accessedAtMs: 3)
+        let changed = try fixture.query.fetchGalleryOverview()
+        XCTAssertTrue(changed.sources.contains { $0.displayName == "Changed by trigger" })
+        XCTAssertEqual(changed, try GRDBAssetCatalogQueryRepository(database: fixture.database).fetchGalleryOverview())
     }
 
     func testGalleryOverviewAggregatesExactUniqueSourcesPositiveTagsAndYears() throws {
@@ -287,7 +542,7 @@ final class AssetCatalogQueryTests: XCTestCase {
     }
 
     func testGalleryOverviewKeepsHundredThousandAssetTotalsAndEvidenceCoverageExact() throws {
-        let databaseURL = try DatabaseTestSupport.makeTempDatabaseURL()
+        let databaseURL = try makeTempDatabaseURL()
         let fixture = try CatalogQueryTestSupport.openScaleDatabase(
             at: databaseURL,
             assetCount: 100_000
@@ -307,6 +562,55 @@ final class AssetCatalogQueryTests: XCTestCase {
             CatalogQueryTestSupport.scaleDecisionCount(assetCount: 100_000)
         )
         XCTAssertEqual(overview.positiveTags.map(\.totalCount), [10_000])
+
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_GALLERY_OVERVIEW"] == "1" {
+            var firstReads: [Duration] = []
+            var repeatedReads: [Duration] = []
+            for _ in 0..<30 {
+                let query = GRDBAssetCatalogQueryRepository(database: fixture.database)
+                let start = ContinuousClock.now
+                let computed = try query.fetchGalleryOverview()
+                firstReads.append(ContinuousClock.now - start)
+                let repeatStart = ContinuousClock.now
+                let repeated = try query.fetchGalleryOverview()
+                repeatedReads.append(ContinuousClock.now - repeatStart)
+                XCTAssertEqual(computed, overview)
+                XCTAssertEqual(repeated, overview)
+            }
+            print("gallery_overview rows=100000 first_reads=\(firstReads) repeated_reads=\(repeatedReads)")
+        }
+    }
+
+    func testNativeWindowMatchesPublicPaginationThroughBatchAndFilterBoundaries() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 1_024)
+        let first = try fixture.query.fetchAssetPage(
+            .init(filter: AssetPageFilter(), sort: .fileNameAscending, cursor: nil, limit: 1)
+        )
+        let prefix = String(try XCTUnwrap(first.items.first?.fileName).prefix(2))
+        let scenarios: [(AssetPageSort, AssetPageFilter, Int)] = [
+            (.newest, .init(), 803),
+            (.fileNameAscending, .init(searchText: prefix), 810),
+            (.fileSizeLargest, .init(), 1_200),
+            (.oldest, .init(searchText: "missing-content-name"), 200),
+        ]
+        for (sort, filter, depth) in scenarios {
+            var items: [AssetGridItemProjection] = []
+            var cursor: AssetPageCursor?
+            repeat {
+                let page = try fixture.query.fetchAssetPage(.init(
+                    filter: filter, sort: sort, cursor: cursor,
+                    limit: GRDBAssetCatalogQueryRepository.nativePageSize
+                ))
+                items.append(contentsOf: page.items)
+                cursor = page.nextCursor
+            } while cursor != nil && items.count < depth
+            let window = try fixture.query.fetchNativeAssetWindow(filter: filter, sort: sort, minimumItemCount: depth)
+            XCTAssertEqual(window, AssetPageResult(items: items, nextCursor: cursor), "\(sort), depth \(depth)")
+            if let cursor = window.nextCursor {
+                let following = try fixture.query.fetchAssetPage(.init(filter: filter, sort: sort, cursor: cursor, limit: 1))
+                XCTAssertTrue(following.items.allSatisfy { next in !window.items.contains { $0.assetID == next.assetID } })
+            }
+        }
     }
 
     func testInvalidPageLimitIsRejected() throws {
@@ -360,7 +664,7 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertEqual(recyclePage.items.map(\.assetID), [fixture.ids.assetNewest])
     }
 
-    func testMissingPhotosAssetsAreSoftRemovedFromBrowseQueriesWhileMissingFilesRemainDiagnosable() throws {
+    func testMissingAssetsAreSoftRemovedFromDefaultBrowseWhileMissingFolderFilesRemainDiagnosable() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
         try fixture.database.pool.write { db in
             try db.execute(
@@ -373,6 +677,7 @@ final class AssetCatalogQueryTests: XCTestCase {
             AssetPageRequest(filter: AssetPageFilter(), sort: .newest, cursor: nil, limit: 200)
         )
         XCTAssertFalse(defaultPage.items.contains { $0.assetID == fixture.ids.assetAuthRequired })
+        XCTAssertFalse(defaultPage.items.contains { $0.assetID == fixture.ids.assetOldest })
 
         let missingPage = try fixture.query.fetchAssetPage(
             AssetPageRequest(
@@ -792,7 +1097,7 @@ final class AssetCatalogQueryTests: XCTestCase {
         let excludeFamilyIDs = Set(excludeFamilyPage.items.map(\.assetID))
         XCTAssertFalse(excludeFamilyIDs.contains(fixture.ids.assetNewest))
         XCTAssertFalse(excludeFamilyIDs.contains(fixture.ids.assetMiddle))
-        XCTAssertTrue(excludeFamilyIDs.contains(fixture.ids.assetOldest))
+        XCTAssertFalse(excludeFamilyIDs.contains(fixture.ids.assetOldest))
 
         let taggedExcludeFamilyPage = try fixture.query.fetchAssetPage(
             AssetPageRequest(
@@ -847,7 +1152,7 @@ final class AssetCatalogQueryTests: XCTestCase {
             )
         )
         XCTAssertTrue(untagged.items.allSatisfy { $0.acceptedTagCount == 0 })
-        XCTAssertTrue(untagged.items.contains { $0.assetID == fixture.ids.assetOldest })
+        XCTAssertFalse(untagged.items.contains { $0.assetID == fixture.ids.assetOldest })
     }
 
     func testSearchMatchesFourFieldsAndEscapesWildcards() throws {
@@ -865,7 +1170,7 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertEqual(
             Set(byPath.items.map(\.assetID)),
             Set([
-                ids.assetNewest, ids.assetMiddle, ids.assetOldest, ids.assetNoTime,
+                ids.assetNewest, ids.assetMiddle, ids.assetNoTime,
                 ids.assetDuplicateTimeA, ids.assetDuplicateTimeB, ids.assetNocaseLower, ids.assetNocaseUpper,
                 ids.assetLiteralWildcard, ids.assetLiteralBackslash, ids.assetDecoyWildcard,
                 ids.assetDecoyUnderscore, ids.assetDecoyBackslash,
@@ -878,7 +1183,7 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertEqual(
             Set(bySource.items.map(\.assetID)),
             Set([
-                ids.assetNewest, ids.assetMiddle, ids.assetOldest, ids.assetNoTime,
+                ids.assetNewest, ids.assetMiddle, ids.assetNoTime,
                 ids.assetDuplicateTimeA, ids.assetDuplicateTimeB, ids.assetNocaseLower, ids.assetNocaseUpper,
                 ids.assetLiteralWildcard, ids.assetLiteralBackslash, ids.assetDecoyWildcard,
                 ids.assetDecoyUnderscore, ids.assetDecoyBackslash,
@@ -908,24 +1213,24 @@ final class AssetCatalogQueryTests: XCTestCase {
 
     func testMultiFamilyFilterCombinationHasUniquePositiveAndNegativeHits() throws {
         let fixture = try CatalogQueryTestSupport.openQueryDatabase()
+        let filter = AssetPageFilter(
+            sourceIDs: [fixture.ids.sourceA],
+            tagDecisionFilters: [TagDecisionFilter(tagID: fixture.ids.tagFamily, decision: .accepted)],
+            tagMatchMode: .all,
+            availabilities: [.available],
+            mediaTypes: ["public.png"],
+            searchText: "img_002"
+        )
         let positive = try fixture.query.fetchAssetPage(
             AssetPageRequest(
-                filter: AssetPageFilter(
-                    sourceIDs: [fixture.ids.sourceA],
-                    tagDecisionFilters: [
-                        TagDecisionFilter(tagID: fixture.ids.tagFamily, decision: .accepted),
-                    ],
-                    tagMatchMode: .all,
-                    availabilities: [.available],
-                    mediaTypes: ["public.png"],
-                    searchText: "img_002"
-                ),
+                filter: filter,
                 sort: .newest,
                 cursor: nil,
                 limit: 50
             )
         )
         XCTAssertEqual(positive.items.map(\.assetID), [fixture.ids.assetMiddle])
+        XCTAssertEqual(try fixture.query.fetchAssetIDs(matching: filter), [fixture.ids.assetMiddle])
 
         let negative = try fixture.query.fetchAssetPage(
             AssetPageRequest(
@@ -961,6 +1266,11 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertTrue(baseline.items.isEmpty)
         XCTAssertTrue(injection.items.isEmpty)
         XCTAssertTrue(quotedPhrase.items.isEmpty)
+        XCTAssertThrowsError(try fixture.query.fetchAssetPage(
+            AssetPageRequest(filter: .init(searchText: "\0abc"), sort: .newest, cursor: nil, limit: 200)
+        )) { error in
+            XCTAssertEqual(error as? CatalogQueryError, .persistenceFailure)
+        }
     }
 
     func testTwoCharacterAssetSearchKeepsLiteralLikeFallback() throws {
@@ -970,12 +1280,43 @@ final class AssetCatalogQueryTests: XCTestCase {
                 sql: "UPDATE asset SET file_name = 'QZ.jpg' WHERE id = ?",
                 arguments: [fixture.ids.assetMiddle.uuidString.lowercased()]
             )
+            try db.execute(
+                sql: "UPDATE asset SET relative_path = 'literal_%/photo.jpg' WHERE id = ?",
+                arguments: [fixture.ids.assetNoTime.uuidString.lowercased()]
+            )
         }
 
         let page = try fixture.query.fetchAssetPage(
             AssetPageRequest(filter: AssetPageFilter(searchText: "QZ"), sort: .newest, cursor: nil, limit: 200)
         )
         XCTAssertEqual(page.items.map(\.assetID), [fixture.ids.assetMiddle])
+        let pathOnly = try fixture.query.fetchAssetPage(
+            AssetPageRequest(filter: .init(searchText: "_%"), sort: .newest, cursor: nil, limit: 200)
+        )
+        XCTAssertEqual(pathOnly.items.map(\.assetID), [fixture.ids.assetNoTime])
+    }
+
+    func testPhotoShortSearchPagesAndEmptyPrefixAfterRename() throws {
+        let fixture = try CatalogQueryTestSupport.openScaleDatabase(at: makeTempDatabaseURL(), assetCount: 800)
+        defer { try? CatalogDatabase.closePool(fixture.database.pool) }
+        func page(_ text: String, cursor: AssetPageCursor? = nil) throws -> AssetPageResult {
+            try fixture.query.fetchAssetPage(.init(
+                filter: .init(mediaKinds: [.image], searchText: text), sort: .newest, cursor: cursor, limit: 100
+            ))
+        }
+        var cursor: AssetPageCursor?
+        for start in [798, 598, 398] {
+            let result = try page("as", cursor: cursor)
+            let expected = stride(from: start, through: start - 198, by: -2).map(CatalogQueryTestSupport.scaleAssetID)
+            XCTAssertEqual(result.items.map(\.assetID), expected)
+            cursor = try XCTUnwrap(result.nextCursor)
+        }
+        XCTAssertTrue(try page("龘").items.isEmpty)
+        XCTAssertTrue(try page("龘鱻").items.isEmpty)
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET file_name = '龘鱻.jpg' WHERE rowid = 1")
+        }
+        XCTAssertEqual(try page("龘鱻").items.map(\.assetID), [CatalogQueryTestSupport.scaleAssetID(0)])
     }
 
     func testWhitespaceOnlySearchMatchesUnfiltered() throws {
@@ -1070,16 +1411,16 @@ final class AssetCatalogQueryTests: XCTestCase {
         }
 
         let allIDs = CatalogQuerySortExpectations.currentAssetIDsNewestFirst
-        let knownIDs = Set([fixture.ids.assetNewest, fixture.ids.assetMiddle, fixture.ids.assetOldest])
+        let knownIDs = Set([fixture.ids.assetNewest, fixture.ids.assetMiddle])
         let unknownAscending = allIDs
             .filter { !knownIDs.contains($0) }
             .sorted { $0.uuidString < $1.uuidString }
         let unknownDescending = Array(unknownAscending.reversed())
         let expectations: [(AssetPageSort, [UUID])] = [
-            (.embeddedTimeNewest, [fixture.ids.assetNewest, fixture.ids.assetOldest, fixture.ids.assetMiddle] + unknownDescending),
-            (.embeddedTimeOldest, [fixture.ids.assetMiddle, fixture.ids.assetOldest, fixture.ids.assetNewest] + unknownAscending),
-            (.fileModifiedNewest, [fixture.ids.assetMiddle, fixture.ids.assetOldest, fixture.ids.assetNewest] + unknownDescending),
-            (.fileModifiedOldest, [fixture.ids.assetNewest, fixture.ids.assetOldest, fixture.ids.assetMiddle] + unknownAscending),
+            (.embeddedTimeNewest, [fixture.ids.assetNewest, fixture.ids.assetMiddle] + unknownDescending),
+            (.embeddedTimeOldest, [fixture.ids.assetMiddle, fixture.ids.assetNewest] + unknownAscending),
+            (.fileModifiedNewest, [fixture.ids.assetMiddle, fixture.ids.assetNewest] + unknownDescending),
+            (.fileModifiedOldest, [fixture.ids.assetNewest, fixture.ids.assetMiddle] + unknownAscending),
         ]
 
         for (sort, expected) in expectations {
@@ -1198,6 +1539,10 @@ final class AssetCatalogQueryTests: XCTestCase {
         XCTAssertEqual(family?.decision, .accepted)
         let work = detail.tags.first { $0.tagID == fixture.ids.tagWork }
         XCTAssertEqual(work?.decision, .rejected)
+        let names = try fixture.query.fetchSlimmingMemberSourceNames(assetIDs: [
+            fixture.ids.assetNewest, UUID(), fixture.ids.assetNewest
+        ])
+        XCTAssertEqual(names, [fixture.ids.assetNewest: detail.sourceDisplayName])
     }
 
     func testHundredThousandSyntheticAssetsKeepNewestKeysetPagesStable() throws {
@@ -1283,6 +1628,14 @@ final class AssetCatalogQueryTests: XCTestCase {
     }
 
     func testTenThousandAndMillionSyntheticAssetsKeepQueryEnvelopeStable() throws {
+        if let directory = ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_CATALOG_NUMERIC_PAGES"] {
+            try measureShortAndNumericPages(in: URL(fileURLWithPath: directory, isDirectory: true))
+            return
+        }
+        if let fixtureDirectory = ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_CATALOG_SEEKS"] {
+            try measureIndexedPages(in: URL(fileURLWithPath: fixtureDirectory, isDirectory: true))
+            return
+        }
         for assetCount in [10_000, 1_000_000] {
             let databaseURL = try makeTempDatabaseURL()
             let fixture = try CatalogQueryTestSupport.openScaleDatabase(
@@ -1420,12 +1773,159 @@ final class AssetCatalogQueryTests: XCTestCase {
                 queryTimings.joined(separator: " "),
             ].joined(separator: " ")
 
+            print(metrics)
             let attachment = XCTAttachment(string: metrics)
             attachment.name = "ImageAll \(assetCount) synthetic query baseline"
             attachment.lifetime = .keepAlways
             add(attachment)
             XCTAssertLessThan(elapsed, threshold)
             try CatalogDatabase.closePool(fixture.database.pool)
+        }
+    }
+
+    private func measureShortAndNumericPages(in directory: URL) throws {
+        let path = directory.appendingPathComponent("synthetic-numeric-catalog.sqlite")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
+        let database = try CatalogDatabase.open(at: path)
+        defer { try? CatalogDatabase.closePool(database.pool) }
+        let query = GRDBAssetCatalogQueryRepository(database: database)
+        try database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM asset"), 1_000_000)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM file_fingerprint"), 500_000)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM asset WHERE duration_ms IS NOT NULL"), 10_000)
+        }
+        let assetID = CatalogQueryTestSupport.scaleAssetID
+        let shortFilter = AssetPageFilter(searchText: "as")
+        let deepTimeID = 100_000
+        let timeCursor = AssetPageCursor(sort: .newest, payload: .timeSort(
+            timeEmptyMarker: 0, coalescedTimeMs: 1_700_000_100_000, assetID: assetID(deepTimeID)
+        ))
+        func numericCursor(_ sort: AssetPageSort, _ value: Int64?, _ index: Int) -> AssetPageCursor {
+            AssetPageCursor(sort: sort, payload: .numericSort(
+                emptyMarker: value == nil ? 1 : 0, value: value, assetID: assetID(index)
+            ))
+        }
+        func descendingSizes(startingAt residue: Int) -> [Int] {
+            stride(from: residue, through: residue - 10, by: -2).flatMap {
+                groups in stride(from: 19, through: 0, by: -1).map { $0 * 50_000 + groups }
+            }
+        }
+        let cases: [(String, AssetPageRequest, [Int])] = [
+            ("short_first_common", .init(filter: shortFilter, sort: .newest, cursor: nil, limit: 100),
+             Array(stride(from: 999_998, through: 999_800, by: -2))),
+            ("short_deep_common", .init(filter: shortFilter, sort: .newest, cursor: timeCursor, limit: 100),
+             Array(stride(from: deepTimeID - 2, through: deepTimeID - 200, by: -2))),
+            ("short_first_miss", .init(filter: .init(searchText: "qz"), sort: .newest, cursor: nil, limit: 100), []),
+            ("size_known_first", .init(filter: .init(), sort: .fileSizeLargest, cursor: nil, limit: 100),
+             Array(descendingSizes(startingAt: 49_998).prefix(100))),
+            ("size_known_deep", .init(filter: .init(), sort: .fileSizeLargest,
+                                     cursor: numericCursor(.fileSizeLargest, 4_096 + 40_000 * 512, 940_000), limit: 100),
+             Array(descendingSizes(startingAt: 40_000).dropFirst(2).prefix(100))),
+            ("size_missing_deep", .init(filter: .init(), sort: .fileSizeLargest,
+                                       cursor: numericCursor(.fileSizeLargest, nil, 100_001), limit: 100),
+             Array(stride(from: 99_999, through: 99_801, by: -2))),
+            ("duration_known_first", .init(filter: .init(), sort: .durationShortest, cursor: nil, limit: 100),
+             Array(stride(from: 0, through: 49_500, by: 500))),
+            ("duration_missing_deep", .init(filter: .init(), sort: .durationShortest,
+                                           cursor: numericCursor(.durationShortest, nil, 900_001), limit: 100),
+             Array((900_002...900_103).filter { !$0.isMultiple(of: 100) }.prefix(100))),
+        ]
+        for (name, request, indexes) in cases {
+            let expected = try query.fetchAssetPage(request)
+            XCTAssertEqual(expected.items.map(\.assetID), indexes.map(assetID), name)
+            let hash = SHA256.hash(data: Data(String(reflecting: expected).utf8))
+            let digest = hash.map { String(format: "%02x", $0) }.joined()
+            for sample in 1...10 {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = try query.fetchAssetPage(request)
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(result, expected, name)
+                try FileHandle.standardOutput.write(contentsOf: Data(
+                    "CATALOG_NUMERIC name=\(name) round=\(sample) ns=\(elapsed) sha256=\(digest)\n".utf8
+                ))
+            }
+        }
+    }
+
+    private func measureIndexedPages(in directory: URL) throws {
+        let assetCount = 1_000_000
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("synthetic-cursor-catalog.sqlite")
+        let fileExists = FileManager.default.fileExists(atPath: path.path)
+        let database = try CatalogDatabase.open(at: path)
+        defer { try? CatalogDatabase.closePool(database.pool) }
+        let query = GRDBAssetCatalogQueryRepository(database: database)
+        let sparseTag = UUID(uuidString: "30000000-0000-4000-8000-ffffffffffff")!
+        let denseTag = UUID(uuidString: "30000000-0000-4000-8000-200000000001")!
+        let deepIndex = 100_000
+        let sparseIDs = [20, 10, 0].map(CatalogQueryTestSupport.scaleAssetID)
+        if !fileExists {
+            _ = try CatalogQueryTestSupport.seedScaleCatalog(database: database, assetCount: assetCount)
+            try database.pool.write { db in
+                try db.execute(
+                    sql: """
+                    INSERT INTO tag (id, name, normalized_name, state, created_at_ms, updated_at_ms)
+                    VALUES (?, 'Probe Scarlet', 'probe scarlet', 'active', 1, 1)
+                    """,
+                    arguments: [sparseTag.uuidString.lowercased()]
+                )
+                for id in sparseIDs {
+                    try db.execute(
+                        sql: "INSERT INTO asset_tag_decision (asset_id, tag_id, decision, updated_at_ms) VALUES (?, ?, 'accepted', 1)",
+                        arguments: [id.uuidString.lowercased(), sparseTag.uuidString.lowercased()]
+                    )
+                }
+            }
+        }
+        try database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM asset"), assetCount)
+        }
+        let timeCursor = AssetPageCursor(
+            sort: .newest,
+            payload: .timeSort(
+                timeEmptyMarker: 0, coalescedTimeMs: 1_700_000_000_000 + Int64(deepIndex),
+                assetID: CatalogQueryTestSupport.scaleAssetID(deepIndex)
+            )
+        )
+        let deepNameIndex = 900_000
+        func fileCursor(index: Int, name: String?) -> AssetPageCursor {
+            AssetPageCursor(sort: .fileNameAscending, payload: .fileNameSort(
+                hasFileName: name == nil ? 1 : 0, fileName: name,
+                assetID: CatalogQueryTestSupport.scaleAssetID(index)
+            ))
+        }
+        let denseFilter = AssetPageFilter(tagDecisionFilters: [.init(tagID: denseTag, decision: .accepted)])
+        let sparseFilter = AssetPageFilter(tagDecisionFilters: [.init(tagID: sparseTag, decision: .accepted)])
+        let cases: [(String, AssetPageRequest, [UUID])] = [
+            ("deep_time", .init(filter: .init(), sort: .newest, cursor: timeCursor, limit: 100),
+             stride(from: deepIndex - 1, through: deepIndex - 100, by: -1).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("deep_tag", .init(filter: denseFilter, sort: .newest, cursor: timeCursor, limit: 100),
+             stride(from: deepIndex - 10, through: deepIndex - 1_000, by: -10).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("deep_name", .init(filter: .init(), sort: .fileNameAscending, cursor: fileCursor(
+                index: deepNameIndex, name: "asset-900000.jpg"), limit: 100),
+             stride(from: deepNameIndex + 2, through: deepNameIndex + 200, by: 2).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("deep_unnamed", .init(filter: .init(), sort: .fileNameAscending, cursor: fileCursor(
+                index: deepNameIndex + 1, name: nil), limit: 100),
+             stride(from: deepNameIndex + 3, through: deepNameIndex + 201, by: 2).map(CatalogQueryTestSupport.scaleAssetID)),
+            ("rare_tag", .init(filter: sparseFilter, sort: .newest, cursor: nil, limit: 100), sparseIDs),
+            ("rare_tag_search", .init(filter: .init(searchText: "Probe Scarlet"), sort: .newest, cursor: nil, limit: 100), sparseIDs),
+            ("dense_search", .init(filter: .init(searchText: "Synthetic"), sort: .newest, cursor: nil, limit: 100),
+             (assetCount - 100 ..< assetCount).reversed().map(CatalogQueryTestSupport.scaleAssetID)),
+            ("plain_first", .init(filter: .init(), sort: .newest, cursor: nil, limit: 100),
+             (assetCount - 100 ..< assetCount).reversed().map(CatalogQueryTestSupport.scaleAssetID)),
+        ]
+        for (name, request, ids) in cases {
+            let expected = try query.fetchAssetPage(request)
+            XCTAssertEqual(expected.items.map(\.assetID), ids)
+            let hash = SHA256.hash(data: Data(String(reflecting: expected).utf8))
+            let digest = hash.map { String(format: "%02x", $0) }.joined()
+            for sample in 1...15 {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = try query.fetchAssetPage(request)
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(result, expected)
+                print("CATALOG_SEEK name=\(name) round=\(sample) ns=\(elapsed) sha256=\(digest)")
+            }
         }
     }
 
@@ -1449,7 +1949,7 @@ final class AssetCatalogQueryTests: XCTestCase {
     }
 }
 
-private final class CatalogSQLStatementCounter: @unchecked Sendable {
+final class CatalogSQLStatementCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var storedValue = 0
 

@@ -70,14 +70,20 @@ enum CatalogSchemaExpectations {
         "asset_search_docsize",
         "asset_search_idx",
         "grdb_migrations",
+        "sqlite_sequence",
     ]
 
     static let infrastructureTriggers = [
         "asset_search_after_delete",
         "asset_search_after_insert",
         "asset_search_after_update",
+        "asset_tag_decision_revision_delete",
+        "asset_tag_decision_revision_insert",
+        "asset_tag_decision_revision_update",
         "personal_suggestion_tag_before_insert",
         "personal_tag_model_before_insert",
+        "phone_library_no_mutation_insert",
+        "phone_library_no_mutation_update",
     ]
 
     static let allowedSchemaObjectTypes = ["index", "table", "trigger"]
@@ -86,8 +92,11 @@ enum CatalogSchemaExpectations {
         "asset",
         "asset_favorite_state",
         "asset_location",
+        "asset_original_content_digest",
+        "asset_photos_original_video_digest",
         "asset_similarity_fingerprint",
         "asset_tag_decision",
+        "asset_tag_decision_revision",
         "catalog_scope",
         "contextual_tag_feed",
         "contextual_tag_feed_evidence",
@@ -99,12 +108,36 @@ enum CatalogSchemaExpectations {
         "library_slimming_cluster_review",
         "library_slimming_scan_member",
         "library_slimming_scan_result",
+        "media_asset_binding",
+        "media_asset_binding_event",
+        "media_item",
+        "media_replica",
+        "migration_completion_receipt",
+        "migration_import",
+        "migration_import_apple_album_catalog",
+        "migration_import_apple_album_member",
+        "migration_import_collection",
+        "migration_import_item",
+        "migration_import_resource",
+        "migration_import_tag_decision",
+        "migration_import_validation",
+        "migration_independent_backup",
+        "migration_protected_location",
         "ontology_concept",
         "ontology_edge",
         "ontology_pack",
         "personal_prediction",
         "personal_suggestion_model",
         "personal_suggestion_tag",
+        "phone_library_asset",
+        "phone_library_member",
+        "phone_library_publication",
+        "phone_library_source",
+        "phone_library_tag",
+        "phone_tag_alias",
+        "phone_tag_alias_event",
+        "phone_tag_mac_application_event",
+        "phone_tag_mac_outbound_intent",
         "photos_original_cache_entry",
         "place",
         "prediction",
@@ -128,6 +161,8 @@ enum CatalogSchemaExpectations {
         "tag_place_candidate",
         "training_run",
         "training_run_sample",
+        "video_analysis_feature",
+        "video_analysis_frame",
     ]
 
     static let businessIndexes = [
@@ -162,6 +197,7 @@ enum CatalogSchemaExpectations {
         "job_active_coalescing_uq",
         "job_queue_idx",
         "library_slimming_cluster_review_queue_idx",
+        "migration_import_item_batch_idx",
         "personal_prediction_review_rank_idx",
         "prediction_review_rank_idx",
         "recycle_entry_active_asset_uq",
@@ -180,6 +216,20 @@ enum CatalogSchemaExpectations {
         "training_run_media_kind_method_created_idx",
         "training_run_sample_asset_idx",
         "training_run_state_created_idx",
+        "idx_original_content_digest_sha",
+        "idx_photos_original_video_digest_sha",
+        "idx_video_analysis_frame_age",
+        "media_asset_binding_event_pair_idx",
+        "media_replica_media_idx",
+        "migration_completion_receipt_batch_idx",
+        "migration_import_apple_album_item_idx",
+        "migration_import_item_replica_fk_idx",
+        "migration_import_validation_batch_idx",
+        "migration_independent_backup_batch",
+        "phone_library_member_asset",
+        "phone_tag_alias_event_scope_idx",
+        "phone_tag_mac_application_event_asset_idx",
+        "phone_tag_mac_outbound_intent_asset_idx",
     ]
 
     static let columnsByTable: [String: [ColumnExpectation]] = [
@@ -340,6 +390,7 @@ enum CatalogSchemaExpectations {
             .init(name: "relative_path", type: "TEXT", notNull: true, defaultValue: nil, primaryKeyOrder: 2),
             .init(name: "parent_relative_path", type: "TEXT", notNull: false, defaultValue: nil, primaryKeyOrder: 0),
             .init(name: "name", type: "TEXT", notNull: true, defaultValue: nil, primaryKeyOrder: 0),
+            .init(name: "source_ordinal", type: "INTEGER", notNull: true, defaultValue: "0", primaryKeyOrder: 0),
         ],
         "contextual_tag_feed": [
             .init(name: "id", type: "TEXT", notNull: true, defaultValue: nil, primaryKeyOrder: 1),
@@ -397,6 +448,8 @@ enum CatalogSchemaExpectations {
             .init(name: "media_kind", type: "TEXT", notNull: true, defaultValue: "'image'", primaryKeyOrder: 0),
             .init(name: "duration_ms", type: "INTEGER", notNull: false, defaultValue: nil, primaryKeyOrder: 0),
             .init(name: "file_modified_at_ms", type: "INTEGER", notNull: false, defaultValue: nil, primaryKeyOrder: 0),
+            .init(name: "video_metadata_version", type: "INTEGER", notNull: true, defaultValue: "0", primaryKeyOrder: 0),
+            .init(name: "video_technical_metadata_json", type: "TEXT", notNull: false, defaultValue: nil, primaryKeyOrder: 0),
         ],
         "asset_location": [
             .init(name: "asset_id", type: "TEXT", notNull: true, defaultValue: nil, primaryKeyOrder: 1),
@@ -629,6 +682,7 @@ enum CatalogSchemaExpectations {
             .init(name: "score", type: "REAL", notNull: true, defaultValue: nil, primaryKeyOrder: 0),
             .init(name: "state", type: "TEXT", notNull: true, defaultValue: nil, primaryKeyOrder: 0),
             .init(name: "created_at_ms", type: "INTEGER", notNull: true, defaultValue: nil, primaryKeyOrder: 0),
+            .init(name: "video_evidence_json", type: "TEXT", notNull: false, defaultValue: nil, primaryKeyOrder: 0),
         ],
         "recycle_entry": [
             .init(name: "id", type: "TEXT", notNull: true, defaultValue: nil, primaryKeyOrder: 1),
@@ -856,6 +910,7 @@ enum CatalogSchemaExpectations {
         "job_queue_idx": "job",
         "job_active_coalescing_uq": "job",
         "library_slimming_cluster_review_queue_idx": "library_slimming_cluster_review",
+        "migration_import_item_batch_idx": "migration_import_item",
         "personal_prediction_review_rank_idx": "personal_prediction",
         "prediction_review_rank_idx": "prediction",
         "training_run_method_created_idx": "training_run",
@@ -872,6 +927,15 @@ enum CatalogSchemaExpectations {
     ]
 
     static let indexes: [IndexExpectation] = [
+        .init(
+            name: "migration_import_item_batch_idx",
+            keyColumns: [
+                .init(name: "migration_id", descending: false, collation: "BINARY"),
+                .init(name: "media_id", descending: false, collation: "BINARY"),
+            ],
+            unique: false,
+            partialPredicateSQL: ""
+        ),
         .init(
             name: "asset_favorite_state_favorite_idx",
             keyColumns: [

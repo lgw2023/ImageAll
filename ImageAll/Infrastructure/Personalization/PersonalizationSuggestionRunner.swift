@@ -47,7 +47,7 @@ enum PersonalizationSuggestionRunner {
     ) -> Task<Void, Never> {
         Task {
             while !Task.isCancelled {
-                switch await runOneStepResult(review: review, refresh: refresh) {
+                switch await runOneStepResult(review: review, refresh: refresh, allowCohort: true) {
                 case .busy:
                     try? await Task.sleep(nanoseconds: refreshIntervalNs)
                 case let .completed(didWork):
@@ -84,7 +84,8 @@ enum PersonalizationSuggestionRunner {
 
     private static func runOneStepResult(
         review: any PersonalizationReviewPort,
-        refresh: (@MainActor () async -> Void)?
+        refresh: (@MainActor () async -> Void)?,
+        allowCohort: Bool = false
     ) async -> StepResult {
         guard inFlightGate.tryEnter() else { return .busy }
         defer { inFlightGate.leave() }
@@ -103,8 +104,9 @@ enum PersonalizationSuggestionRunner {
         }
         defer { refreshTicker?.cancel() }
 
-        return .completed(
-            (try? await review.runPendingSuggestionJobsAsync(maxSteps: 1)) ?? false
-        )
+        if allowCohort {
+            return .completed((try? await review.runNextSuggestionCohortAsync()) ?? false)
+        }
+        return .completed((try? await review.runPendingSuggestionJobsAsync(maxSteps: 1)) ?? false)
     }
 }

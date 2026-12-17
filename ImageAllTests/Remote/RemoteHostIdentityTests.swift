@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import XCTest
 @testable import ImageAll
 
@@ -7,14 +8,23 @@ import XCTest
 /// succeed with a usable TLS `SecIdentity`, not silently fall back to cleartext. A regression
 /// here would make ADR-044's "TRY hard to make TLS work" promise silently false.
 final class RemoteHostIdentityTests: XCTestCase {
-    func testLoadOrCreateProducesAUsableTLSIdentityAndStableHostID() {
+    func testLoadOrCreateProducesAUsableTLSIdentityAndStableHostID() throws {
         let suiteName = "RemoteHostIdentityTests-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             return XCTFail("failed to create isolated UserDefaults suite")
         }
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let first = RemoteHostIdentity.loadOrCreate(defaults: defaults)
+        let root = try StartupTestSupport.makeTempRoot(testCase: self)
+        let password = UUID().uuidString
+        var fixture: SecKeychain?
+        let status = SecKeychainCreate(root.appendingPathComponent("tls.keychain").path,
+                                       UInt32(password.utf8.count), password, false, nil, &fixture)
+        XCTAssertEqual(status, errSecSuccess)
+        let keychain = try XCTUnwrap(fixture)
+        defer { SecKeychainDelete(keychain) }
+
+        let first = RemoteHostIdentity.loadOrCreate(defaults: defaults, keychain: keychain)
 
         XCTAssertTrue(
             first.usesTLS,
@@ -29,7 +39,7 @@ final class RemoteHostIdentityTests: XCTestCase {
 
         // A second call (same UserDefaults suite, same Keychain) must reuse the persisted
         // hostID and certificate rather than minting a new identity every launch.
-        let second = RemoteHostIdentity.loadOrCreate(defaults: defaults)
+        let second = RemoteHostIdentity.loadOrCreate(defaults: defaults, keychain: keychain)
         XCTAssertEqual(second.hostID, first.hostID)
         XCTAssertEqual(second.certificateFingerprintSHA256, first.certificateFingerprintSHA256)
         XCTAssertTrue(second.usesTLS)

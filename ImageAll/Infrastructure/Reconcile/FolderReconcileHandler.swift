@@ -8,7 +8,18 @@ struct FolderReconcileSourceAccessService: Sendable {
     var onScopeStart: (@Sendable () -> Void)?
     var onScopeStop: (@Sendable () -> Void)?
 
-    func withActiveSourceRootURL<T>(sourceID: UUID, perform: (URL) throws -> T) throws -> T {
+    func withActiveSourceRootURL<T>(sourceID: UUID, allowManagedPhoneSource: Bool = true, perform: (URL) throws -> T) throws -> T {
+        try withActiveSourceRoot(sourceID: sourceID, allowManagedPhoneSource: allowManagedPhoneSource) { url, _ in
+            try perform(url)
+        }
+    }
+
+    func withActiveSourceRoot<T>(
+        sourceID: UUID, allowManagedPhoneSource: Bool, perform: (URL, Data) throws -> T
+    ) throws -> T {
+        if !allowManagedPhoneSource, try repository.isManagedPhoneSource(sourceID) {
+            throw FolderReconcileHandlerError.sourceUnavailable
+        }
         switch try repository.lookupSource(id: sourceID) {
         case .notFound, .wrongKind:
             throw FolderReconcileHandlerError.sourceUnavailable
@@ -29,7 +40,7 @@ struct FolderReconcileSourceAccessService: Sendable {
 
     private func resolveAccess<T>(
         source: StoredFolderSourceRecord,
-        perform: (URL) throws -> T
+        perform: (URL, Data) throws -> T
     ) throws -> T {
         let resolved: BookmarkResolveResult
         do {
@@ -74,22 +85,23 @@ struct FolderReconcileSourceAccessService: Sendable {
             throw FolderReconcileHandlerError.authorizationRequired
         }
 
-        if resolved.isStale {
-            do {
-                try refreshStaleBookmarkInCurrentScope(sourceID: source.id, resolvedURL: resolved.url)
-            } catch {
-                throw FolderReconcileHandlerError.authorizationRequired
-            }
+        let bookmark: Data
+        do {
+            bookmark = try resolved.isStale
+                ? refreshStaleBookmarkInCurrentScope(sourceID: source.id, resolvedURL: resolved.url)
+                : source.bookmark
+        } catch {
+            throw FolderReconcileHandlerError.authorizationRequired
         }
 
-        return try perform(resolved.url)
+        return try perform(resolved.url, bookmark)
     }
 
     func validateRootContinuity(at url: URL) -> FolderRootValidationOutcome {
         rootValidator.validateRoot(at: url)
     }
 
-    private func refreshStaleBookmarkInCurrentScope(sourceID: UUID, resolvedURL: URL) throws {
+    private func refreshStaleBookmarkInCurrentScope(sourceID: UUID, resolvedURL: URL) throws -> Data {
         let newBookmark: Data
         do {
             newBookmark = try bookmarkPort.createReadOnlyBookmark(for: resolvedURL)
@@ -103,6 +115,7 @@ struct FolderReconcileSourceAccessService: Sendable {
             bookmark: newBookmark,
             nowMs: clock.nowMs
         )
+        return newBookmark
     }
 
     private func persistAccessObservation(
@@ -132,6 +145,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
     let fileResourceReader: any FolderFileResourceReading
     let enumerationResourceReader: any FolderEnumerationResourceReading
     let interactiveIOGate: InteractiveIOPriorityGate?
+    let incrementalTracker: FolderIncrementalReconcileTracker?
 
     var kind: String { FolderReconcileJobFactory.kind }
     var supportedPayloadVersions: Set<Int> { [FolderReconcileJobFactory.payloadVersion] }
@@ -142,13 +156,15 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
         enumerationConfig: FolderEnumerationConfig = .productionDefault,
         fileResourceReader: any FolderFileResourceReading = FoundationFolderFileResourceReader(),
         enumerationResourceReader: any FolderEnumerationResourceReading = FoundationEnumerationResourceReader(),
-        interactiveIOGate: InteractiveIOPriorityGate? = nil
+        interactiveIOGate: InteractiveIOPriorityGate? = nil,
+        incrementalTracker: FolderIncrementalReconcileTracker? = nil
     ) {
         self.rootAccess = rootAccess
         self.enumerationConfig = enumerationConfig
         self.fileResourceReader = fileResourceReader
         self.enumerationResourceReader = enumerationResourceReader
         self.interactiveIOGate = interactiveIOGate
+        self.incrementalTracker = incrementalTracker
     }
 
     func execute(
@@ -280,15 +296,84 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
         let classifier = FolderMediaClassifier(resourceReader: fileResourceReader)
 
         do {
-            try rootAccess.withActiveSourceRootURL(sourceID: sourceID) { rootURL in
+            try rootAccess.withActiveSourceRoot(sourceID: sourceID, allowManagedPhoneSource: false) { rootURL, bookmark in
+                let watcher = incrementalTracker?.session(sourceID: sourceID, root: FolderIncrementalRoot(rootURL))
+                var isRunning = true
+                if let incrementalTracker, let plan = incrementalTracker.plan(
+                    sourceID: sourceID, session: watcher, jobID: lease.jobID, begin: begin
+                ), let read = try readIncrementalObservations(
+                    plan: plan, rootURL: rootURL, classifier: classifier,
+                    retryUnstable: { paths in
+                        incrementalTracker.shouldRetryUnstableRead(sourceID: sourceID, plan: plan, unstablePaths: paths)
+                    },
+                    atWorkBoundary: {
+                        // Renew the lease and honor pause/cancel without publishing a partial burst.
+                        let flushed = try flushBatch(
+                            lease: lease, sourceID: sourceID, generation: begin.generation,
+                            startedDirtyEpoch: begin.startedDirtyEpoch, checkpoint: currentCheckpoint,
+                            observations: &pendingObservations, context: context
+                        )
+                        currentCheckpoint = flushed.checkpoint
+                        isRunning = flushed.jobSnapshot.state == .running
+                        return isRunning
+                    }
+                ),
+                   case .valid = rootAccess.validateRootContinuity(at: rootURL) {
+                    do {
+                        let result = try incrementalTracker.finishIncremental(
+                            sourceID: sourceID, plan: plan, unstablePaths: read.unstablePaths
+                        ) { epoch, deferredPaths, hasUnprocessedStartedPaths in
+                            func canPublish(_ path: String) -> Bool {
+                                deferredPaths?.contains { $0.utf8.elementsEqual(path.utf8) } != true
+                            }
+                            let observations = read.observations.filter { canPublish($0.relativePath) }
+                            let absentPaths = read.absentPaths.filter(canPublish)
+                            let checkpoint = FolderReconcileCheckpointV1(
+                                generation: begin.generation, startedDirtyEpoch: begin.startedDirtyEpoch,
+                                attempt: lease.attempts, enumeratedEntries: observations.count + absentPaths.count,
+                                candidateFiles: observations.count, committedAssets: observations.count,
+                                unsupportedAssets: observations.count { $0.availability == .unsupported },
+                                unreadableAssets: observations.count { $0.availability == .unreadable }
+                            )
+                            return try context.reconcileBatch.completeGeneration(.init(
+                                lease: lease, sourceID: sourceID, generation: begin.generation,
+                                startedDirtyEpoch: begin.startedDirtyEpoch, checkpoint: checkpoint,
+                                leaseDurationMs: context.leaseDurationMs,
+                                incremental: .init(bookmark: bookmark, observations: observations, absentPaths: absentPaths,
+                                                   knownCurrentDirtyEpoch: epoch,
+                                                   hasUnprocessedStartedPaths: hasUnprocessedStartedPaths)
+                            ))
+                        }
+                        if let result {
+                            currentCheckpoint = result.checkpoint
+                            return
+                        }
+                    } catch FolderReconcileRepositoryError.incrementalUnavailable {
+                        // The lease and generation remain usable for ordinary traversal.
+                    }
+                }
+                guard isRunning else { return }
+
                 let session = FolderDirectoryEnumerator(
                     rootURL: rootURL,
                     config: enumerationConfig,
                     resourceReader: enumerationResourceReader
                 ).makeSession()
 
-                func processNextEntry() throws -> Bool {
-                    guard let entry = try session.nextEntry() else { return false }
+                func nextEntryWithProbe() throws -> (FolderEnumerationEntryKind, FolderReusableObservationProbe?)? {
+                    try autoreleasepool {
+                        guard let entry = try session.nextEntry() else { return nil }
+                        guard case let .candidateFile(relativePath, fileName) = entry else { return (entry, nil) }
+                        let live = fileResourceReader.snapshot(for: rootURL.appendingPathComponent(relativePath))
+                        guard let sizeBytes = live.sizeBytes, let modifiedAtNs = live.modifiedAtNs else { return (entry, nil) }
+                        return (entry, FolderReusableObservationProbe(
+                            relativePath: relativePath, fileName: fileName, sizeBytes: sizeBytes,
+                            modifiedAtNs: modifiedAtNs, resourceID: live.resourceID
+                        ))
+                    }
+                }
+
+                func processEntry(_ entry: FolderEnumerationEntryKind, reusableObservation: FolderReconcileAssetObservation?) throws {
                     currentCheckpoint = incrementEnumerated(currentCheckpoint)
 
                     switch entry {
@@ -298,24 +383,6 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                         throw FolderReconcileTraversalFailure.unsafeRelativePath
                     case let .candidateFile(relativePath, fileName):
                         currentCheckpoint = incrementCandidate(currentCheckpoint)
-                        let fileURL = rootURL.appendingPathComponent(relativePath)
-                        let liveSizeBytes = fileResourceReader.fileSizeBytes(for: fileURL)
-                        let liveModifiedAtNs = fileResourceReader.modifiedAtNs(for: fileURL)
-                        let liveResourceID = fileResourceReader.resourceIdentifier(for: fileURL)
-                        let reusableObservation: FolderReconcileAssetObservation?
-                        if let liveSizeBytes, let liveModifiedAtNs {
-                            reusableObservation = try context.reconcileBatch.lookupReusableObservation(
-                                sourceID: sourceID,
-                                relativePath: relativePath,
-                                fileName: fileName,
-                                sizeBytes: liveSizeBytes,
-                                modifiedAtNs: liveModifiedAtNs,
-                                resourceID: liveResourceID
-                            )
-                        } else {
-                            reusableObservation = nil
-                        }
-
                         if let reusableObservation {
                             pendingObservations.append(reusableObservation)
                             switch reusableObservation.availability {
@@ -327,7 +394,8 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                                 currentCheckpoint = incrementCommitted(currentCheckpoint)
                             }
                         } else {
-                            switch classifier.classify(fileURL: fileURL, fileName: fileName, relativePath: relativePath) {
+                            let fileURL = rootURL.appendingPathComponent(relativePath)
+                            switch classifier.classify(fileURL: fileURL, fileName: fileName) {
                             case .ignored:
                                 currentCheckpoint = incrementIgnored(currentCheckpoint)
                             case let .available(metadata):
@@ -378,26 +446,47 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                             }
                         }
                     }
-                    return true
                 }
 
-                while true {
-                    // One guarded item includes directory lookup, metadata,
-                    // decode, and source hashing. A recycle request prevents
-                    // the next item from starting and waits until this one has
-                    // released its HDD read lease.
-                    let processed: Bool
-                    if let interactiveIOGate {
-                        processed = try interactiveIOGate.withBackgroundWork {
-                            try processNextEntry()
+                while !session.isFinished {
+                    var entries: [(kind: FolderEnumerationEntryKind, probeIndex: Int?)] = []
+                    var probes: [FolderReusableObservationProbe] = []
+                    var candidateCount = 0
+                    var reachedWorkBoundary = false
+                    let candidateLimit = max(1, min(
+                        FolderEnumerationConfig.productionDefault.assetBatchLimit,
+                        enumerationConfig.assetBatchLimit - pendingObservations.count
+                    ))
+                    repeat {
+                        // Recycle can take over between individual source reads.
+                        let next: (FolderEnumerationEntryKind, FolderReusableObservationProbe?)?
+                        if let interactiveIOGate {
+                            next = try interactiveIOGate.withBackgroundWork(nextEntryWithProbe)
+                        } else {
+                            next = try nextEntryWithProbe()
                         }
-                    } else {
-                        processed = try processNextEntry()
+                        guard let (entry, probe) = next else { break }
+                        entries.append((entry, probe == nil ? nil : probes.count))
+                        if let probe { probes.append(probe) }
+                        if case .candidateFile = entry { candidateCount += 1 }
+                        reachedWorkBoundary = session.needsBoundaryFlush
+                    } while !session.isFinished && !reachedWorkBoundary && candidateCount < candidateLimit
+                    guard !entries.isEmpty else { break }
+
+                    let reusable = try context.reconcileBatch.lookupReusableObservations(sourceID: sourceID, probes: probes)
+                    for entry in entries {
+                        let observation = entry.probeIndex.flatMap { reusable[$0] }
+                        if let interactiveIOGate, observation == nil, case .candidateFile = entry.kind {
+                            try interactiveIOGate.withBackgroundWork {
+                                try autoreleasepool { try processEntry(entry.kind, reusableObservation: observation) }
+                            }
+                        } else {
+                            try autoreleasepool { try processEntry(entry.kind, reusableObservation: observation) }
+                        }
                     }
-                    guard processed else { break }
 
                     if pendingObservations.count >= enumerationConfig.assetBatchLimit
-                        || session.needsBoundaryFlush
+                        || reachedWorkBoundary
                     {
                         let flushed = try flushBatch(
                             lease: lease,
@@ -440,7 +529,7 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                 }
 
                 if finalFlush.jobSnapshot.state == .running {
-                    _ = try context.reconcileBatch.completeGeneration(
+                    let result = try context.reconcileBatch.completeGeneration(
                         FolderCompleteGenerationInput(
                             lease: lease,
                             sourceID: sourceID,
@@ -450,6 +539,9 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
                             leaseDurationMs: context.leaseDurationMs
                         )
                     )
+                    if let watcher, FolderIncrementalRoot(rootURL) == watcher.root {
+                        incrementalTracker?.finishedFullScan(sourceID: sourceID, session: watcher, result: result)
+                    }
                 }
             }
         } catch FolderReconcileTraversalFailure.unsafeRelativePath {
@@ -493,6 +585,73 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
             progress: JobProgress(completed: finalProgress, total: nil),
             settledByHandler: true
         )
+    }
+
+    private func readIncrementalObservations(
+        plan: FolderIncrementalReconcileTracker.Plan, rootURL: URL, classifier: FolderMediaClassifier,
+        retryUnstable: (([String]) -> Bool)?,
+        atWorkBoundary: () throws -> Bool
+    ) throws -> (observations: [FolderReconcileAssetObservation], absentPaths: [String], unstablePaths: [String])? {
+        let root = plan.session.root
+        let workUnitLimit = 16
+        let needsBoundaries = plan.paths.count > workUnitLimit
+        func canContinue(at offset: Int) throws -> Bool {
+            guard needsBoundaries, offset > 0, offset.isMultiple(of: workUnitLimit) else { return true }
+            return try atWorkBoundary()
+        }
+        var observations: [FolderReconcileAssetObservation] = []
+        var absentPaths: [String] = []
+        var identities: [FolderIncrementalPathIdentity] = []
+        for (offset, path) in plan.paths.enumerated() {
+            guard try canContinue(at: offset) else { return nil }
+            func read() -> (FolderReconcileAssetObservation?, FolderIncrementalPathIdentity)? {
+                guard let name = RelativePathRules.fileName(from: path),
+                      !ApprovedSourceMediaTypes.shouldSkipUnsupportedFileName(name),
+                      let identity = FolderIncrementalPathIdentity(root: root, relativePath: path) else { return nil }
+                guard identity.isPresent else { return (nil, identity) }
+                let url = rootURL.appendingPathComponent(path)
+                let availability: AssetAvailability
+                let metadata: FolderMediaMetadata
+                switch classifier.classify(fileURL: url, fileName: name) {
+                case let .available(value): (availability, metadata) = (.available, value)
+                case let .unsupported(value): (availability, metadata) = (.unsupported, value)
+                case let .unreadable(value): (availability, metadata) = (.unreadable, value)
+                case .ignored: return nil
+                }
+                guard metadata.hasProvenFingerprint, metadata.resourceID != nil else { return nil }
+                return (makeObservation(relativePath: path, fileName: name, availability: availability, metadata: metadata), identity)
+            }
+
+            let result: (FolderReconcileAssetObservation?, FolderIncrementalPathIdentity)?
+            if let interactiveIOGate {
+                result = interactiveIOGate.withBackgroundWork { autoreleasepool(invoking: read) }
+            } else {
+                result = autoreleasepool(invoking: read)
+            }
+            guard let (observation, identity) = result else { return nil }
+            if let observation {
+                observations.append(observation)
+            } else {
+                absentPaths.append(path)
+            }
+            identities.append(identity)
+        }
+        guard FolderIncrementalRoot(rootURL) == root else { return nil }
+        var unstablePaths: [String] = []
+        for (offset, path) in plan.paths.enumerated() {
+            guard try canContinue(at: plan.paths.count + offset) else { return nil }
+            let matches = autoreleasepool {
+                FolderIncrementalPathIdentity(root: root, relativePath: path) == identities[offset]
+            }
+            if !matches { unstablePaths.append(path) }
+        }
+        // A write can race the first read before its event is delivered.
+        // Give small batches one more read with the same identity checks.
+        if !needsBoundaries, retryUnstable?(unstablePaths) == true {
+            return try readIncrementalObservations(plan: plan, rootURL: rootURL, classifier: classifier,
+                                                  retryUnstable: nil, atWorkBoundary: atWorkBoundary)
+        }
+        return (observations, absentPaths, unstablePaths)
     }
 
     private func requireProvenFingerprint(_ metadata: FolderMediaMetadata) throws {
@@ -658,6 +817,8 @@ struct FolderReconcileHandler: LeaseBoundJobHandler {
             height: metadata.height,
             mediaCreatedAtMs: metadata.mediaCreatedAtMs,
             location: metadata.location,
+            videoMetadataVersion: metadata.videoMetadataVersion,
+            videoTechnicalMetadata: metadata.videoTechnicalMetadata,
             availability: availability,
             sizeBytes: metadata.sizeBytes,
             modifiedAtNs: metadata.modifiedAtNs,

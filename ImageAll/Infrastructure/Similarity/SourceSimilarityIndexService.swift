@@ -130,44 +130,19 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
         universeAssetIDs: [UUID],
         mediaKind: MediaKind
     ) throws -> SourceSimilarityCandidatePlan {
-        let seeds = Array(Set(seedAssetIDs))
-        let universe = Array(Set(universeAssetIDs).union(seeds))
-        guard !seeds.isEmpty, !universe.isEmpty else { return .fullUniverse }
-
+        let seeds = Set(seedAssetIDs)
+        guard !seeds.isEmpty else { return .fullUniverse }
+        let orderedUniverse = orderedSimilarityAssetIDs(universeAssetIDs, including: seeds)
         let thresholds = thresholdReader.thresholds().clamped()
-
-        let lookup: (assetSourceMap: [UUID: UUID], sourceRows: [UUID: SourceSimilarityIndexRow])? =
-            try database.pool.read { db in
-                guard let map = try Self.assetSourceMap(db, assetIDs: universe),
-                      map.count == universe.count
-                else {
-                    return nil
-                }
-                var rows: [UUID: SourceSimilarityIndexRow] = [:]
-                for sourceID in Set(map.values) {
-                    guard let row = try Self.fetchRow(
-                        db,
-                        sourceID: sourceID,
-                        mediaKind: mediaKind
-                    ) else { return nil }
-                    rows[sourceID] = row
-                }
-                return (map, rows)
-            }
+        let lookup = try database.pool.read { db in
+            try Self.indexedSeedSources(db, universe: orderedUniverse, seeds: seeds, mediaKind: mediaKind, thresholds: thresholds)
+        }
         guard let lookup else { return .fullUniverse }
 
-        for row in lookup.sourceRows.values {
-            guard row.state == SourceSimilarityIndexState.ready.rawValue,
-                  Self.isCompatible(row: row, thresholds: thresholds)
-            else {
-                return .fullUniverse
-            }
-        }
-
-        var neighborLookups: [(sourceID: UUID, neighborKeys: [Int64])] = []
+        var anchorsBySource: [UUID: Set<UInt64>] = [:]
         for seed in seeds {
-            guard let sourceID = lookup.assetSourceMap[seed],
-                  let row = lookup.sourceRows[sourceID],
+            guard let sourceKey = lookup.seedSources[seed],
+                  let row = lookup.sourceRows[sourceKey],
                   let firstPlane = row.lshPlanes.first
             else {
                 return .fullUniverse
@@ -178,50 +153,155 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
                 return .fullUniverse
             }
             let key = FeaturePrintLSH.bucketKey(vector: vector, planes: row.lshPlanes)
-            let neighbors = FeaturePrintLSH.neighborKeys(
-                key: key,
-                bitCount: row.lshBitCount,
-                maxHamming: SourceSimilarityIndexPolicy.neighborMaxHamming
-            ).map { Int64(bitPattern: $0) }
-            neighborLookups.append((sourceID, neighbors))
+            anchorsBySource[row.sourceID, default: []].insert(key)
         }
 
-        let universeSet = Set(universe)
-        var candidates = Set(seeds)
+        var candidates = seeds
+        var scope = RecallScope(orderedUniverse)
         try database.pool.read { db in
-            for (sourceID, neighborKeys) in neighborLookups {
-                guard !neighborKeys.isEmpty else { continue }
-                let placeholders = Array(repeating: "?", count: neighborKeys.count).joined(separator: ", ")
-                var arguments: [DatabaseValueConvertible?] = [
-                    sourceID.uuidString.lowercased(),
-                    mediaKind.rawValue,
-                ]
-                arguments.append(contentsOf: neighborKeys as [DatabaseValueConvertible?])
-                let rows = try Row.fetchAll(
-                    db,
-                    sql: """
-                    SELECT bm.asset_id AS asset_id
-                    FROM source_similarity_bucket_member bm
-                    JOIN asset a ON a.id = bm.asset_id
-                    WHERE bm.source_id = ?
-                        AND bm.media_kind = ?
-                        AND bm.bucket_key IN (\(placeholders))
-                        AND bm.content_revision = a.content_revision
-                    """,
-                    arguments: StatementArguments(arguments)
+            let batchSize = 256
+            for (sourceID, anchors) in anchorsBySource {
+                // All compatible indexes use the same bit count. Each bucket contributes
+                // the same candidates for every seed whose neighborhood includes it.
+                var neighborKeys = Set<Int64>()
+                for key in anchors {
+                    neighborKeys.formUnion(FeaturePrintLSH.neighborKeys(
+                        key: key,
+                        bitCount: SourceSimilarityIndexPolicy.lshBitCount,
+                        maxHamming: SourceSimilarityIndexPolicy.neighborMaxHamming
+                    ).lazy.map { Int64(bitPattern: $0) })
+                }
+                let keys = neighborKeys.sorted()
+                let sourceKey = sourceID.uuidString.lowercased()
+                if let source = lookup.sourceRows[sourceKey], source.indexedCount > orderedUniverse.count,
+                   try Self.bucketRowsReachScopeSize(
+                    db, sourceKey: sourceKey, mediaKind: mediaKind, keys: keys, scopeSize: orderedUniverse.count
+                   ) {
+                    try Self.collectScopedCandidates(
+                        db, sourceKey: sourceKey, mediaKind: mediaKind, universe: orderedUniverse,
+                        neighborKeys: neighborKeys, candidates: &candidates
+                    )
+                    continue
+                }
+                for start in stride(from: 0, to: keys.count, by: batchSize) {
+                    let batch = keys[start..<min(start + batchSize, keys.count)]
+                    let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                    var arguments = StatementArguments([sourceKey, mediaKind.rawValue])
+                    arguments += StatementArguments(batch)
+                    let rows = try Row.fetchCursor(
+                        db,
+                        sql: """
+                        SELECT bm.asset_id AS asset_id
+                        FROM source_similarity_bucket_member bm
+                        JOIN asset a ON a.id = bm.asset_id
+                        WHERE bm.source_id = ?
+                            AND bm.media_kind = ?
+                            AND bm.bucket_key IN (\(placeholders))
+                            AND bm.content_revision = a.content_revision
+                        """,
+                        arguments: arguments
+                    )
+                    while let row = try rows.next() {
+                        let raw: String = row["asset_id"]
+                        guard let assetID = UUID(uuidString: raw), scope.contains(assetID) else { continue }
+                        candidates.insert(assetID)
+                    }
+                }
+            }
+        }
+        return .restricted(candidates: candidates.sorted())
+    }
+
+    private struct RecallScope {
+        private let orderedIDs: [UUID]
+        private var members: Set<UUID>?
+        private var remainingSearches = 32
+
+        init(_ orderedIDs: [UUID]) {
+            self.orderedIDs = orderedIDs
+        }
+
+        mutating func contains(_ id: UUID) -> Bool {
+            // Avoid a full membership table when only a few bucket rows match.
+            if let members { return members.contains(id) }
+            if remainingSearches == 0 {
+                let members = Set(orderedIDs)
+                self.members = members
+                return members.contains(id)
+            }
+            remainingSearches -= 1
+            var lower = 0
+            var upper = orderedIDs.count
+            while lower < upper {
+                let mid = lower + (upper - lower) / 2
+                if orderedIDs[mid] < id {
+                    lower = mid + 1
+                } else {
+                    upper = mid
+                }
+            }
+            return lower < orderedIDs.count && orderedIDs[lower] == id
+        }
+    }
+
+    private static func bucketRowsReachScopeSize(
+        _ db: Database,
+        sourceKey: String,
+        mediaKind: MediaKind,
+        keys: [Int64],
+        scopeSize: Int
+    ) throws -> Bool {
+        // Probe the covering bucket index only until visiting the requested IDs would be cheaper.
+        var remaining = scopeSize
+        let batchSize = 256
+        for start in stride(from: 0, to: keys.count, by: batchSize) {
+            let batch = keys[start..<min(start + batchSize, keys.count)]
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            var arguments = StatementArguments([sourceKey, mediaKind.rawValue])
+            arguments += StatementArguments(batch)
+            arguments += [remaining]
+            let count = try Int.fetchOne(db, sql: """
+                SELECT count(*) FROM (
+                    SELECT 1 FROM source_similarity_bucket_member
+                    WHERE source_id = ? AND media_kind = ? AND bucket_key IN (\(placeholders))
+                    LIMIT ?
                 )
-                for row in rows {
-                    let raw: String = row["asset_id"]
-                    guard let assetID = UUID(uuidString: raw), universeSet.contains(assetID) else { continue }
+                """, arguments: arguments) ?? 0
+            remaining -= count
+            if remaining == 0 { return true }
+        }
+        return false
+    }
+
+    private static func collectScopedCandidates(
+        _ db: Database,
+        sourceKey: String,
+        mediaKind: MediaKind,
+        universe: [UUID],
+        neighborKeys: Set<Int64>,
+        candidates: inout Set<UUID>
+    ) throws {
+        let batchSize = 512
+        for start in stride(from: 0, to: universe.count, by: batchSize) {
+            try autoreleasepool {
+                let keys = universe[start..<min(start + batchSize, universe.count)].map { $0.uuidString.lowercased() }
+                let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+                var arguments = StatementArguments([sourceKey, mediaKind.rawValue])
+                arguments += StatementArguments(keys)
+                let rows = try Row.fetchCursor(db, sql: """
+                    SELECT bm.asset_id, bm.bucket_key
+                    FROM source_similarity_bucket_member bm
+                    CROSS JOIN asset a ON a.id = bm.asset_id
+                    WHERE bm.source_id = ? AND bm.media_kind = ? AND bm.asset_id IN (\(placeholders))
+                        AND bm.content_revision = a.content_revision
+                    """, arguments: arguments)
+                while let row = try rows.next() {
+                    guard neighborKeys.contains(row["bucket_key"]),
+                          let assetID = UUID(uuidString: row["asset_id"]) else { continue }
                     candidates.insert(assetID)
                 }
             }
         }
-        return .restricted(
-            candidates: Array(candidates).sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            }
-        )
     }
 
     private static func isCompatible(
@@ -236,25 +316,43 @@ struct SourceSimilarityIndexService: SourceSimilarityIndexPort {
             && abs(row.featurePrintMaxL2 - thresholds.featurePrintMaxL2Distance) < 0.0001
     }
 
-    fileprivate static func assetSourceMap(_ db: Database, assetIDs: [UUID]) throws -> [UUID: UUID]? {
-        guard !assetIDs.isEmpty else { return [:] }
-        let idStrings = assetIDs.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: idStrings.count).joined(separator: ", ")
-        let rows = try Row.fetchAll(
-            db,
-            sql: "SELECT id, source_id FROM asset WHERE id IN (\(placeholders))",
-            arguments: StatementArguments(idStrings)
-        )
-        var result: [UUID: UUID] = [:]
-        for row in rows {
-            let rawID: String = row["id"]
-            let rawSourceID: String = row["source_id"]
-            guard let assetID = UUID(uuidString: rawID), let sourceID = UUID(uuidString: rawSourceID) else {
-                return nil
+    private static func indexedSeedSources(
+        _ db: Database,
+        universe: [UUID],
+        seeds: Set<UUID>,
+        mediaKind: MediaKind,
+        thresholds: NearDuplicateSceneThresholds
+    ) throws -> (seedSources: [UUID: String], sourceRows: [String: SourceSimilarityIndexRow])? {
+        let seedsByKey = Dictionary(uniqueKeysWithValues: seeds.map { ($0.uuidString.lowercased(), $0) })
+        var seedSources: [UUID: String] = [:]
+        var sourceRows: [String: SourceSimilarityIndexRow] = [:]
+        let batchSize = 512
+        for start in stride(from: 0, to: universe.count, by: batchSize) {
+            let end = min(start + batchSize, universe.count)
+            let batchIsReady = try autoreleasepool {
+                let keys = universe[start..<end].map { $0.uuidString.lowercased() }
+                let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+                let rows = try Row.fetchCursor(db, sql: "SELECT id, source_id FROM asset WHERE id IN (\(placeholders))",
+                    arguments: StatementArguments(keys))
+                var matched = 0
+                while let row = try rows.next() {
+                    let sourceKey: String = row["source_id"]
+                    if sourceRows[sourceKey] == nil {
+                        guard let sourceID = UUID(uuidString: sourceKey),
+                              let index = try fetchRow(db, sourceID: sourceID, mediaKind: mediaKind),
+                              index.state == SourceSimilarityIndexState.ready.rawValue,
+                              isCompatible(row: index, thresholds: thresholds)
+                        else { return false }
+                        sourceRows[sourceKey] = index
+                    }
+                    if let seed = seedsByKey[row["id"]] { seedSources[seed] = sourceKey }
+                    matched += 1
+                }
+                return matched == keys.count
             }
-            result[assetID] = sourceID
+            guard batchIsReady else { return nil }
         }
-        return result
+        return (seedSources, sourceRows)
     }
 
     fileprivate static func countAvailableAssets(
@@ -559,9 +657,13 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
             }
             var current = state!
             let progressTotal = current.totalAssetCount + 1
+            var assetPager: AssetPager?
+            // The persisted planes are fixed for this build. A resumed lease
+            // starts here with an empty cache and reloads them from the catalog.
+            var cachedPlanes: [[Float]]?
 
             while true {
-                if try hasControlRequest(jobID: lease.jobID) {
+                if try queue.controlRequest(forLease: lease) != .none {
                     return JobHandlerExecutionResult(
                         outcome: .continue,
                         checkpoint: try SourceSimilarityIndexJobFactory.encodeCheckpoint(current),
@@ -570,18 +672,17 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                 }
                 switch current.phase {
                 case .vectors:
-                    let batch = try listAssets(
-                        sourceID: sourceID,
-                        mediaKind: mediaKind,
-                        offset: current.nextOffset,
-                        limit: SourceSimilarityIndexJobFactory.vectorBatchSize
-                    )
+                    let pager = assetPager ?? AssetPager(pool: database.pool)
+                    assetPager = pager
+                    let batch = try pager.nextBatch(sourceID: sourceID, mediaKind: mediaKind, offset: current.nextOffset)
                     if batch.isEmpty {
+                        assetPager = nil
+                        cachedPlanes = nil
                         current.phase = .clustering
                         current.nextOffset = 0
                         continue
                     }
-                    var cachedPlanes: [[Float]]?
+                    var indexedMembers: [(member: Member, bucketKey: UInt64)] = []
                     for member in batch {
                         guard let vector = try? featureLoader.featureVector(assetID: member.assetID) else {
                             continue
@@ -589,11 +690,11 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                         if current.dimension == nil {
                             current.dimension = vector.count
                             try persistPlanes(
+                                lease: lease,
                                 sourceID: sourceID,
                                 mediaKind: mediaKind,
                                 dimension: vector.count
                             )
-                            cachedPlanes = nil
                         }
                         guard vector.count == current.dimension else { continue }
                         if cachedPlanes == nil {
@@ -604,59 +705,58 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
                         }
                         guard let planes = cachedPlanes, !planes.isEmpty else { continue }
                         let key = FeaturePrintLSH.bucketKey(vector: vector, planes: planes)
-                        try insertMember(
-                            sourceID: sourceID,
-                            mediaKind: mediaKind,
-                            assetID: member.assetID,
-                            contentRevision: member.contentRevision,
-                            bucketKey: key
-                        )
+                        indexedMembers.append((member, key))
                     }
                     current.nextOffset += batch.count
                     if let settled = try commitProgress(
                         lease: lease,
                         state: current,
-                        progressTotal: progressTotal
+                        progressTotal: progressTotal,
+                        businessWork: { db in
+                            try writeMembers(db, sourceID: sourceID, mediaKind: mediaKind, members: indexedMembers)
+                        }
                     ) {
                         return settled
                     }
                 case .clustering:
-                    let (clusterCount, indexedCount) = try clusterAndFinalize(
+                    let (assignments, indexedCount) = try clusterAssignments(
                         sourceID: sourceID,
                         mediaKind: mediaKind
                     )
                     let finalCheckpoint = try SourceSimilarityIndexJobFactory.encodeCheckpoint(current)
                     let finalProgress = JobProgress(completed: progressTotal, total: progressTotal)
-                    _ = try queue.commitLeaseProtectedBatch(
-                        input: SafeBatchCommitInput(
-                            lease: lease,
-                            outcome: .completed,
-                            checkpoint: finalCheckpoint,
-                            progress: finalProgress,
-                            leaseDurationMs: SourceSimilarityIndexJobFactory.leaseDurationMs
-                        )
-                    ) { db in
+                    let snapshot = try queue.commitLeaseProtectedBatch(lease: lease) { db in
+                        guard let persisted = try JobRowReader.fetchSnapshot(db, jobID: lease.jobID) else {
+                            throw JobQueueError.jobNotFound(lease.jobID)
+                        }
+                        guard persisted.controlRequest == .none else {
+                            return SafeBatchCommitInput(lease: lease, outcome: .continue,
+                                checkpoint: finalCheckpoint, progress: persisted.progress)
+                        }
+                        try writeAssignments(db, sourceID: sourceID, mediaKind: mediaKind, assignments: assignments)
                         try markReady(
                             db,
                             sourceID: sourceID,
                             mediaKind: mediaKind,
                             assetCount: current.totalAssetCount,
                             indexedCount: indexedCount,
-                            clusterCount: clusterCount,
+                            clusterCount: Set(assignments.groups.lazy.map(\.id)).count,
                             nowMs: clock.nowMs
                         )
+                        return SafeBatchCommitInput(lease: lease, outcome: .completed,
+                            checkpoint: finalCheckpoint, progress: finalProgress)
                     }
                     return JobHandlerExecutionResult(
-                        outcome: .completed,
+                        outcome: snapshot.state == .completed ? .completed : .continue,
                         checkpoint: finalCheckpoint,
-                        progress: finalProgress,
+                        progress: snapshot.progress,
                         settledByHandler: true
                     )
                 }
             }
         } catch {
             let message = String(describing: error)
-            try? database.pool.write { db in
+            try? queue.runLeaseProtectedTransaction(lease: lease) { db in
                 try markFailed(
                     db,
                     sourceID: sourceID,
@@ -679,38 +779,104 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         let contentRevision: Int
     }
 
-    private func listAssets(
-        sourceID: UUID,
-        mediaKind: MediaKind,
-        offset: Int,
-        limit: Int
-    ) throws -> [Member] {
-        try database.pool.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
+    private final class AssetPager: TransactionObserver {
+        private static let pageColumns: Set<String> = [
+            "id", "source_id", "media_kind", "locator_state", "availability",
+        ]
+
+        private struct Revision: Equatable {
+            let assets: UInt64
+            let otherConnections: Int64
+        }
+
+        private let pool: DatabasePool
+        // Accessed only on the writer. The cursor belongs to the job execution.
+        private var assetRevision: UInt64 = 0
+        private var anchor: (id: String, revision: Revision)?
+
+        init(pool: DatabasePool) {
+            self.pool = pool
+            pool.add(transactionObserver: self, extent: .observerLifetime)
+        }
+
+        func nextBatch(sourceID: UUID, mediaKind: MediaKind, offset: Int) throws -> [Member] {
+            let before = try revision()
+            let afterID = anchor.flatMap { $0.revision == before ? $0.id : nil }
+            let page = try readPage(sourceID: sourceID, mediaKind: mediaKind, offset: offset, afterID: afterID)
+            if let before, try revision() == before {
+                anchor = page.lastID.map { ($0, before) }
+                return page.members
+            }
+
+            // A commit may have raced the read. Re-read a speculative page using
+            // the checkpoint's offset so membership changes retain their old behavior.
+            anchor = nil
+            if afterID == nil { return page.members }
+            return try readPage(sourceID: sourceID, mediaKind: mediaKind, offset: offset, afterID: nil).members
+        }
+
+        private func revision() throws -> Revision? {
+            try pool.writeWithoutTransaction { db in
+                try Int64.fetchOne(db, sql: "PRAGMA main.data_version").map {
+                    Revision(assets: assetRevision, otherConnections: $0)
+                }
+            }
+        }
+
+        private func readPage(
+            sourceID: UUID, mediaKind: MediaKind, offset: Int, afterID: String?
+        ) throws -> (members: [Member], lastID: String?) {
+            try pool.read { db in
+                var sql = """
                 SELECT id, content_revision FROM asset
                 WHERE source_id = ? AND media_kind = ?
                   AND locator_state = 'current' AND availability = 'available'
-                ORDER BY id ASC
-                LIMIT ? OFFSET ?
-                """,
-                arguments: [
-                    sourceID.uuidString.lowercased(),
-                    mediaKind.rawValue,
-                    limit,
-                    offset,
-                ]
-            )
-            return rows.compactMap { row -> Member? in
-                let rawID: String = row["id"]
-                guard let assetID = UUID(uuidString: rawID) else { return nil }
-                return Member(assetID: assetID, contentRevision: row["content_revision"])
+                """
+                let limit = SourceSimilarityIndexJobFactory.vectorBatchSize
+                var arguments: StatementArguments = [sourceID.uuidString.lowercased(), mediaKind.rawValue]
+                if let afterID {
+                    sql += " AND id > ? ORDER BY id ASC LIMIT ?"
+                    arguments += [afterID, limit]
+                } else {
+                    sql += " ORDER BY id ASC LIMIT ? OFFSET ?"
+                    arguments += [limit, offset]
+                }
+                let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
+                let members = rows.compactMap { row -> Member? in
+                    guard let assetID = UUID(uuidString: row["id"]) else { return nil }
+                    return Member(assetID: assetID, contentRevision: row["content_revision"])
+                }
+                let lastID: String? = rows.count == members.count ? rows.last?["id"] : nil
+                return (members, lastID)
             }
         }
+
+        func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
+            guard eventKind.tableName == "asset" else { return false }
+            // Only membership and order can move the anchor. Each page still
+            // reads the current content revisions from its own snapshot.
+            if case let .update(_, columns) = eventKind {
+                return columns.isEmpty || !columns.isDisjoint(with: Self.pageColumns)
+            }
+            return true
+        }
+
+        func databaseDidChange() {
+            assetRevision &+= 1
+            stopObservingDatabaseChangesUntilNextTransaction()
+        }
+
+        func databaseDidChange(with event: DatabaseEvent) { databaseDidChange() }
+        func databaseDidCommit(_ db: Database) {}
+        func databaseDidRollback(_ db: Database) {}
     }
 
-    private func persistPlanes(sourceID: UUID, mediaKind: MediaKind, dimension: Int) throws {
+    private func persistPlanes(
+        lease: JobLeaseToken,
+        sourceID: UUID,
+        mediaKind: MediaKind,
+        dimension: Int
+    ) throws {
         guard let row = try database.pool.read({ db in
             try SourceSimilarityIndexService.fetchRow(
                 db,
@@ -723,7 +889,7 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         let seed = "\(row.policyVersion)|bits=\(row.lshBitCount)|dim=\(dimension)"
         let planes = FeaturePrintLSH.generatePlanes(seed: seed, bitCount: row.lshBitCount, dimension: dimension)
         let json = try JSONEncoder().encode(planes)
-        try database.pool.write { db in
+        try queue.runLeaseProtectedTransaction(lease: lease) { db in
             try db.execute(
                 sql: """
                 UPDATE source_similarity_index SET lsh_planes_json = ?, updated_at_ms = ?
@@ -765,128 +931,129 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         return row.featurePrintMaxL2
     }
 
-    private func insertMember(
+    private func writeMembers(
+        _ db: Database,
         sourceID: UUID,
         mediaKind: MediaKind,
-        assetID: UUID,
-        contentRevision: Int,
-        bucketKey: UInt64
+        members: [(member: Member, bucketKey: UInt64)]
     ) throws {
-        try database.pool.write { db in
-            try db.execute(
-                sql: """
-                INSERT INTO source_similarity_bucket_member (
-                    source_id, media_kind, asset_id, content_revision, bucket_key, cluster_id
-                ) VALUES (?, ?, ?, ?, ?, NULL)
-                ON CONFLICT(source_id, media_kind, asset_id) DO UPDATE SET
-                    content_revision = excluded.content_revision,
-                    bucket_key = excluded.bucket_key,
-                    cluster_id = NULL
-                """,
-                arguments: [
-                    sourceID.uuidString.lowercased(),
-                    mediaKind.rawValue,
-                    assetID.uuidString.lowercased(),
-                    contentRevision,
-                    Int64(bitPattern: bucketKey),
-                ]
-            )
+        guard !members.isEmpty else { return }
+        let sourceKey = sourceID.uuidString.lowercased()
+        let statement = try db.makeStatement(sql: """
+            INSERT INTO source_similarity_bucket_member (
+                source_id, media_kind, asset_id, content_revision, bucket_key, cluster_id
+            ) VALUES (?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(source_id, media_kind, asset_id) DO UPDATE SET
+                content_revision = excluded.content_revision,
+                bucket_key = excluded.bucket_key,
+                cluster_id = NULL
+            """)
+        for (member, bucketKey) in members {
+            try statement.execute(arguments: [sourceKey, mediaKind.rawValue, member.assetID.uuidString.lowercased(),
+                member.contentRevision, Int64(bitPattern: bucketKey)])
         }
     }
 
-    private func clusterAndFinalize(
+    private struct ClusterAssignments {
+        var members: [UUID] = []
+        var groups: [(id: String, endIndex: Int)] = []
+
+        mutating func append(members: [UUID], id: String) {
+            self.members.append(contentsOf: members)
+            groups.append((id, self.members.endIndex))
+        }
+    }
+
+    private func clusterAssignments(
         sourceID: UUID,
         mediaKind: MediaKind
-    ) throws -> (clusterCount: Int, indexedCount: Int) {
+    ) throws -> (assignments: ClusterAssignments, indexedCount: Int) {
         let maxL2 = try loadMaxL2(sourceID: sourceID, mediaKind: mediaKind)
-        let members = try database.pool.read { db -> [(assetID: UUID, bucketKey: Int64)] in
-            let rows = try Row.fetchAll(
+        let pruningLimit = SimilarityVectorMath.l2PruningLimit(radius: maxL2)
+        let (buckets, indexedCount) = try database.pool.read { db -> ([Int64: [UUID]], Int) in
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
                 SELECT asset_id, bucket_key
                 FROM source_similarity_bucket_member
                 WHERE source_id = ? AND media_kind = ?
+                ORDER BY bucket_key, asset_id
                 """,
                 arguments: [sourceID.uuidString.lowercased(), mediaKind.rawValue]
             )
-            return rows.compactMap { row -> (assetID: UUID, bucketKey: Int64)? in
+            var buckets: [Int64: [UUID]] = [:]
+            var count = 0
+            while let row = try rows.next() {
                 let rawID: String = row["asset_id"]
-                guard let assetID = UUID(uuidString: rawID) else { return nil }
-                let bucketKey: Int64 = row["bucket_key"]
-                return (assetID, bucketKey)
+                guard let assetID = UUID(uuidString: rawID) else { continue }
+                buckets[row["bucket_key"], default: []].append(assetID)
+                count += 1
             }
+            return (buckets, count)
         }
 
-        var byBucket: [Int64: [UUID]] = [:]
-        for member in members {
-            byBucket[member.bucketKey, default: []].append(member.assetID)
-        }
-
-        var clusterAssignments: [UUID: String] = [:]
-        for assetIDs in byBucket.values {
+        var clusterAssignments = ClusterAssignments()
+        for assetIDs in buckets.values {
             guard assetIDs.count >= 2 else { continue }
-            let sorted = assetIDs.sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
-            var vectors: [UUID: [Float]] = [:]
-            for assetID in sorted {
-                if let vector = try? featureLoader.featureVector(assetID: assetID) {
-                    vectors[assetID] = vector
-                }
-            }
-            var adjacency: [UUID: Set<UUID>] = Dictionary(uniqueKeysWithValues: sorted.map { ($0, []) })
-            for i in 0..<sorted.count {
-                guard let leftVector = vectors[sorted[i]] else { continue }
-                for j in (i + 1)..<sorted.count {
-                    guard let rightVector = vectors[sorted[j]],
-                          let distance = SimilarityVectorMath.l2Distance(leftVector, rightVector),
-                          distance <= maxL2
-                    else { continue }
-                    adjacency[sorted[i], default: []].insert(sorted[j])
-                    adjacency[sorted[j], default: []].insert(sorted[i])
-                }
+            // The covering index already ordered the canonical UUID strings within the bucket.
+            var unseen = assetIDs.compactMap { assetID -> (id: UUID, vector: [Float])? in
+                guard let vector = try? featureLoader.featureVector(assetID: assetID) else { return nil }
+                return (assetID, vector)
             }
 
-            var visited: Set<UUID> = []
-            for assetID in sorted {
-                if visited.contains(assetID) { continue }
-                var component: [UUID] = []
-                var stack = [assetID]
-                while let node = stack.popLast() {
-                    if visited.contains(node) { continue }
-                    visited.insert(node)
-                    component.append(node)
-                    for neighbor in adjacency[node] ?? [] where !visited.contains(neighbor) {
-                        stack.append(neighbor)
+            while let root = unseen.popLast() {
+                var component = [root]
+                var frontierIndex = 0
+                // A verified edge to an unseen asset extends this component. Pairs
+                // already discovered never need another edge to prove connectivity.
+                while frontierIndex < component.count, !unseen.isEmpty {
+                    let vector = component[frontierIndex].vector
+                    var index = 0
+                    while index < unseen.count {
+                        if let distance = SimilarityVectorMath.l2Distance(
+                            vector, unseen[index].vector, pruningLimit: pruningLimit
+                        ), distance <= maxL2 {
+                            unseen.swapAt(index, unseen.count - 1)
+                            component.append(unseen.removeLast())
+                        } else {
+                            index += 1
+                        }
                     }
+                    frontierIndex += 1
                 }
                 guard component.count >= 2 else { continue }
-                let sortedComponent = component.sorted {
-                    $0.uuidString.lowercased() < $1.uuidString.lowercased()
-                }
+                var sortedComponent = component.map(\.id)
+                sortedComponent.sort()
                 let clusterID = Self.stableClusterID(members: sortedComponent).uuidString.lowercased()
-                for member in sortedComponent {
-                    clusterAssignments[member] = clusterID
-                }
+                clusterAssignments.append(members: sortedComponent, id: clusterID)
             }
         }
+        return (clusterAssignments, indexedCount)
+    }
 
-        try database.pool.write { db in
-            for (assetID, clusterID) in clusterAssignments {
-                try db.execute(
-                    sql: """
-                    UPDATE source_similarity_bucket_member SET cluster_id = ?
-                    WHERE source_id = ? AND media_kind = ? AND asset_id = ?
-                    """,
-                    arguments: [
-                        clusterID,
-                        sourceID.uuidString.lowercased(),
-                        mediaKind.rawValue,
-                        assetID.uuidString.lowercased(),
-                    ]
-                )
+    private func writeAssignments(
+        _ db: Database,
+        sourceID: UUID,
+        mediaKind: MediaKind,
+        assignments: ClusterAssignments
+    ) throws {
+        let sourceKey = sourceID.uuidString.lowercased()
+        try db.execute(sql: """
+            UPDATE source_similarity_bucket_member SET cluster_id = NULL
+            WHERE source_id = ? AND media_kind = ? AND cluster_id IS NOT NULL
+            """, arguments: [sourceKey, mediaKind.rawValue])
+        guard !assignments.groups.isEmpty else { return }
+        let statement = try db.makeStatement(sql: """
+            UPDATE source_similarity_bucket_member SET cluster_id = ?
+            WHERE source_id = ? AND media_kind = ? AND asset_id = ?
+            """)
+        var startIndex = assignments.members.startIndex
+        for cluster in assignments.groups {
+            for assetID in assignments.members[startIndex..<cluster.endIndex] {
+                try statement.execute(arguments: [cluster.id, sourceKey, mediaKind.rawValue, assetID.uuidString.lowercased()])
             }
+            startIndex = cluster.endIndex
         }
-
-        return (Set(clusterAssignments.values).count, members.count)
     }
 
     private static func stableClusterID(members: [UUID]) -> UUID {
@@ -960,10 +1127,6 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
         )
     }
 
-    private func hasControlRequest(jobID: UUID) throws -> Bool {
-        try queue.fetchJob(id: jobID).controlRequest != .none
-    }
-
     private func progress(
         state: SourceSimilarityIndexJobFactory.Checkpoint,
         progressTotal: Int
@@ -980,18 +1143,20 @@ private struct SourceSimilarityIndexHandler: LeaseBoundJobHandler {
     private func commitProgress(
         lease: JobLeaseToken,
         state: SourceSimilarityIndexJobFactory.Checkpoint,
-        progressTotal: Int
+        progressTotal: Int,
+        businessWork: (Database) throws -> Void
     ) throws -> JobHandlerExecutionResult? {
         let checkpoint = try SourceSimilarityIndexJobFactory.encodeCheckpoint(state)
         let progressValue = progress(state: state, progressTotal: progressTotal)
-        let snapshot = try queue.submitSafeBatch(
-            SafeBatchCommitInput(
+        let snapshot = try queue.commitLeaseProtectedBatch(
+            input: SafeBatchCommitInput(
                 lease: lease,
                 outcome: .continue,
                 checkpoint: checkpoint,
                 progress: progressValue,
                 leaseDurationMs: SourceSimilarityIndexJobFactory.leaseDurationMs
-            )
+            ),
+            businessWork: businessWork
         )
         guard snapshot.state != .running else { return nil }
         return JobHandlerExecutionResult(

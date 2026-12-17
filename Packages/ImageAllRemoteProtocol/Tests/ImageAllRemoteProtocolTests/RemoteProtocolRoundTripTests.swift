@@ -3,6 +3,166 @@ import ImageAllRemoteProtocol
 import XCTest
 
 final class RemoteProtocolRoundTripTests: XCTestCase {
+    func testFavoriteChangePageRoundTripAndLegacyCapabilityBoundary() throws {
+        let change = RemoteLocalLibraryFavoriteChange(
+            sequence: 3, scopeRevision: 2, assetID: UUID(),
+            target: false, fieldRevision: 4
+        )
+        let page = RemoteLocalLibraryFavoriteChangesPage(
+            hostID: UUID(), deviceID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 2, changes: [change], nextCursor: 3, hasMore: false
+        )
+        XCTAssertEqual(try JSONDecoder().decode(
+            RemoteLocalLibraryFavoriteChangesPage.self,
+            from: JSONEncoder().encode(page)
+        ), page)
+        XCTAssertEqual(RemoteHTTPPaths.localLibraryFavoriteChanges,
+                       "/v1/sync/local-library/favorite-changes")
+        XCTAssertFalse(RemoteCapabilities(hostAppVersion: "old").capabilities
+            .contains(.localLibraryFavoriteChanges))
+    }
+
+    func testFavoriteTargetWireRoundTripAndLegacyCapabilityBoundary() throws {
+        let request = RemoteLocalLibraryFavoriteTargetRequest(
+            hostID: UUID(), installID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 2, operationID: UUID(), deviceSequence: 9,
+            assetID: UUID(), target: false, baseRevision: 3
+        )
+        XCTAssertEqual(try JSONDecoder().decode(
+            RemoteLocalLibraryFavoriteTargetRequest.self,
+            from: JSONEncoder().encode(request)
+        ), request)
+        let receipt = RemoteLocalLibraryFavoriteTargetReceipt(
+            hostID: request.hostID, deviceID: UUID(),
+            operationID: request.operationID, disposition: .conflict,
+            fieldRevision: 4, currentTarget: true, replayed: false
+        )
+        XCTAssertEqual(try JSONDecoder().decode(
+            RemoteLocalLibraryFavoriteTargetReceipt.self,
+            from: JSONEncoder().encode(receipt)
+        ), receipt)
+        XCTAssertEqual(RemoteHTTPPaths.localLibraryFavoriteTarget,
+                       "/v1/sync/local-library/favorite-target")
+        XCTAssertFalse(RemoteCapabilities(hostAppVersion: "old").capabilities
+            .contains(.localLibraryFavoriteTarget))
+    }
+    func testCollectionMembershipWireRoundTrip() throws {
+        let request = RemoteLocalLibraryCollectionMembershipRequest(
+            hostID: UUID(), installID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 2, operationID: UUID(), deviceSequence: 9,
+            assetID: UUID(), collectionID: UUID(), collectionName: "trip",
+            included: false, baseRevision: 1
+        )
+        XCTAssertEqual(
+            try JSONDecoder().decode(
+                RemoteLocalLibraryCollectionMembershipRequest.self,
+                from: JSONEncoder().encode(request)
+            ), request
+        )
+        let receipt = RemoteLocalLibraryCollectionMembershipReceipt(
+            hostID: request.hostID, deviceID: UUID(), operationID: request.operationID,
+            disposition: .conflict, fieldRevision: 3, currentIncluded: true,
+            replayed: false, conflictReason: .fieldVersion
+        )
+        XCTAssertEqual(
+            try JSONDecoder().decode(
+                RemoteLocalLibraryCollectionMembershipReceipt.self,
+                from: JSONEncoder().encode(receipt)
+            ), receipt
+        )
+        XCTAssertEqual(
+            RemoteHTTPPaths.localLibraryCollectionMembership,
+            "/v1/sync/local-library/collection-membership"
+        )
+        XCTAssertFalse(RemoteCapabilities(hostAppVersion: "old").capabilities.contains(
+            .localLibraryCollectionMembership
+        ))
+    }
+
+    func testCollectionChangePageRoundTripAndLegacyCapabilityBoundary() throws {
+        let change = RemoteLocalLibraryCollectionChange(
+            sequence: 3, scopeRevision: 2, assetID: UUID(),
+            collectionID: UUID(), collectionName: "旅行",
+            included: false, fieldRevision: 4
+        )
+        let page = RemoteLocalLibraryCollectionChangesPage(
+            hostID: UUID(), deviceID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 2, changes: [change], nextCursor: 3, hasMore: false
+        )
+        XCTAssertEqual(
+            try JSONDecoder().decode(
+                RemoteLocalLibraryCollectionChangesPage.self,
+                from: JSONEncoder().encode(page)
+            ), page
+        )
+        XCTAssertEqual(
+            RemoteHTTPPaths.localLibraryCollectionChanges,
+            "/v1/sync/local-library/collection-changes"
+        )
+        XCTAssertFalse(RemoteCapabilities(hostAppVersion: "old").capabilities.contains(
+            .localLibraryCollectionChanges
+        ))
+    }
+
+    func testSharedTagConflictReasonRoundTripAndLegacyAbsence() throws {
+        let receipt = RemoteLocalLibraryTagDecisionReceipt(
+            hostID: UUID(), deviceID: UUID(), operationID: UUID(),
+            disposition: .conflict, fieldRevision: 4,
+            currentDecision: .rejected, replayed: false,
+            conflictReason: .fieldVersion
+        )
+        XCTAssertEqual(
+            try JSONDecoder().decode(
+                RemoteLocalLibraryTagDecisionReceipt.self,
+                from: JSONEncoder().encode(receipt)
+            ), receipt
+        )
+        let legacy = RemoteLocalLibraryTagDecisionReceipt(
+            hostID: receipt.hostID, deviceID: receipt.deviceID,
+            operationID: receipt.operationID, disposition: .conflict,
+            fieldRevision: 4, currentDecision: .rejected, replayed: false
+        )
+        let decodedLegacy = try JSONDecoder().decode(
+            RemoteLocalLibraryTagDecisionReceipt.self,
+            from: JSONEncoder().encode(legacy)
+        )
+        XCTAssertNil(decodedLegacy.conflictReason)
+    }
+
+    func testLocalLibrarySnapshotKeepsExplicitGrantsSeparateFromVisiblePayload() throws {
+        let visible = UUID()
+        let temporarilyHidden = UUID()
+        let request = RemoteLocalLibrarySnapshotRequest(
+            hostID: UUID(), installID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 3, snapshotSequence: 12,
+            selectedAssetIDs: [visible, temporarilyHidden],
+            assets: [RemoteLocalLibraryAsset(
+                id: visible, localIdentifier: "source-local-locator", mediaKind: .image,
+                createdAtMs: 1_700_000_000_000, observedFavorite: false,
+                favoriteTarget: true,
+                tagDecisions: [.init(tagID: UUID(), tagName: "family", decision: .accepted)],
+                collections: [.init(collectionID: UUID(), collectionName: "trip")]
+            )]
+        )
+        let decoded = try JSONDecoder().decode(
+            RemoteLocalLibrarySnapshotRequest.self, from: JSONEncoder().encode(request)
+        )
+        XCTAssertEqual(decoded, request)
+        XCTAssertEqual(decoded.selectedAssetIDs.count, 2)
+        XCTAssertEqual(decoded.assets.count, 1)
+        XCTAssertEqual(RemoteHTTPPaths.localLibrarySnapshot, "/v1/sync/local-library/snapshot")
+        let lookup = try RemoteLocalLibrarySnapshotReceiptLookup(request: request)
+        let lookupData = try JSONEncoder().encode(lookup)
+        XCTAssertEqual(try JSONDecoder().decode(
+            RemoteLocalLibrarySnapshotReceiptLookup.self, from: lookupData
+        ), lookup)
+        XCTAssertFalse(String(decoding: lookupData, as: UTF8.self).contains("source-local-locator"))
+        XCTAssertEqual(lookup.requestSHA256.count, 64)
+        XCTAssertEqual(RemoteHTTPPaths.localLibrarySnapshotReceipt,
+                       "/v1/sync/local-library/snapshot-receipt")
+        XCTAssertFalse(RemoteCapabilities(hostAppVersion: "old").capabilities.contains(.localLibrarySnapshot))
+    }
+
     func testGeneralSettingsRoundTripPreservesSharedMacPreferences() throws {
         let snapshot = RemoteGeneralSettingsSnapshot(
             localModel: RemoteLocalModelSettings(
@@ -1944,6 +2104,15 @@ final class RemoteProtocolRoundTripTests: XCTestCase {
             canCancel: true
         )
         try assertRoundTrip(backfill)
+        XCTAssertNil(try decoder.decode(
+            RemoteWorldMapLocationBackfillSnapshot.self, from: encoder.encode(backfill)
+        ).mediaScope)
+        for scope in [RemoteWorldMapMediaScope.photos, .videos, .all] {
+            try assertRoundTrip(RemoteWorldMapLocationBackfillCommandRequest(
+                operationID: UUID(), sourceID: sourceID, action: .start, mediaScope: scope
+            ))
+        }
+
         let command = RemoteWorldMapLocationBackfillCommandRequest(
             operationID: UUID(),
             sourceID: sourceID,

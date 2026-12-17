@@ -1,6 +1,21 @@
 import Foundation
 import GRDB
 
+func orderedSimilarityAssetIDs(_ assetIDs: [UUID], including seeds: Set<UUID> = []) -> [UUID] {
+    // Queued tasks already persist unique members in UUID order.
+    var missing = seeds
+    var previous: UUID?
+    for id in assetIDs {
+        if let previous, previous >= id {
+            return Set(assetIDs).union(seeds).sorted()
+        }
+        if !missing.isEmpty { missing.remove(id) }
+        previous = id
+    }
+    if missing.isEmpty { return assetIDs }
+    return Set(assetIDs).union(missing).sorted()
+}
+
 struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
     let database: CatalogDatabase
     let identicalScan: any IdenticalDuplicateScanPort
@@ -99,18 +114,20 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         mediaKind: MediaKind,
         onProgress: LibrarySlimmingScanProgressHandler? = nil
     ) throws -> LibrarySlimmingScanResult {
-        let requestedSeeds = Array(Set(seedAssetIDs)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
-        let requestedUniverse = Array(Set(universeAssetIDs).union(requestedSeeds)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
+        let seedIDs = Set(seedAssetIDs)
+        let requestedSeeds = seedIDs.sorted()
+        let requestedUniverse = orderedSimilarityAssetIDs(universeAssetIDs, including: seedIDs)
         let universe = try retainingRequestedMedia(
             assetIDs: requestedUniverse,
             mediaKind: mediaKind
         )
-        let universeSet = Set(universe)
-        let seeds = requestedSeeds.filter(universeSet.contains)
+        let seeds: [UUID]
+        if universe.count == requestedUniverse.count {
+            seeds = requestedSeeds
+        } else {
+            let universeSet = Set(universe)
+            seeds = requestedSeeds.filter(universeSet.contains)
+        }
         guard !seeds.isEmpty else {
             return LibrarySlimmingScanResult(
                 clusters: [],
@@ -147,20 +164,21 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         }
 
         let unclaimedSeeds = seeds.filter { !claimed.contains($0) }
-        var vectorCandidates = universe.filter { !claimed.contains($0) }
-        if let sourceIndex,
-           !unclaimedSeeds.isEmpty,
-           !thresholds.usesExhaustiveFeaturePrintRecall
+        let vectorCandidates: [UUID]
+        if unclaimedSeeds.isEmpty {
+            vectorCandidates = []
+        } else if let sourceIndex,
+                  !thresholds.usesExhaustiveFeaturePrintRecall,
+                  case let .restricted(candidates) = try sourceIndex.candidateAssetIDs(
+                    seedAssetIDs: unclaimedSeeds,
+                    universeAssetIDs: universe,
+                    mediaKind: mediaKind
+                  )
         {
-            let plan = try sourceIndex.candidateAssetIDs(
-                seedAssetIDs: unclaimedSeeds,
-                universeAssetIDs: universe,
-                mediaKind: mediaKind
-            )
-            if case let .restricted(candidates) = plan {
-                let restricted = Set(candidates).union(unclaimedSeeds).subtracting(claimed)
-                vectorCandidates = universe.filter { restricted.contains($0) }
-            }
+            let restricted = Set(candidates).union(unclaimedSeeds).subtracting(claimed)
+            vectorCandidates = universe.filter { restricted.contains($0) }
+        } else {
+            vectorCandidates = universe.filter { !claimed.contains($0) }
         }
         let (featurePrints, embeddings, pending) = try loadVectors(
             assetIDs: vectorCandidates,
@@ -196,9 +214,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         let clusters = (identicalMapped + sceneClusters).sorted(by: Self.clusterSort)
         return LibrarySlimmingScanResult(
             clusters: clusters,
-            pendingAnalysisAssetIDs: Array(Set(seedPending)).sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            },
+            pendingAnalysisAssetIDs: seedPending,
             analyzedAssetCount: universe.count,
             policyVersion: thresholds.policyVersion
         )
@@ -209,9 +225,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         mediaKind: MediaKind,
         onProgress: LibrarySlimmingScanProgressHandler? = nil
     ) throws -> LibrarySlimmingScanResult {
-        let requestedIDs = Array(Set(assetIDs)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
+        let requestedIDs = orderedSimilarityAssetIDs(assetIDs)
         let uniqueIDs = try retainingRequestedMedia(
             assetIDs: requestedIDs,
             mediaKind: mediaKind
@@ -276,9 +290,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         let clusters = (identicalMapped + sceneClusters).sorted(by: Self.clusterSort)
         return LibrarySlimmingScanResult(
             clusters: clusters,
-            pendingAnalysisAssetIDs: pending.sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            },
+            pendingAnalysisAssetIDs: pending.sorted(),
             analyzedAssetCount: uniqueIDs.count,
             policyVersion: thresholds.policyVersion
         )
@@ -375,24 +387,21 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
 
     private func loadMediaCreatedAtMs(assetIDs: [UUID]) throws -> [UUID: Int64] {
         guard !assetIDs.isEmpty else { return [:] }
-        let idStrings = assetIDs.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: idStrings.count).joined(separator: ", ")
         return try database.pool.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
-                SELECT id, media_created_at_ms
-                FROM asset
-                WHERE id IN (\(placeholders))
-                """,
-                arguments: StatementArguments(idStrings)
-            )
             var result: [UUID: Int64] = [:]
-            for row in rows {
-                guard let id = UUID(uuidString: row["id"]) else { continue }
-                let ms: Int64? = row["media_created_at_ms"]
-                if let ms {
-                    result[id] = ms
+            let batchSize = 512
+            for offset in stride(from: 0, to: assetIDs.count, by: batchSize) {
+                try autoreleasepool {
+                    let keys = assetIDs[offset..<min(offset + batchSize, assetIDs.count)].map { $0.uuidString.lowercased() }
+                    let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+                    let rows = try Row.fetchCursor(db, sql: """
+                        SELECT id, media_created_at_ms FROM asset
+                        WHERE id IN (\(placeholders)) AND media_created_at_ms IS NOT NULL
+                        """, arguments: StatementArguments(keys))
+                    while let row = try rows.next() {
+                        guard let id = UUID(uuidString: row["id"]) else { continue }
+                        result[id] = row["media_created_at_ms"] as Int64
+                    }
                 }
             }
             return result
@@ -407,24 +416,27 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         mediaKind: MediaKind
     ) throws -> [UUID] {
         guard !assetIDs.isEmpty else { return [] }
-        let idStrings = assetIDs.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: idStrings.count).joined(separator: ", ")
-        let knownKinds = try database.pool.read { db -> [UUID: MediaKind] in
-            let rows = try Row.fetchAll(
-                db,
-                sql: "SELECT id, media_kind FROM asset WHERE id IN (\(placeholders))",
-                arguments: StatementArguments(idStrings)
-            )
-            var result: [UUID: MediaKind] = [:]
-            for row in rows {
-                guard let id = UUID(uuidString: row["id"]),
-                      let kind = MediaKind(rawValue: row["media_kind"])
-                else { continue }
-                result[id] = kind
+        let incompatible = try database.pool.read { db -> Set<UUID> in
+            var result: Set<UUID> = []
+            for offset in stride(from: 0, to: assetIDs.count, by: 512) {
+                try autoreleasepool {
+                    let batch = assetIDs[offset..<min(offset + 512, assetIDs.count)].map { $0.uuidString.lowercased() }
+                    let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                    let rows = try Row.fetchCursor(db,
+                        sql: "SELECT id, media_kind FROM asset WHERE id IN (\(placeholders))",
+                        arguments: StatementArguments(batch))
+                    while let row = try rows.next() {
+                        guard let kind = MediaKind(rawValue: row["media_kind"]), kind != mediaKind,
+                              let id = UUID(uuidString: row["id"])
+                        else { continue }
+                        result.insert(id)
+                    }
+                }
             }
             return result
         }
-        return assetIDs.filter { knownKinds[$0] == nil || knownKinds[$0] == mediaKind }
+        guard !incompatible.isEmpty else { return assetIDs }
+        return assetIDs.filter { !incompatible.contains($0) }
     }
 
     private func withPolicyVersion(
@@ -451,29 +463,27 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         guard let fingerprintCompletion else { return }
         try fingerprintCompletion.validatePrerequisites(assetIDs: assetIDs)
         let total = assetIDs.count
-        for (index, assetID) in assetIDs.enumerated() {
-            onProgress?(
-                LibrarySlimmingScanProgress(
-                    phase: .preparingFingerprints,
-                    completed: index,
-                    total: total
+        let batchSize = 128
+        for offset in stride(from: 0, to: total, by: batchSize) {
+            let indices = offset..<min(offset + batchSize, total)
+            let completed = (try? fingerprintCompletion.completedAssetIDs(in: Array(assetIDs[indices]))) ?? []
+            for index in indices {
+                onProgress?(
+                    LibrarySlimmingScanProgress(
+                        phase: .preparingFingerprints,
+                        completed: index,
+                        total: total
+                    )
                 )
-            )
-            do {
-                _ = try fingerprintCompletion.completeAsset(assetID: assetID)
-            } catch FingerprintCompletionError.photosOriginalStorageNotConfigured {
-                throw FingerprintCompletionError.photosOriginalStorageNotConfigured
-            } catch FingerprintCompletionError.ineligible,
-                    FingerprintCompletionError.notFound,
-                    FingerprintCompletionError.sourceUnavailable,
-                    FingerprintCompletionError.authorizationRequired,
-                    FingerprintCompletionError.decodeFailed,
-                    FingerprintCompletionError.sourceChanged,
-                    FingerprintCompletionError.persistenceFailed
-            {
-                continue
-            } catch {
-                continue
+                let assetID = assetIDs[index]
+                guard !completed.contains(assetID) else { continue }
+                do {
+                    _ = try fingerprintCompletion.completeAsset(assetID: assetID)
+                } catch FingerprintCompletionError.photosOriginalStorageNotConfigured {
+                    throw FingerprintCompletionError.photosOriginalStorageNotConfigured
+                } catch {
+                    continue
+                }
             }
         }
         onProgress?(
@@ -490,7 +500,6 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
         onProgress: LibrarySlimmingScanProgressHandler?
     ) throws -> (featurePrints: [UUID: [Float]], embeddings: [UUID: [Float]], pending: [UUID]) {
         var pending: [UUID] = []
-        var pendingSet = Set<UUID>()
         var featurePrints: [UUID: [Float]] = [:]
         var embeddings: [UUID: [Float]] = [:]
 
@@ -505,7 +514,6 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
             )
             guard let feature = try featureLoader.featureVector(assetID: assetID) else {
                 pending.append(assetID)
-                pendingSet.insert(assetID)
                 continue
             }
             featurePrints[assetID] = feature
@@ -518,7 +526,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
             )
         )
 
-        let embeddingCandidates = assetIDs.filter { !pendingSet.contains($0) }
+        let embeddingCandidates = assetIDs.filter { featurePrints[$0] != nil }
         let embeddingTotal = embeddingCandidates.count
         for (index, assetID) in embeddingCandidates.enumerated() {
             onProgress?(
@@ -530,7 +538,6 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
             )
             guard let embedding = try embeddingLoader.embedding(assetID: assetID) else {
                 pending.append(assetID)
-                pendingSet.insert(assetID)
                 continue
             }
             embeddings[assetID] = embedding
@@ -594,8 +601,7 @@ struct LibrarySlimmingScanService: LibrarySlimmingScanPort {
             return lhs.memberAssetIDs.count > rhs.memberAssetIDs.count
         }
         if lhs.score != rhs.score { return lhs.score > rhs.score }
-        return lhs.representativeAssetID.uuidString.lowercased()
-            < rhs.representativeAssetID.uuidString.lowercased()
+        return lhs.representativeAssetID < rhs.representativeAssetID
     }
 
     private static func kindRank(_ kind: SlimmingClusterKind) -> Int {
@@ -701,6 +707,7 @@ struct LibrarySlimmingAnalysisJobSnapshot: Sendable, Equatable {
     let progress: JobProgress
     let result: LibrarySlimmingScanResult?
     let seedAssetIDs: [UUID]
+    let scanProgress: LibrarySlimmingScanProgress?
 
     init(
         jobID: UUID,
@@ -708,7 +715,8 @@ struct LibrarySlimmingAnalysisJobSnapshot: Sendable, Equatable {
         controlRequest: JobControlRequest,
         progress: JobProgress,
         result: LibrarySlimmingScanResult?,
-        seedAssetIDs: [UUID] = []
+        seedAssetIDs: [UUID] = [],
+        scanProgress: LibrarySlimmingScanProgress? = nil
     ) {
         self.jobID = jobID
         self.state = state
@@ -716,6 +724,7 @@ struct LibrarySlimmingAnalysisJobSnapshot: Sendable, Equatable {
         self.progress = progress
         self.result = result
         self.seedAssetIDs = seedAssetIDs
+        self.scanProgress = scanProgress
     }
 }
 
@@ -737,6 +746,7 @@ struct LibrarySlimmingAnalysisJobSummary: Sendable, Equatable, Identifiable {
     let updatedAtMs: Int64
     let sourceNames: [String]
     let lastErrorCode: JobSafeErrorCode?
+    let scanProgress: LibrarySlimmingScanProgress?
 
     init(
         jobID: UUID,
@@ -754,7 +764,8 @@ struct LibrarySlimmingAnalysisJobSummary: Sendable, Equatable, Identifiable {
         createdAtMs: Int64,
         updatedAtMs: Int64,
         sourceNames: [String] = [],
-        lastErrorCode: JobSafeErrorCode? = nil
+        lastErrorCode: JobSafeErrorCode? = nil,
+        scanProgress: LibrarySlimmingScanProgress? = nil
     ) {
         self.jobID = jobID
         self.mode = mode
@@ -772,6 +783,7 @@ struct LibrarySlimmingAnalysisJobSummary: Sendable, Equatable, Identifiable {
         self.updatedAtMs = updatedAtMs
         self.sourceNames = sourceNames
         self.lastErrorCode = lastErrorCode
+        self.scanProgress = scanProgress
     }
 }
 
@@ -844,28 +856,39 @@ enum LibrarySlimmingAnalysisJobFactory {
     static let priority = 10
     static let maxAttempts = 10
     static let fingerprintBatchSize = 16
+    static let completedFingerprintBatchSize = 512
     static let vectorBatchSize = 16
+    static let vectorCheckpointVisitLimit = 128
     static let automaticCompletionPasses = 3
     static let leaseDurationMs: Int64 = 10 * 60 * 1_000
 
     struct Payload: Codable, Sendable, Equatable {
         let mode: LibrarySlimmingAnalyzeMode
         let mediaKind: MediaKind
+        let originalVideoDigestPolicy: String?
 
-        init(mode: LibrarySlimmingAnalyzeMode, mediaKind: MediaKind = .image) {
+        init(mode: LibrarySlimmingAnalyzeMode, mediaKind: MediaKind = .image,
+            originalVideoDigestPolicy: String? = nil) {
             self.mode = mode
             self.mediaKind = mediaKind
+            self.originalVideoDigestPolicy = originalVideoDigestPolicy
         }
 
         private enum CodingKeys: String, CodingKey {
             case mode
             case mediaKind
+            case originalVideoDigestPolicy
         }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             mode = try values.decode(LibrarySlimmingAnalyzeMode.self, forKey: .mode)
             mediaKind = try values.decodeIfPresent(MediaKind.self, forKey: .mediaKind) ?? .image
+            originalVideoDigestPolicy = try values.decodeIfPresent(String.self, forKey: .originalVideoDigestPolicy)
+            if let originalVideoDigestPolicy, ![OriginalVideoDigestService.policy, OriginalVideoDigestService.analysisPolicy].contains(originalVideoDigestPolicy) {
+                throw DecodingError.dataCorruptedError(forKey: .originalVideoDigestPolicy, in: values,
+                    debugDescription: "unsupported original video digest policy")
+            }
         }
     }
 
@@ -880,6 +903,29 @@ enum LibrarySlimmingAnalysisJobFactory {
         var nextOrdinal: Int
         var completionPass: Int
         var completedFloor: Int
+        var scanProgress: LibrarySlimmingScanProgress? = nil
+
+        func presentation(memberCount: Int) -> LibrarySlimmingScanProgress {
+            var value: LibrarySlimmingScanProgress
+            switch phase {
+            case .fingerprints:
+                value = scanProgress ?? .init(
+                    phase: .preparingFingerprints,
+                    completed: min(nextOrdinal, memberCount),
+                    total: memberCount
+                )
+            case .vectors:
+                value = .init(
+                    phase: .loadingFeaturePrints,
+                    completed: min(nextOrdinal, memberCount),
+                    total: memberCount
+                )
+            case .clustering:
+                value = scanProgress ?? .init(phase: .clustering, completed: 0, total: 1)
+            }
+            value.completionPass = completionPass
+            return value
+        }
     }
 
     static func makeCommand(
@@ -895,7 +941,8 @@ enum LibrarySlimmingAnalysisJobFactory {
             id: jobID,
             kind: kind,
             payloadVersion: payloadVersion,
-            payload: try JSONEncoder().encode(Payload(mode: mode, mediaKind: mediaKind)),
+            payload: try JSONEncoder().encode(Payload(mode: mode, mediaKind: mediaKind,
+                originalVideoDigestPolicy: mediaKind == .video ? OriginalVideoDigestService.analysisPolicy : nil)),
             sourceID: nil,
             coalescingKey: nil,
             priority: priority,
@@ -932,6 +979,7 @@ enum LibrarySlimmingAnalysisJobFactory {
 }
 
 struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
+    private let history = CatalogReadSnapshotCache<[LibrarySlimmingAnalysisJobSummary]>()
     let database: CatalogDatabase
     let queue: GRDBJobQueue
     let clock: any JobClock
@@ -991,32 +1039,11 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
         mediaKind: MediaKind
     ) throws -> LibrarySlimmingAnalysisJobSnapshot {
         let seeds = Set(seedAssetIDs)
-        let members = Array(Set(assetIDs).union(seeds)).sorted {
-            $0.uuidString.lowercased() < $1.uuidString.lowercased()
-        }
+        let members = Set(assetIDs).union(seeds).sorted()
         guard !members.isEmpty else {
             throw FingerprintCompletionError.notFound
         }
         try fingerprintCompletion.validatePrerequisites(assetIDs: members)
-        let normalizedMembers = members.map { $0.uuidString.lowercased() }
-        let placeholders = Array(repeating: "?", count: normalizedMembers.count)
-            .joined(separator: ", ")
-        let matchingCount = try database.pool.read { db in
-            var arguments: [DatabaseValueConvertible] = normalizedMembers
-            arguments.append(mediaKind.rawValue)
-            return try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                WHERE id IN (\(placeholders)) AND media_kind = ?
-                """,
-                arguments: StatementArguments(arguments)
-            ) ?? 0
-        }
-        guard matchingCount == members.count else {
-            throw FingerprintCompletionError.ineligible
-        }
         let jobID = UUID()
         let nowMs = clock.nowMs
         let command = try LibrarySlimmingAnalysisJobFactory.makeCommand(
@@ -1029,20 +1056,32 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
             // The resumable job and its frozen analysis universe are one
             // durable unit. A crash must never expose a claimable empty job.
             try JobInsertInTransaction.insertPendingJob(db, command: command, nowMs: nowMs)
-            for (ordinal, assetID) in members.enumerated() {
-                try db.execute(
-                    sql: """
-                    INSERT INTO library_slimming_scan_member (
-                        job_id, asset_id, ordinal, is_seed
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    arguments: [
-                        jobID.uuidString.lowercased(),
-                        assetID.uuidString.lowercased(),
-                        ordinal,
-                        seeds.contains(assetID) ? 1 : 0,
-                    ]
-                )
+            let jobKey = jobID.uuidString.lowercased()
+            let batchSize = 256
+            for offset in stride(from: 0, to: members.count, by: batchSize) {
+                try autoreleasepool {
+                    let ordinals = offset..<min(offset + batchSize, members.count)
+                    let values = Array(repeating: "(?, ?, ?)", count: ordinals.count).joined(separator: ", ")
+                    var arguments: [(any DatabaseValueConvertible)?] = []
+                    arguments.reserveCapacity(ordinals.count * 3 + 2)
+                    for ordinal in ordinals {
+                        let assetID = members[ordinal]
+                        arguments += [assetID.uuidString.lowercased(), ordinal, seeds.contains(assetID) ? 1 : 0]
+                    }
+                    arguments += [jobKey, mediaKind.rawValue]
+                    let insert = try db.cachedStatement(sql: """
+                        WITH requested(asset_id, ordinal, is_seed) AS (VALUES \(values))
+                        INSERT INTO library_slimming_scan_member (job_id, asset_id, ordinal, is_seed)
+                        SELECT ?, a.id, r.ordinal, r.is_seed
+                        FROM requested r
+                        CROSS JOIN asset a ON a.id = r.asset_id
+                        WHERE a.media_kind = ?
+                        """)
+                    try insert.execute(arguments: StatementArguments(arguments))
+                    guard db.changesCount == ordinals.count else {
+                        throw FingerprintCompletionError.ineligible
+                    }
+                }
             }
         }
         return try snapshot(jobID: jobID)
@@ -1121,7 +1160,10 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
             controlRequest: job.controlRequest,
             progress: job.progress,
             result: persisted.0,
-            seedAssetIDs: persisted.1
+            seedAssetIDs: persisted.1,
+            scanProgress: job.state == .completed ? nil
+                : try LibrarySlimmingAnalysisJobFactory.decodeCheckpoint(job.checkpoint)
+                    .presentation(memberCount: max(0, ((job.progress.total ?? 1) - 1) / 2))
         )
     }
 
@@ -1153,7 +1195,8 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
     func listJobs() throws -> [LibrarySlimmingAnalysisJobSummary] {
         try queue.recoverExpiredRunningJobs()
         try reconcileActiveRetryBudgets()
-        return try database.pool.read { db in
+        // Lease recovery and retry reconciliation are time dependent, even on cache hits.
+        return try history.fetch(from: database.pool) { db in
             let sourceRows = try Row.fetchAll(
                 db,
                 sql: """
@@ -1178,12 +1221,13 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
                 sourceNamesByJobID[jobID, default: []].append(displayName)
             }
 
-            let rows = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
                 SELECT
                     job.id AS id,
                     job.payload AS payload,
+                    job.checkpoint AS checkpoint,
                     job.state AS state,
                     job.control_request AS control_request,
                     job.progress_completed AS progress_completed,
@@ -1202,63 +1246,73 @@ struct LibrarySlimmingAnalysisService: LibrarySlimmingAnalysisJobPort {
                         SELECT COUNT(*)
                         FROM library_slimming_scan_member m
                         WHERE m.job_id = job.id AND m.is_seed = 1
-                    ) AS seed_count,
-                    (
-                        SELECT result_json
-                        FROM library_slimming_scan_result r
-                        WHERE r.job_id = job.id
-                    ) AS result_json
+                    ) AS seed_count
                 FROM job
                 WHERE job.kind = ?
                 ORDER BY job.created_at_ms DESC, job.id DESC
                 """,
                 arguments: [LibrarySlimmingAnalysisJobFactory.kind]
             )
-            return try rows.map { row in
-                let rawID: String = row["id"]
-                guard let jobID = UUID(uuidString: rawID) else {
-                    throw JobQueueError.unknownPersistedRawValue(field: "id", value: rawID)
-                }
-                let payloadData: Data = row["payload"]
-                let payload = try LibrarySlimmingAnalysisJobFactory.decodePayload(payloadData)
-                let resultData: Data? = row["result_json"]
-                let clusterCount: Int
-                if let resultData,
-                   let result = try? JSONDecoder().decode(
-                       LibrarySlimmingScanResult.self,
-                       from: resultData
-                   )
-                {
-                    clusterCount = result.clusters.count
-                } else {
-                    clusterCount = 0
-                }
-                return LibrarySlimmingAnalysisJobSummary(
-                    jobID: jobID,
-                    mode: payload.mode,
-                    mediaKind: payload.mediaKind,
-                    state: try JobPersistenceMapping.jobState(from: row["state"]),
-                    controlRequest: try JobPersistenceMapping.controlRequest(
-                        from: row["control_request"]
-                    ),
-                    progress: JobProgress(
-                        completed: row["progress_completed"],
-                        total: row["progress_total"]
-                    ),
-                    attempts: row["attempts"],
-                    maxAttempts: row["max_attempts"],
-                    memberCount: row["member_count"],
-                    seedCount: row["seed_count"],
-                    clusterCount: clusterCount,
-                    hasResult: resultData != nil,
-                    createdAtMs: row["created_at_ms"],
-                    updatedAtMs: row["updated_at_ms"],
-                    sourceNames: sourceNamesByJobID[rawID, default: []],
-                    lastErrorCode: try (row["last_error_code"] as String?).map {
-                        try JobSafeErrorCode(persisted: $0)
+            // Keep large result blobs out of the history sort and release each
+            // decoded result before reading the next one in this snapshot.
+            let lookup = try db.cachedStatement(
+                sql: "SELECT result_json FROM library_slimming_scan_result WHERE job_id = ?"
+            )
+            var summaries: [LibrarySlimmingAnalysisJobSummary] = []
+            while let row = try rows.next() {
+                let summary = try autoreleasepool { () throws -> LibrarySlimmingAnalysisJobSummary in
+                    let rawID: String = row["id"]
+                    guard let jobID = UUID(uuidString: rawID) else {
+                        throw JobQueueError.unknownPersistedRawValue(field: "id", value: rawID)
                     }
-                )
+                    let payloadData: Data = row["payload"]
+                    let payload = try LibrarySlimmingAnalysisJobFactory.decodePayload(payloadData)
+                    let checkpointData: Data? = row["checkpoint"]
+                    let checkpoint = try checkpointData.map {
+                        try JSONDecoder().decode(LibrarySlimmingAnalysisJobFactory.Checkpoint.self, from: $0)
+                    }
+                    let resultData = try Data.fetchOne(lookup, arguments: [rawID])
+                    let clusterCount: Int
+                    if let resultData,
+                       let result = try? JSONDecoder().decode(
+                           LibrarySlimmingScanResult.self,
+                           from: resultData
+                       )
+                    {
+                        clusterCount = result.clusters.count
+                    } else {
+                        clusterCount = 0
+                    }
+                    return LibrarySlimmingAnalysisJobSummary(
+                        jobID: jobID,
+                        mode: payload.mode,
+                        mediaKind: payload.mediaKind,
+                        state: try JobPersistenceMapping.jobState(from: row["state"]),
+                        controlRequest: try JobPersistenceMapping.controlRequest(
+                            from: row["control_request"]
+                        ),
+                        progress: JobProgress(
+                            completed: row["progress_completed"],
+                            total: row["progress_total"]
+                        ),
+                        attempts: row["attempts"],
+                        maxAttempts: row["max_attempts"],
+                        memberCount: row["member_count"],
+                        seedCount: row["seed_count"],
+                        clusterCount: clusterCount,
+                        hasResult: resultData != nil,
+                        createdAtMs: row["created_at_ms"],
+                        updatedAtMs: row["updated_at_ms"],
+                        sourceNames: sourceNamesByJobID[rawID, default: []],
+                        lastErrorCode: try (row["last_error_code"] as String?).map {
+                            try JobSafeErrorCode(persisted: $0)
+                        },
+                        scanProgress: checkpoint?.presentation(memberCount: row["member_count"])
+                    )
+                }
+                summaries.append(summary)
             }
+            return summaries
         }
     }
 
@@ -1466,9 +1520,14 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
             var state = try LibrarySlimmingAnalysisJobFactory.decodeCheckpoint(checkpoint)
             let total = try memberCount(jobID: lease.jobID)
             let progressTotal = total * 2 + 1
+            let fingerprintBatchSize = LibrarySlimmingAnalysisJobFactory.fingerprintBatchSize
+            var fingerprintReadLimit = fingerprintBatchSize
+            let vectorCheckpointInterval = Duration.milliseconds(min(250, max(1, leaseDurationMs / 3)))
+            var vectorCheckpointDeadline = ContinuousClock.now.advanced(by: vectorCheckpointInterval)
+            var vectorVisitsSinceCheckpoint = 0
 
             while true {
-                if try hasControlRequest(jobID: lease.jobID) {
+                if try queue.controlRequest(forLease: lease) != .none {
                     return JobHandlerExecutionResult(
                         outcome: .continue,
                         checkpoint: try LibrarySlimmingAnalysisJobFactory.encodeCheckpoint(state),
@@ -1480,27 +1539,89 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                     let batch = try memberBatch(
                         jobID: lease.jobID,
                         fromOrdinal: state.nextOrdinal,
-                        limit: LibrarySlimmingAnalysisJobFactory.fingerprintBatchSize
+                        limit: fingerprintReadLimit
                     )
                     if batch.isEmpty {
                         state.phase = .vectors
+                        state.scanProgress = nil
                         state.nextOrdinal = 0
+                        vectorCheckpointDeadline = ContinuousClock.now.advanced(by: vectorCheckpointInterval)
+                        vectorVisitsSinceCheckpoint = 0
                         (featureLoader as? SlimmingBudgetResetting)?
                             .resetScanBudgets(forAssetCount: total)
                         (embeddingLoader as? SlimmingBudgetResetting)?
                             .resetScanBudgets(forAssetCount: total)
                         continue
                     }
-                    for member in batch {
+                    // Explicit video analysis still checks the independent original-byte evidence.
+                    let completed: Set<UUID> = payload.originalVideoDigestPolicy == nil
+                        ? ((try? fingerprintCompletion.completedAssetIDs(in: batch.map(\.assetID))) ?? [])
+                        : []
+                    let processed: ArraySlice<Member>
+                    if let firstPending = batch.firstIndex(where: { !completed.contains($0.assetID) }) {
+                        // A warm prefix can settle immediately. A batch beginning with real
+                        // work keeps the original replay and cancellation boundary.
+                        processed = batch.prefix(firstPending > 0 ? firstPending : fingerprintBatchSize)
+                        fingerprintReadLimit = fingerprintBatchSize
+                    } else {
+                        processed = batch[...]
+                        fingerprintReadLimit = LibrarySlimmingAnalysisJobFactory.completedFingerprintBatchSize
+                    }
+                    state.scanProgress = nil
+                    for member in processed where !completed.contains(member.assetID) {
+                        state.nextOrdinal = member.ordinal
+                        let currentCheckpoint = try LibrarySlimmingAnalysisJobFactory.encodeCheckpoint(state)
+                        let currentProgress = progress(state: state, total: total, progressTotal: progressTotal)
+                        let heartbeat = LibrarySlimmingAnalysisLeaseHeartbeat(queue: queue, clock: clock,
+                            lease: lease, checkpoint: currentCheckpoint, progress: currentProgress,
+                            leaseDurationMs: leaseDurationMs)
+                        heartbeat.start()
+                        defer { heartbeat.stop() }
                         do {
-                            _ = try fingerprintCompletion.completeAsset(assetID: member.assetID)
+                            if payload.originalVideoDigestPolicy != nil {
+                                try fingerprintCompletion.completeExplicitAnalysisAsset(assetID: member.assetID,
+                                    includePhotosOriginals: payload.originalVideoDigestPolicy == OriginalVideoDigestService.analysisPolicy
+                                        && state.completionPass == 1,
+                                    checkCancellation: {
+                                        switch heartbeat.status() {
+                                        case .active:
+                                            if try queue.controlRequest(forLease: lease) != .none { throw CancellationError() }
+                                        case .settled: throw CancellationError()
+                                        case let .failed(error): throw error
+                                        }
+                                    }, onByteProgress: { completedBytes, totalBytes in
+                                        heartbeat.report(.init(phase: .preparingFingerprints,
+                                            completed: member.ordinal, total: total,
+                                            completedBytes: completedBytes, totalBytes: totalBytes))
+                                    })
+                            } else {
+                                _ = try fingerprintCompletion.completeAsset(assetID: member.assetID)
+                            }
+                        } catch is CancellationError {
+                            heartbeat.stop()
+                            let settled: Bool
+                            switch heartbeat.status() {
+                            case .settled: settled = true
+                            case .active: settled = false
+                            case let .failed(error): throw error
+                            }
+                            return JobHandlerExecutionResult(outcome: .continue,
+                                checkpoint: currentCheckpoint, progress: currentProgress, settledByHandler: settled)
                         } catch FingerprintCompletionError.photosOriginalStorageNotConfigured {
                             throw FingerprintCompletionError.photosOriginalStorageNotConfigured
                         } catch {
-                            continue
+                            // Ineligible/changed assets retain no new original evidence.
+                        }
+                        heartbeat.stop()
+                        switch heartbeat.status() {
+                        case .active: break
+                        case .settled:
+                            return JobHandlerExecutionResult(outcome: .continue,
+                                checkpoint: currentCheckpoint, progress: currentProgress, settledByHandler: true)
+                        case let .failed(error): throw error
                         }
                     }
-                    state.nextOrdinal = (batch.last?.ordinal ?? state.nextOrdinal) + 1
+                    state.nextOrdinal = (processed.last?.ordinal ?? state.nextOrdinal) + 1
                     if let settled = try commitProgress(
                         lease: lease,
                         state: state,
@@ -1535,15 +1656,25 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                         _ = try? embeddingLoader.embedding(assetID: member.assetID)
                     }
                     state.nextOrdinal = (batch.last?.ordinal ?? state.nextOrdinal) + 1
-                    if let settled = try commitProgress(
-                        lease: lease,
-                        state: state,
-                        total: total,
-                        progressTotal: progressTotal
-                    ) {
-                        return settled
+                    vectorVisitsSinceCheckpoint += batch.count
+                    // Poll the lease at the original input boundaries. Cache fills are
+                    // already durable, so progress can share a bounded checkpoint window.
+                    if vectorVisitsSinceCheckpoint >= LibrarySlimmingAnalysisJobFactory.vectorCheckpointVisitLimit
+                        || ContinuousClock.now >= vectorCheckpointDeadline
+                    {
+                        if let settled = try commitProgress(
+                            lease: lease,
+                            state: state,
+                            total: total,
+                            progressTotal: progressTotal
+                        ) {
+                            return settled
+                        }
+                        vectorCheckpointDeadline = ContinuousClock.now.advanced(by: vectorCheckpointInterval)
+                        vectorVisitsSinceCheckpoint = 0
                     }
                 case .clustering:
+                    state.scanProgress = nil
                     if let settled = try commitProgress(
                         lease: lease,
                         state: state,
@@ -1552,9 +1683,7 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                     ) {
                         return settled
                     }
-                    let members = try allMembers(jobID: lease.jobID)
-                    let assetIDs = members.map(\.assetID)
-                    let seeds = members.filter(\.isSeed).map(\.assetID)
+                    let (assetIDs, seeds) = try allMemberIDs(jobID: lease.jobID)
                     let clusteringCheckpoint =
                         try LibrarySlimmingAnalysisJobFactory.encodeCheckpoint(state)
                     let clusteringProgress = progress(
@@ -1572,14 +1701,9 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                     )
                     heartbeat.start()
                     let scanProgress: LibrarySlimmingScanProgressHandler = { progress in
-                        if progress.phase == .clustering
-                            || progress.completed == progress.total
-                            || progress.completed.isMultiple(of: 256)
-                        {
-                            heartbeat.renewIfDue()
-                        }
+                        heartbeat.report(progress)
                     }
-                    let result: LibrarySlimmingScanResult
+                    var result: LibrarySlimmingScanResult
                     do {
                         if payload.mode == .seeds {
                             result = try scanner.scanSeeds(
@@ -1617,6 +1741,7 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                        state.completionPass
                         < LibrarySlimmingAnalysisJobFactory.automaticCompletionPasses
                     {
+                        fingerprintReadLimit = fingerprintBatchSize
                         state = .init(
                             phase: .fingerprints,
                             nextOrdinal: 0,
@@ -1632,6 +1757,10 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                             return settled
                         }
                         continue
+                    }
+                    if payload.originalVideoDigestPolicy == OriginalVideoDigestService.analysisPolicy {
+                        result.photosOriginalVideoSummary = try PhotosOriginalVideoDigestService.summary(
+                            database: database, assetIDs: assetIDs)
                     }
                     let encodedResult = try JSONEncoder().encode(result)
                     let finalCheckpoint = try LibrarySlimmingAnalysisJobFactory.encodeCheckpoint(state)
@@ -1685,7 +1814,6 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
     private struct Member {
         let ordinal: Int
         let assetID: UUID
-        let isSeed: Bool
     }
 
     private func memberCount(jobID: UUID) throws -> Int {
@@ -1700,10 +1828,10 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
 
     private func memberBatch(jobID: UUID, fromOrdinal: Int, limit: Int) throws -> [Member] {
         try database.pool.read { db in
-            let rows = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
-                SELECT ordinal, asset_id, is_seed
+                SELECT ordinal, asset_id
                 FROM library_slimming_scan_member
                 WHERE job_id = ? AND ordinal >= ?
                 ORDER BY ordinal
@@ -1711,36 +1839,36 @@ private struct LibrarySlimmingAnalysisHandler: LeaseBoundJobHandler {
                 """,
                 arguments: [jobID.uuidString.lowercased(), fromOrdinal, limit]
             )
-            return rows.compactMap(Self.member)
+            var members: [Member] = []
+            while let row = try rows.next() {
+                guard let assetID = UUID(uuidString: row["asset_id"]) else { continue }
+                members.append(Member(ordinal: row["ordinal"], assetID: assetID))
+            }
+            return members
         }
     }
 
-    private func allMembers(jobID: UUID) throws -> [Member] {
+    private func allMemberIDs(jobID: UUID) throws -> (assets: [UUID], seeds: [UUID]) {
         try database.pool.read { db in
-            try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
-                SELECT ordinal, asset_id, is_seed
+                SELECT asset_id, is_seed
                 FROM library_slimming_scan_member
                 WHERE job_id = ?
                 ORDER BY ordinal
                 """,
                 arguments: [jobID.uuidString.lowercased()]
-            ).compactMap(Self.member)
+            )
+            var assets: [UUID] = []
+            var seeds: [UUID] = []
+            while let row = try rows.next() {
+                guard let id = UUID(uuidString: row["asset_id"]) else { continue }
+                assets.append(id)
+                if (row["is_seed"] as Int) == 1 { seeds.append(id) }
+            }
+            return (assets, seeds)
         }
-    }
-
-    private static func member(_ row: Row) -> Member? {
-        guard let assetID = UUID(uuidString: row["asset_id"]) else { return nil }
-        return Member(
-            ordinal: row["ordinal"],
-            assetID: assetID,
-            isSeed: (row["is_seed"] as Int) == 1
-        )
-    }
-
-    private func hasControlRequest(jobID: UUID) throws -> Bool {
-        try queue.fetchJob(id: jobID).controlRequest != .none
     }
 
     private func progress(
@@ -1807,11 +1935,14 @@ private final class LibrarySlimmingAnalysisLeaseHeartbeat: @unchecked Sendable {
     private let queue: GRDBJobQueue
     private let clock: any JobClock
     private let lease: JobLeaseToken
-    private let checkpoint: JobCheckpoint
+    private var checkpoint: JobCheckpoint
     private let progress: JobProgress
     private let leaseDurationMs: Int64
     private let minimumRenewIntervalMs: Int64
     private let lock = NSLock()
+    private var lastProgressPublishedAtMs: Int64
+    private var progressIsDirty = false
+    private var reportedProgress: LibrarySlimmingScanProgress?
     private var lastRenewedAtMs: Int64
     private var storedStatus: Status = .active
     private var timer: DispatchSourceTimer?
@@ -1832,6 +1963,7 @@ private final class LibrarySlimmingAnalysisLeaseHeartbeat: @unchecked Sendable {
         self.progress = progress
         self.leaseDurationMs = leaseDurationMs
         minimumRenewIntervalMs = max(100, leaseDurationMs / 3)
+        lastProgressPublishedAtMs = clock.nowMs - 1_000
         lastRenewedAtMs = clock.nowMs
     }
 
@@ -1870,13 +2002,29 @@ private final class LibrarySlimmingAnalysisLeaseHeartbeat: @unchecked Sendable {
         lock.unlock()
     }
 
+    func report(_ progress: LibrarySlimmingScanProgress) {
+        lock.lock()
+        if !isStopped, case .active = storedStatus {
+            reportedProgress = progress
+            progressIsDirty = true
+        }
+        lock.unlock()
+        renewIfDue()
+    }
+
     func renewIfDue() {
         lock.lock()
         defer { lock.unlock() }
         guard !isStopped, case .active = storedStatus else { return }
         let nowMs = clock.nowMs
-        guard nowMs - lastRenewedAtMs >= minimumRenewIntervalMs else { return }
+        let publishProgress = progressIsDirty && nowMs - lastProgressPublishedAtMs >= 1_000
+        guard publishProgress || nowMs - lastRenewedAtMs >= minimumRenewIntervalMs else { return }
         do {
+            if progressIsDirty {
+                var state = try LibrarySlimmingAnalysisJobFactory.decodeCheckpoint(checkpoint)
+                state.scanProgress = reportedProgress
+                checkpoint = try LibrarySlimmingAnalysisJobFactory.encodeCheckpoint(state)
+            }
             let snapshot = try queue.submitSafeBatch(
                 SafeBatchCommitInput(
                     lease: lease,
@@ -1887,6 +2035,8 @@ private final class LibrarySlimmingAnalysisLeaseHeartbeat: @unchecked Sendable {
                 )
             )
             lastRenewedAtMs = nowMs
+            lastProgressPublishedAtMs = nowMs
+            progressIsDirty = false
             if snapshot.state != .running {
                 storedStatus = .settled
             }

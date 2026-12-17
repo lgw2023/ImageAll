@@ -36,3 +36,69 @@ export function reviewTaskStatusText(tag: ReviewTagOverview): string {
   }
   return reviewTaskStatusLabels[tag.taskStatus];
 }
+
+type ReviewQueueEmptyState = {
+  kind: 'checking' | 'generation' | 'notVisible' | 'unconfirmed' | 'error' | 'empty';
+  title: string;
+  hint: string;
+};
+
+export function reviewQueueEmptyState({
+  queueRefresh,
+  overviewRead,
+  tag,
+  hasNextPage,
+}: {
+  queueRefresh: 'idle' | 'loading' | 'failed';
+  overviewRead: 'loading' | 'failed' | 'ready';
+  tag: Pick<ReviewTagOverview, 'pendingSuggestionCount' | 'taskStatus'> | undefined;
+  hasNextPage: boolean;
+}): ReviewQueueEmptyState {
+  if (queueRefresh === 'failed') {
+    return {
+      kind: 'unconfirmed',
+      title: '无法确认当前待审建议',
+      hint: '上次载入的页面为空；需要重新读取才能确认。',
+    };
+  }
+  if (queueRefresh === 'loading' || overviewRead === 'loading') {
+    return {
+      kind: 'checking',
+      title: '正在确认队列状态',
+      hint: '载入完成后再显示当前范围的建议状态。',
+    };
+  }
+  if (overviewRead === 'failed') {
+    return {
+      kind: 'error',
+      title: '无法确认待审建议',
+      hint: '无法读取当前范围的审查概览。这不表示没有建议。',
+    };
+  }
+  if (tag?.taskStatus === 'running' || tag?.taskStatus === 'waiting') {
+    return {
+      kind: 'generation',
+      title: '建议仍在生成',
+      hint: '任务继续运行时，新建议会进入待审队列。',
+    };
+  }
+  if (hasNextPage || (tag?.pendingSuggestionCount ?? 0) > 0) {
+    return {
+      kind: 'notVisible',
+      title: '当前已载入页面没有可见项目',
+      hint: hasNextPage ? '可载入更多待审建议。' : '概览仍有待审计数，可返回概览或刷新队列。',
+    };
+  }
+  if (!tag) {
+    return {
+      kind: 'unconfirmed',
+      title: '无法确认此标签的待审状态',
+      hint: '当前审查概览没有返回此标签。请返回概览核对标签及来源范围。',
+    };
+  }
+  return {
+    kind: 'empty',
+    title: '当前没有待审建议',
+    hint: '仅限当前标签和来源范围，不代表其他照片已接受或拒绝。',
+  };
+}

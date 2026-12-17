@@ -65,6 +65,44 @@ enum CatalogMigrationID {
         "v038_add_contextual_tag_feed"
     static let v039AddFileModifiedTimeSort =
         "v039_add_file_modified_time_sort"
+    static let v040RetirePDFDocuments =
+        "v040_retire_pdf_documents"
+    static let v041AddPhoneArchiveImport = "v041_add_phone_archive_import"
+    static let v042AddPhoneArchiveFactCheckpoint = "v042_add_phone_archive_fact_checkpoint"
+    static let v043AddPhoneArchiveAppleAlbums = "v043_add_phone_archive_apple_albums"
+    static let v044AddPhoneArchiveValidation = "v044_add_phone_archive_validation"
+    static let v045AddMediaIdentityReplica = "v045_add_media_identity_replica"
+    static let v046AuditMediaAssetBinding = "v046_audit_media_asset_binding"
+    static let v047AddPhoneTagAlias = "v047_add_phone_tag_alias"
+    static let v048AddAssetTagDecisionRevision = "v048_add_asset_tag_decision_revision"
+    static let v049AddPhoneTagOutboundIntent = "v049_add_phone_tag_outbound_intent"
+    static let v050AllowClearedPhoneTagOutboundIntent =
+        "v050_allow_cleared_phone_tag_outbound_intent"
+    static let v051AllowNewPhoneTagOutboundIntent =
+        "v051_allow_new_phone_tag_outbound_intent"
+    static let v054AddVideoTechnicalMetadata = "v054_add_video_technical_metadata"
+    static let v055AddOriginalContentDigest = "v055_add_original_content_digest"
+    static let v053AddVideoMetadataPolicy = "v053_add_video_metadata_policy"
+    static let v052AddPhoneArchiveCompletionReceipt =
+        "v052_add_phone_archive_completion_receipt"
+
+    static let v056AddPhotosOriginalVideoDigest = "v056_add_photos_original_video_digest"
+
+    static let v057AddVideoAnalysisFrames = "v057_add_video_analysis_frames"
+
+    static let v058AddVideoAnalysisFeatures = "v058_add_video_analysis_features"
+
+    static let v059AddVideoPredictionEvidence = "v059_add_video_prediction_evidence"
+
+    static let v060AddPhoneAlbumUnavailableReason = "v060_add_phone_album_unavailable_reason"
+
+    static let v061AddPhoneAlbumCatalog = "v061_add_phone_album_catalog"
+
+    static let v063ProtectMigrationLocations = "v063_protect_migration_locations"
+    static let v062AddIndependentMigrationBackup = "v062_add_independent_migration_backup"
+
+    static let v064PhoneNativeLibrary = "v064_phone_native_library"
+    static let v065StrictMediaEvidence = "v065_strict_media_evidence"
 
     static let knownOrdered: [String] = [
         v001CreateCatalogCore,
@@ -106,5 +144,31 @@ enum CatalogMigrationID {
         v037AddSourceFolderIndex,
         v038AddContextualTagFeed,
         v039AddFileModifiedTimeSort,
+        v040RetirePDFDocuments,
+        v041AddPhoneArchiveImport,
+        v042AddPhoneArchiveFactCheckpoint,
+        v043AddPhoneArchiveAppleAlbums,
+        v044AddPhoneArchiveValidation,
+        v045AddMediaIdentityReplica,
+        v046AuditMediaAssetBinding,
+        v047AddPhoneTagAlias,
+        v048AddAssetTagDecisionRevision,
+        v049AddPhoneTagOutboundIntent,
+        v050AllowClearedPhoneTagOutboundIntent,
+        v051AllowNewPhoneTagOutboundIntent,
+        v052AddPhoneArchiveCompletionReceipt,
+        v053AddVideoMetadataPolicy,
+        v054AddVideoTechnicalMetadata,
+        v055AddOriginalContentDigest,
+        v056AddPhotosOriginalVideoDigest,
+        v057AddVideoAnalysisFrames,
+        v058AddVideoAnalysisFeatures,
+        v059AddVideoPredictionEvidence,
+        v060AddPhoneAlbumUnavailableReason,
+        v061AddPhoneAlbumCatalog,
+        v062AddIndependentMigrationBackup,
+        v063ProtectMigrationLocations,
+        v064PhoneNativeLibrary,
+        v065StrictMediaEvidence,
     ]
 }

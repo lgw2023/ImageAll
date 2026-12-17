@@ -27,7 +27,8 @@ struct JobExecutionCoordinator: Sendable {
     }
 
     func claimAndExecuteOnce(_ input: ClaimNextInput) throws -> JobExecutionResult? {
-        guard let claim = try claimAndValidate(input) else { return nil }
+        guard let lease = try queue.claimNext(input) else { return nil }
+        let claim = try validateClaim(lease)
         switch claim {
         case let .settled(result):
             return result
@@ -37,8 +38,12 @@ struct JobExecutionCoordinator: Sendable {
     }
 
     func claimAndExecuteOnceAsync(_ input: ClaimNextInput) async throws -> JobExecutionResult? {
-        guard let claim = try claimAndValidate(input) else { return nil }
-        switch claim {
+        guard let lease = try queue.claimNext(input) else { return nil }
+        return try await executeClaimedOnceAsync(lease, input: input)
+    }
+
+    func executeClaimedOnceAsync(_ lease: JobLeaseToken, input: ClaimNextInput) async throws -> JobExecutionResult {
+        switch try validateClaim(lease) {
         case let .settled(result):
             return result
         case let .ready(lease, handler):
@@ -56,8 +61,7 @@ struct JobExecutionCoordinator: Sendable {
         }
     }
 
-    private func claimAndValidate(_ input: ClaimNextInput) throws -> ValidatedJobClaim? {
-        guard let lease = try queue.claimNext(input) else { return nil }
+    private func validateClaim(_ lease: JobLeaseToken) throws -> ValidatedJobClaim {
         if let validationError = JobRegistryValidation.validate(
             kind: lease.kind,
             payloadVersion: lease.payloadVersion,

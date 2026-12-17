@@ -36,7 +36,10 @@ import { useCloudPreview } from './useCloudPreview';
 import { ActionToast } from './ActionToast';
 import { AssetDeletionDialog } from './AssetDeletionDialog';
 import { InlineTagCreateForm } from './InlineTagCreateForm';
+import { resolveAssetViewerShortcut } from './assetViewerShortcuts';
 import { useLocalSuggestions } from './useLocalSuggestions';
+import { useViewerTagDecision } from './useViewerTagDecision';
+import type { FrozenGalleryTagDecision, GalleryTagDecisionResult } from './galleryTagSubmission';
 
 type AssetViewerProps = {
   assetID: string;
@@ -45,7 +48,7 @@ type AssetViewerProps = {
   onFavorite: (assetID: string, isFavorite: boolean) => Promise<void>;
   onCreateTag: (name: string, assetIDs: string[], operationID: string) => Promise<void>;
   onDelete: (assetID: string) => Promise<void>;
-  onTagDecision: (tagID: string, assetIDs: string[], action: TagDecisionAction) => Promise<boolean>;
+  onTagDecision: (request: FrozenGalleryTagDecision) => Promise<GalleryTagDecisionResult>;
   previousAsset: AssetSummary | null;
   nextAsset: AssetSummary | null;
   onNavigate: (assetID: string) => void;
@@ -124,6 +127,16 @@ export function AssetViewer({
 }: AssetViewerProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const mediaRef = useRef<HTMLDivElement>(null);
+  const videoRef = useCallback((video: HTMLVideoElement | null) => {
+    if (!video) return;
+    return () =>
+      queueMicrotask(() => {
+        if (video.isConnected) return;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      });
+  }, []);
   const suggestionListRef = useRef<HTMLDivElement>(null);
   const tagGroupToggleRefs = useRef(new Map<string, HTMLButtonElement>());
   const panStart = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
@@ -175,6 +188,7 @@ export function AssetViewer({
     onCompleted: handleCloudPreviewCompleted,
   });
   const localSuggestions = useLocalSuggestions(assetID);
+  const viewerTagDecision = useViewerTagDecision({ assetID, disabled: mutationPending, submit: onTagDecision });
   const videoStandardCapability = useQuery({
     queryKey: ['library-suggestions', 'video'],
     enabled:
@@ -253,36 +267,26 @@ export function AssetViewer({
     return () => cancelAnimationFrame(frame);
   }, [detail.data?.tags, mutationPending, tagFocusRequest]);
 
-  useEffect(() => {
-    const handleNavigation = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (event.key === 'ArrowLeft' && previousAsset) {
-        event.preventDefault();
-        onNavigate(previousAsset.id);
-      } else if (event.key === 'ArrowRight' && nextAsset) {
-        event.preventDefault();
-        onNavigate(nextAsset.id);
-      } else if (event.key === '+' || event.key === '=') {
-        event.preventDefault();
-        setZoom((value) => Math.min(4, value + 0.25));
-      } else if (event.key === '-') {
-        event.preventDefault();
-        setZoom((value) => Math.max(1, value - 0.25));
-      } else if (event.key === 'Delete' && !deletionRequested) {
-        const target = event.target;
-        const editing =
-          target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement ||
-          target instanceof HTMLSelectElement ||
-          (target instanceof HTMLElement && target.isContentEditable);
-        if (editing) return;
-        event.preventDefault();
-        setDeletionRequested(true);
-      }
-    };
-    window.addEventListener('keydown', handleNavigation);
-    return () => window.removeEventListener('keydown', handleNavigation);
-  }, [deletionRequested, nextAsset, onNavigate, previousAsset]);
+  function handleViewerKeyDown(event: React.KeyboardEvent<HTMLDialogElement>) {
+    if (deletionRequested) return;
+    const shortcut = resolveAssetViewerShortcut(event.nativeEvent, event.currentTarget);
+    if (shortcut === 'previous' && previousAsset) {
+      event.preventDefault();
+      onNavigate(previousAsset.id);
+    } else if (shortcut === 'next' && nextAsset) {
+      event.preventDefault();
+      onNavigate(nextAsset.id);
+    } else if (shortcut === 'zoomIn') {
+      event.preventDefault();
+      setZoom((value) => Math.min(4, value + 0.25));
+    } else if (shortcut === 'zoomOut') {
+      event.preventDefault();
+      setZoom((value) => Math.max(1, value - 0.25));
+    } else if (shortcut === 'delete') {
+      event.preventDefault();
+      setDeletionRequested(true);
+    }
+  }
 
   async function requestOpenOriginal() {
     setOpeningOriginal(true);
@@ -306,14 +310,15 @@ export function AssetViewer({
     }
   }
 
-  async function applyInspectorTagDecision(
+  function applyInspectorTagDecision(
     tagID: string,
     action: TagDecisionAction,
     target: InspectorTagFocusTarget,
   ) {
-    setTagFocusRequest({ tagID, target, expectedDecision: decisionAfterAction[action] });
-    const applied = await onTagDecision(tagID, [assetID], action);
-    if (!applied) setTagFocusRequest(null);
+    setTagFocusRequest(null);
+    return viewerTagDecision.apply(tagID, action, () => {
+      setTagFocusRequest({ tagID, target, expectedDecision: decisionAfterAction[action] });
+    });
   }
 
   function moveTagGroupFocus(groupID: string, event: React.KeyboardEvent<HTMLButtonElement>) {
@@ -338,9 +343,11 @@ export function AssetViewer({
       aria-labelledby="asset-viewer-title"
       className="asset-viewer"
       onCancel={(event) => {
+        if (event.target !== event.currentTarget || event.defaultPrevented) return;
         event.preventDefault();
         onClose();
       }}
+      onKeyDown={handleViewerKeyDown}
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -454,6 +461,7 @@ export function AssetViewer({
               ) : resolvedMediaKind(detail.data) === 'video' ? (
                 <video
                   key={`${detail.data.assetID}:${String(detail.data.contentRevision)}:${String(previewReloadGeneration)}`}
+                  ref={videoRef}
                   aria-label="视频播放"
                   preload="metadata"
                   controls
@@ -465,31 +473,31 @@ export function AssetViewer({
                   <CloudDownload aria-hidden="true" size={32} />
                   <strong>预览仍在 iCloud</strong>
                   <p>{cloudPreview.state.message}</p>
-                  {cloudPreview.state.status === 'downloading' ||
-                  cloudPreview.state.status === 'cancelling' ? (
+                  {cloudPreview.isBusy ? (
                     <div className="viewer-cloud-progress">
                       <progress
                         aria-label="iCloud 预览下载进度"
                         max="1"
-                        value={cloudPreview.state.progress}
+                        value={cloudPreview.progress}
                       />
-                      <span aria-live="polite">
-                        {Math.round(cloudPreview.state.progress * 100)}%
-                      </span>
+                      {cloudPreview.progress !== undefined ? (
+                        <span aria-live="polite">{Math.round(cloudPreview.progress * 100)}%</span>
+                      ) : null}
                     </div>
                   ) : null}
-                  {cloudPreview.state.status === 'downloading' ||
-                  cloudPreview.state.status === 'cancelling' ? (
-                    <button
-                      className="button"
-                      disabled={cloudPreview.state.status === 'cancelling'}
-                      onClick={() => void cloudPreview.cancel()}
-                      type="button"
-                    >
-                      {cloudPreview.state.status === 'cancelling'
-                        ? '正在停止…'
-                        : '取消获取 iCloud 预览'}
-                    </button>
+                  {cloudPreview.isBusy ? (
+                    cloudPreview.canCancel || cloudPreview.state.status === 'cancelling' ? (
+                      <button
+                        className="button"
+                        disabled={cloudPreview.state.status === 'cancelling'}
+                        onClick={() => void cloudPreview.cancel()}
+                        type="button"
+                      >
+                        {cloudPreview.state.status === 'cancelling'
+                          ? '正在停止…'
+                          : '取消获取 iCloud 预览'}
+                      </button>
+                    ) : null
                   ) : (
                     <button
                       className="button"
@@ -672,7 +680,7 @@ export function AssetViewer({
                             data-suggestion-index={index}
                             disabled={mutationPending || connection.phase !== 'online'}
                             onClick={() =>
-                              void onTagDecision(suggestion.tagID, [detail.data.assetID], 'accept')
+                              void viewerTagDecision.apply(suggestion.tagID, 'accept')
                             }
                             type="button"
                           >
@@ -685,7 +693,7 @@ export function AssetViewer({
                             data-suggestion-index={index}
                             disabled={mutationPending || connection.phase !== 'online'}
                             onClick={() =>
-                              void onTagDecision(suggestion.tagID, [detail.data.assetID], 'reject')
+                              void viewerTagDecision.apply(suggestion.tagID, 'reject')
                             }
                             type="button"
                           >
@@ -782,12 +790,9 @@ export function AssetViewer({
                                 className="button"
                                 disabled={mutationPending || connection.phase !== 'online'}
                                 onClick={() => {
-                                  void onTagDecision(
-                                    suggestion.tagID ?? '',
-                                    [detail.data.assetID],
-                                    'accept',
-                                  ).then((applied) => {
-                                    if (applied) localSuggestions.dismiss(suggestion.id);
+                                  if (!suggestion.tagID) return;
+                                  void viewerTagDecision.apply(suggestion.tagID, 'accept', () => {
+                                    localSuggestions.dismiss(suggestion.id);
                                   });
                                 }}
                                 type="button"
@@ -799,12 +804,9 @@ export function AssetViewer({
                                 className="button"
                                 disabled={mutationPending || connection.phase !== 'online'}
                                 onClick={() => {
-                                  void onTagDecision(
-                                    suggestion.tagID ?? '',
-                                    [detail.data.assetID],
-                                    'reject',
-                                  ).then((applied) => {
-                                    if (applied) localSuggestions.dismiss(suggestion.id);
+                                  if (!suggestion.tagID) return;
+                                  void viewerTagDecision.apply(suggestion.tagID, 'reject', () => {
+                                    localSuggestions.dismiss(suggestion.id);
                                   });
                                 }}
                                 type="button"
@@ -948,6 +950,21 @@ export function AssetViewer({
                   })}
                 </div>
               </section>
+              {viewerTagDecision.feedback ? (
+                <div className="viewer-local-message">
+                  <p role="status">{viewerTagDecision.feedback.message}</p>
+                  {viewerTagDecision.feedback.retry ? (
+                    <button
+                      className="button"
+                      disabled={mutationPending || connection.phase !== 'online'}
+                      onClick={() => void viewerTagDecision.retry()}
+                      type="button"
+                    >
+                      重试本图标签决定
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
               <p aria-live="polite" className="viewer-local-message">
                 {localMessage}
               </p>

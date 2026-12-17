@@ -64,6 +64,8 @@ struct FolderReconcileAssetObservation: Equatable, Sendable {
     let width: Int?
     let height: Int?
     let mediaCreatedAtMs: Int64?
+    let videoTechnicalMetadata: VideoTechnicalMetadata?
+    let videoMetadataVersion: Int
     let location: AssetLocationCoordinate?
     let availability: AssetAvailability
     let sizeBytes: Int64?
@@ -81,6 +83,8 @@ struct FolderReconcileAssetObservation: Equatable, Sendable {
         height: Int?,
         mediaCreatedAtMs: Int64?,
         location: AssetLocationCoordinate? = nil,
+        videoMetadataVersion: Int = 0,
+        videoTechnicalMetadata: VideoTechnicalMetadata? = nil,
         availability: AssetAvailability,
         sizeBytes: Int64?,
         modifiedAtNs: Int64?,
@@ -96,6 +100,8 @@ struct FolderReconcileAssetObservation: Equatable, Sendable {
         self.height = height
         self.mediaCreatedAtMs = mediaCreatedAtMs
         self.location = location
+        self.videoMetadataVersion = videoMetadataVersion
+        self.videoTechnicalMetadata = videoTechnicalMetadata
         self.availability = availability
         self.sizeBytes = sizeBytes
         self.modifiedAtNs = modifiedAtNs
@@ -120,6 +126,7 @@ struct FolderCompleteGenerationResult: Equatable, Sendable {
     let jobSnapshot: JobRecordSnapshot
     let checkpoint: FolderReconcileCheckpointV1
     let successorJobID: UUID?
+    let successorDirtyEpoch: Int?
 }
 
 struct FolderBeginGenerationInput: Sendable {
@@ -142,12 +149,47 @@ struct FolderAssetBatchInput: Sendable {
 }
 
 struct FolderCompleteGenerationInput: Sendable {
+    struct Incremental: Sendable {
+        let bookmark: Data
+        let observations: [FolderReconcileAssetObservation]
+        let absentPaths: [String]
+        /// The watcher accounted for changes through this revision.
+        let knownCurrentDirtyEpoch: Int?
+        /// A part of the original path list still needs processing.
+        let hasUnprocessedStartedPaths: Bool
+
+        init(
+            bookmark: Data, observations: [FolderReconcileAssetObservation], absentPaths: [String] = [],
+            knownCurrentDirtyEpoch: Int? = nil, hasUnprocessedStartedPaths: Bool = false
+        ) {
+            self.bookmark = bookmark
+            self.observations = observations
+            self.absentPaths = absentPaths
+            self.knownCurrentDirtyEpoch = knownCurrentDirtyEpoch
+            self.hasUnprocessedStartedPaths = hasUnprocessedStartedPaths
+        }
+    }
+
     let lease: JobLeaseToken
     let sourceID: UUID
     let generation: Int
     let startedDirtyEpoch: Int
     let checkpoint: FolderReconcileCheckpointV1
     let leaseDurationMs: Int64
+    let incremental: Incremental?
+
+    init(
+        lease: JobLeaseToken, sourceID: UUID, generation: Int, startedDirtyEpoch: Int,
+        checkpoint: FolderReconcileCheckpointV1, leaseDurationMs: Int64, incremental: Incremental? = nil
+    ) {
+        self.lease = lease
+        self.sourceID = sourceID
+        self.generation = generation
+        self.startedDirtyEpoch = startedDirtyEpoch
+        self.checkpoint = checkpoint
+        self.leaseDurationMs = leaseDurationMs
+        self.incremental = incremental
+    }
 }
 
 struct FolderStopIncompleteInput: Sendable {

@@ -10,6 +10,243 @@ import XCTest
 
 @MainActor
 final class LibraryWorkspaceModelTests: XCTestCase {
+    func testToolbarMenuBuildsCurrentEntriesWhenRequested() throws {
+        _ = NSApplication.shared
+        let coordinator = LibraryDeferredToolbarMenu.Coordinator()
+        var builds = 0
+        var selected = false
+        coordinator.entries = {
+            builds += 1
+            return [
+                .action(selected ? "已选示例筛选" : "示例筛选", selected: selected, help: "测试筛选操作") {
+                    selected.toggle()
+                },
+            ]
+        }
+
+        let menu = coordinator.popupMenu
+        XCTAssertEqual(builds, 0)
+        XCTAssertEqual(menu.items.count, 1)
+        coordinator.menuNeedsUpdate(menu)
+
+        XCTAssertEqual(builds, 1)
+        let first = try XCTUnwrap(menu.items.last)
+        XCTAssertEqual(first.title, "示例筛选")
+        XCTAssertEqual(first.toolTip, "测试筛选操作")
+        XCTAssertNotNil(first.image)
+        menu.performActionForItem(at: 1)
+        XCTAssertTrue(selected)
+        XCTAssertEqual(builds, 1)
+
+        coordinator.menuNeedsUpdate(menu)
+        XCTAssertEqual(builds, 2)
+        XCTAssertEqual(menu.items.count, 2)
+        XCTAssertEqual(menu.items.last?.title, "已选示例筛选")
+    }
+
+    func testToolbarOverflowInstallsMenuForControlWithoutWindow() throws {
+        let context = LibraryToolbarMenuOverflowContext()
+        let coordinator = LibraryDeferredToolbarMenu.Coordinator()
+        var builds = 0
+        coordinator.entries = {
+            builds += 1
+            return [.action("无标签") {}]
+        }
+        let button = LibraryDeferredToolbarMenu.MenuButton(frame: .zero, pullsDown: true)
+        button.overflow = context
+        button.coordinator = coordinator
+        let hostedView = NSView()
+        hostedView.addSubview(button)
+        let toolbarItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("DeferredFilter"))
+        toolbarItem.view = hostedView
+        XCTAssertNil(button.window)
+
+        context.installOverflowMenus(in: [toolbarItem])
+
+        let menu = try XCTUnwrap(toolbarItem.menuFormRepresentation?.submenu)
+        XCTAssertEqual(builds, 0)
+        menu.delegate?.menuNeedsUpdate?(menu)
+        XCTAssertEqual(builds, 1)
+        XCTAssertEqual(menu.items.map(\.title), ["无标签"])
+    }
+
+    func testLicensedSceneReviewInIndependentProcessWhenRequested() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["IMAGEALL_SCENE_REVIEW_EVIDENCE"],
+              env["IMAGEALL_DEVELOPMENT_ROOT"] == path else { throw XCTSkip("Opt-in public scene review") }
+        let root = URL(fileURLWithPath: path)
+        let reopen = env["IMAGEALL_SCENE_REVIEW_REOPEN"] == "1"
+        let sourceFile = root.appendingPathComponent("source-id")
+        let sourceID = reopen ? try XCTUnwrap(UUID(uuidString: String(contentsOf: sourceFile, encoding: .utf8))) : nil
+        let fixture = try SourceImportUIFixture(root: root, reopening: sourceID)
+        if !reopen {
+            try fixture.sourceID.uuidString.write(to: sourceFile, atomically: true, encoding: .utf8)
+            let input = root.appendingPathComponent("public-beach.jpg")
+            XCTAssertEqual(try AppCoreMLEmbeddingService.sha256(of: input),
+                           "d684c45edadb52b56f8d238ba1ddcdc90def85831035a9267c560c2c6e1cf797")
+            try FileManager.default.copyItem(at: input, to: fixture.target.appendingPathComponent("public-beach.jpg"))
+            try fixture.enqueue()
+            try fixture.scan()
+        }
+        let rows = try fixture.page().items
+        let asset = try XCTUnwrap(rows.first { $0.fileName == "public-beach.jpg" })
+        let packageURL = Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/TinyCLIPScenes")
+        let client = AppSceneSuggestionClient(directory: packageURL)
+        let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "公开场景审核", state: .active)
+        let service = FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: rows,
+            initialItems: rows, startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.sourceImportFixture = fixture
+        service.mapFixtureDatabase = fixture.database
+        let tags = GRDBTagCatalogRepository(database: fixture.database)
+        service.sceneReviewTags = tags
+        let review = PersonalizationReviewService(database: fixture.database, queue: fixture.queue,
+            executionCoordinator: fixture.coordinator, tags: tags, clock: FixedJobClock(nowMs: 1_830_000_000_000))
+        let model = LibraryWorkspaceModel(service: service, review: review,
+            standardModelSuggestions: .init(client: client, catalogScopeID: try fixture.database.catalogScopeID()),
+            idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        await model.selectAsset(asset.assetID)
+        func waitUntil(_ condition: () throws -> Bool) async throws {
+            let limit = Date().addingTimeInterval(120)
+            while try !condition() {
+                guard Date() < limit else { throw CocoaError(.userCancelled) }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        if reopen {
+            let availability = try await client.standardCapability()
+            XCTAssertEqual(availability, .available(StandardOntologyCatalog.tinyCLIPScenes.capability))
+            await model.requestLocalModelSuggestions()
+            let detail = try service.fetchInspectorDetail(assetID: asset.assetID)
+            XCTAssertEqual(detail.tags.first { $0.displayName == "水域" }?.decision, .accepted)
+            XCTAssertFalse(try review.pendingSuggestionsForAsset(assetID: asset.assetID).contains { $0.displayName == "水域" })
+            return
+        }
+        let before = try await client.standardCapability()
+        XCTAssertEqual(before, .unavailable)
+        let window = NSWindow(contentRect: NSRect(x: 130, y: 130, width: 760, height: 400),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll Licensed Scene Review"
+        window.contentView = NSHostingView(rootView: VStack(alignment: .leading, spacing: 20) {
+            StandardSceneSettingsSection()
+            InspectorLocalModelSuggestionSection(model: model)
+        }.padding().frame(width: 720, height: 360))
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.center()
+        window.collectionBehavior = [.moveToActiveSpace]
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        try await waitUntil { AppSceneSuggestionClient.preferences.bool(forKey: AppSceneSuggestionClient.preferenceKey) }
+        let capability = try await client.standardCapability()
+        XCTAssertEqual(capability, .available(StandardOntologyCatalog.tinyCLIPScenes.capability))
+        try await waitUntil {
+            if case let .results(_, suggestions) = model.localModelSuggestionState {
+                return suggestions.contains { $0.conceptID == "scene.water" && $0.recommendedState == .suggested }
+            }
+            return false
+        }
+        let pending = try review.pendingSuggestionsForAsset(assetID: asset.assetID)
+        let water = try XCTUnwrap(pending.first { $0.displayName == "水域" && $0.suggestionOrigin == .standardModel })
+        await model.enterReviewQueue(tagID: water.tagID, displayName: water.displayName)
+        try await waitUntil { !model.reviewQueueItems.isEmpty }
+        let row = try XCTUnwrap(model.reviewQueueItems.first { $0.assetID == asset.assetID })
+        await model.selectReviewItem(row.id)
+        window.contentView = NSHostingView(rootView: ReviewDecisionBar(model: model, displayName: water.displayName)
+            .padding().frame(width: 720, height: 360))
+        try await waitUntil {
+            try service.fetchInspectorDetail(assetID: asset.assetID).tags.first { $0.tagID == water.tagID }?.decision == .accepted
+        }
+        XCTAssertFalse(try review.pendingSuggestionsForAsset(assetID: asset.assetID).contains { $0.tagID == water.tagID })
+    }
+
+    func testSourceImportRejectsDisabledAndManagedSources() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ImageAll-Import-Gates-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try SourceImportUIFixture(root: root)
+        let before = try FileManager.default.contentsOfDirectory(atPath: fixture.target.path).sorted()
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET state = 'disabled' WHERE id = ?", arguments: [fixture.sourceID.uuidString.lowercased()])
+        }
+        XCTAssertThrowsError(try fixture.importer.importMedia(sourceID: fixture.sourceID, inputs: [root.appendingPathComponent("Input")]))
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET state = 'active' WHERE id = ?", arguments: [fixture.sourceID.uuidString.lowercased()])
+            try db.execute(sql: "INSERT INTO phone_library_source(source_id, install_id, epoch, parent_path) VALUES (?, ?, ?, ?)",
+                arguments: [fixture.sourceID.uuidString.lowercased(), UUID().uuidString.lowercased(), UUID().uuidString.lowercased(), fixture.target.path])
+        }
+        XCTAssertThrowsError(try fixture.importer.importMedia(sourceID: fixture.sourceID, inputs: [root.appendingPathComponent("Input")]))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.target.path).sorted(), before)
+    }
+
+    func testInteractiveSourceImportWhenRequested() async throws {
+        guard let path = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_SOURCE_IMPORT"] else { throw XCTSkip("Opt-in synthetic source import") }
+        let evidence = URL(fileURLWithPath: path)
+        let mode = ProcessInfo.processInfo.environment["IMAGEALL_IMPORT_RECOVERY_PHASE"]
+        let sourceRecord = evidence.appendingPathComponent("synthetic-source-id")
+        let restoredID = mode == "reopen" ? try XCTUnwrap(UUID(uuidString: String(contentsOf: sourceRecord, encoding: .utf8))) : nil
+        let fixture = try SourceImportUIFixture(root: evidence, reopening: restoredID)
+        if mode == "copy" {
+            try fixture.sourceID.uuidString.write(to: sourceRecord, atomically: true, encoding: .utf8)
+            let file = evidence.appendingPathComponent("interrupt.mov")
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+            let input = try FileHandle(forWritingTo: file)
+            try input.truncate(atOffset: 512 * 1024 * 1024)
+            try input.close()
+            _ = try fixture.importer.importMedia(sourceID: fixture.sourceID, inputs: [file])
+            XCTFail("Driver must interrupt the synthetic copy")
+            return
+        }
+        let initial = try fixture.page().items
+        XCTAssertEqual(initial.count, 1)
+        let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "可丢弃导入验收", state: .active)
+        let service = FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: initial,
+            initialItems: initial, startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.mapFixtureDatabase = fixture.database
+        service.sourceImportFixture = fixture
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        let initialThumbnail = try await service.loadThumbnail(assetID: initial[0].assetID)
+        XCTAssertNotNil(NSImage(data: initialThumbnail))
+        await model.start()
+        await model.selectSource(fixture.sourceID)
+        let host = NSHostingView(rootView: LibraryWorkspaceView(model: model, initialSelection: .source(fixture.sourceID))
+            .environmentObject(ToolbarDisplayModeSettingsModel()).frame(width: 1400, height: 900))
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1400, height: 900),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll Source Import — Synthetic Only"
+        window.contentView = host
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        let deadline = Date().addingTimeInterval(600)
+        while Date() < deadline, !FileManager.default.fileExists(atPath: evidence.appendingPathComponent("finish").path) {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        let items = try fixture.page().items
+        if mode == "reopen" {
+            XCTAssertEqual(items.map(\.assetID), initial.map(\.assetID))
+            XCTAssertEqual(try Data(contentsOf: fixture.target.appendingPathComponent("existing.png")), fixture.existingBytes)
+            XCTAssertTrue(try fixture.importer.interruptedImports(sourceID: fixture.sourceID).isEmpty)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: evidence.appendingPathComponent("interrupt.mov").path))
+            return
+        }
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(model.items.count, 3)
+        XCTAssertEqual(Set(items.map(\.sourceID)), [fixture.sourceID])
+        XCTAssertTrue(items.contains { $0.assetID == initial[0].assetID })
+        XCTAssertEqual(try Data(contentsOf: fixture.target.appendingPathComponent("existing.png")), fixture.existingBytes)
+        for item in items { let bytes = try await service.loadThumbnail(assetID: item.assetID); XCTAssertNotNil(NSImage(data: bytes)) }
+        try JSONSerialization.data(withJSONObject: ["catalogCount": items.count, "visibleCount": model.items.count,
+            "sameSource": true, "oldAssetPreserved": true, "decodedThumbnails": items.count], options: [.prettyPrinted, .sortedKeys])
+            .write(to: evidence.appendingPathComponent("result.json"))
+    }
+
     func testThumbnailMemoryCachePreservesCapacityVersionAndOrderingSemantics() {
         let ids = (0 ..< 5).map { _ in UUID() }
         var cache = LibraryThumbnailMemoryCache(capacity: 3)
@@ -1210,6 +1447,87 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(model.items.map(\.assetID), [asset.assetID])
     }
 
+    func testCatalogRetrySchedulerSelectsEarliestEligibleReconcileDeadline() {
+        let items = [
+            JobActivityItem(
+                id: UUID(),
+                kind: .photosReconcile,
+                state: .retryableFailed,
+                controlRequest: .none,
+                progress: JobProgress(completed: 0, total: nil),
+                attempts: 2,
+                maxAttempts: 5,
+                notBeforeMs: 4_000
+            ),
+            JobActivityItem(
+                id: UUID(),
+                kind: .folderReconcile,
+                state: .retryableFailed,
+                controlRequest: .none,
+                progress: JobProgress(completed: 0, total: nil),
+                attempts: 1,
+                maxAttempts: 5,
+                notBeforeMs: 3_000
+            ),
+            JobActivityItem(
+                id: UUID(),
+                kind: .photosReconcile,
+                state: .retryableFailed,
+                controlRequest: .none,
+                progress: JobProgress(completed: 0, total: nil),
+                attempts: 5,
+                maxAttempts: 5,
+                notBeforeMs: 1_000
+            ),
+            JobActivityItem(
+                id: UUID(),
+                kind: .personalizationSuggestions,
+                state: .retryableFailed,
+                controlRequest: .none,
+                progress: JobProgress(completed: 0, total: nil),
+                attempts: 1,
+                maxAttempts: 5,
+                notBeforeMs: 2_000
+            ),
+        ]
+
+        XCTAssertEqual(
+            JobActivityRetrySchedule.nextCatalogReconcileRetryAtMs(in: items),
+            3_000
+        )
+    }
+
+    func testFolderSourceStateChangeRefreshesSidebarWithoutPendingReconcile() async {
+        let sourceID = UUID()
+        let source = LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .unavailable)
+        let asset = Self.makeAsset(sourceID: sourceID, fileName: "cached-before-disconnect.png")
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: source,
+            reconciledItems: [asset],
+            initialItems: [asset],
+            startsConnected: true,
+            hasPendingCatalogReconcileJobs: false
+        )
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        let deadline = Date().addingTimeInterval(3)
+        while !service.isMonitoringSources, Date() < deadline { await Task.yield() }
+        XCTAssertTrue(service.isMonitoringSources)
+        XCTAssertEqual(model.sources.first?.state, .unavailable)
+        let previousThumbnailGeneration = model.thumbnailRecoveryGeneration
+
+        service.triggerFolderMonitoringChange(
+            hasPendingReconcile: false,
+            sources: [LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active)]
+        )
+
+        while model.sources.first?.state != .active, Date() < deadline { await Task.yield() }
+        XCTAssertEqual(model.sources.first?.state, .active)
+        XCTAssertEqual(model.thumbnailRecoveryGeneration, previousThumbnailGeneration + 1)
+        XCTAssertEqual(service.reconcileRunCount, 0)
+        XCTAssertTrue(service.enqueueReconcileCalls.isEmpty)
+    }
+
     func testFolderMonitoringChangeRunsAutomaticReconcile() async {
         let sourceID = UUID()
         let asset = Self.makeAsset(sourceID: sourceID, fileName: "auto-added.png")
@@ -1227,6 +1545,9 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await waitForCatalogScanToFinish(model)
         XCTAssertEqual(service.reconcileRunCount, 1)
 
+        var sourcePublications = 0
+        let sourceSubscription = model.$sources.dropFirst().sink { _ in sourcePublications += 1 }
+        defer { sourceSubscription.cancel() }
         service.triggerFolderMonitoringChange()
 
         for _ in 0 ..< 10_000 where service.reconcileRunCount < 2 {
@@ -1235,6 +1556,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await waitForCatalogScanToFinish(model)
         XCTAssertEqual(service.reconcileRunCount, 2)
         XCTAssertEqual(model.items.map(\.assetID), [asset.assetID])
+        XCTAssertEqual(sourcePublications, 0)
     }
 
     func testLibrarySlimmingSuppressesAutomaticMonitoringUntilManualRefresh() async {
@@ -1423,6 +1745,38 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         )
     }
 
+    func testBatchAccessAuthorizationSkipsDisabledPhotosUntilExplicitReactivation() async {
+        let sourceID = UUID()
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(
+                id: sourceID,
+                kind: .photos,
+                displayName: "Apple Photos",
+                state: .disabled
+            ),
+            reconciledItems: [],
+            startsConnected: true,
+            hasPendingCatalogReconcileJobs: false
+        )
+        let model = LibraryWorkspaceModel(
+            service: service,
+            idlePrewarmInstallEventMonitor: false
+        )
+        await model.start()
+
+        XCTAssertEqual(model.sourceAccessAuthorizationTargetCount, 0)
+        await model.reauthorizeAllSourcesRequiringAccess()
+
+        XCTAssertEqual(service.photosReactivateCallCount, 0)
+        XCTAssertEqual(model.sources.first?.state, .disabled)
+
+        await model.reauthorizeSource(sourceID)
+
+        XCTAssertEqual(service.photosReactivateCallCount, 1)
+        XCTAssertEqual(model.sources.first?.state, .active)
+        XCTAssertEqual(model.notice, .photosSyncQueued)
+    }
+
     func testBatchMutationAuthorizationProcessesEveryActiveFolderSource() async {
         let firstSourceID = UUID()
         let secondSourceID = UUID()
@@ -1572,7 +1926,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             reconciledItems: [asset],
             startsConnected: true,
             blocksReconcileRuns: true,
-            catalogReconcileProgress: progress
+            catalogReconcileProgress: progress,
+            sourceIsReconcileClean: true
         )
         let model = LibraryWorkspaceModel(
             service: service,
@@ -1661,7 +2016,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             reconciledItems: [asset],
             startsConnected: true,
             blocksReconcileRuns: true,
-            catalogReconcileProgress: progress
+            catalogReconcileProgress: progress,
+            hasPendingCatalogReconcileJobs: false
         )
         let model = LibraryWorkspaceModel(
             service: service,
@@ -1669,17 +2025,32 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         )
 
         await model.start()
-        while !service.hasStartedBlockedReconcile {
-            await Task.yield()
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while !service.isMonitoringSources, clock.now < deadline {
+            try? await clock.sleep(for: .milliseconds(1))
         }
+        XCTAssertTrue(service.isMonitoringSources)
+        service.triggerFolderMonitoringChange()
+        while !service.hasStartedBlockedReconcile, clock.now < deadline {
+            try? await clock.sleep(for: .milliseconds(1))
+        }
+        XCTAssertTrue(service.hasStartedBlockedReconcile)
+        XCTAssertTrue(model.isCatalogScanning)
+        XCTAssertTrue(model.isBusy)
         await model.selectSource(sourceID)
         service.publishReconciledItems()
-        await waitForCatalogProgress(progress, model: model)
+        while model.catalogReconcileProgress != progress, clock.now < deadline {
+            try? await clock.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(model.catalogReconcileProgress, progress)
+        XCTAssertTrue(model.isCatalogScanProgressVisible)
         await waitForItems([asset.assetID], model: model)
 
         XCTAssertTrue(model.isCatalogScanning)
         service.releaseBlockedReconcile()
         await waitForCatalogScanToFinish(model)
+        XCTAssertFalse(model.isCatalogScanProgressVisible)
     }
 
     func testSelectOtherFolderSourceWhileScanBlockedUpdatesGrid() async {
@@ -2155,6 +2526,52 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(service.restoreDefaultSourceAuthorizationsCallCount, 1)
     }
 
+    func testThumbnailLoadRetainsNewRevisionWhenOlderRequestReturnsLast() async {
+        let sourceID = UUID()
+        let asset = Self.makeAsset(sourceID: sourceID)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset],
+            startsConnected: true
+        )
+        let (oldLoad, releaseOldLoad) = AsyncStream<Void>.makeStream()
+        service.thumbnailLoadOverride = { call in
+            if call == 1 {
+                for await _ in oldLoad { break }
+                return Data([1])
+            }
+            return Data([2])
+        }
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        let oldRequest = Task {
+            await model.loadThumbnailResult(assetID: asset.assetID, contentRevision: 1)
+        }
+        func waitForLoadCount(_ count: Int) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while service.thumbnailLoadCallCount < count {
+                if ContinuousClock.now >= deadline { return false }
+                await Task.yield()
+            }
+            return true
+        }
+
+        let startedOldLoad = await waitForLoadCount(1)
+        XCTAssertTrue(startedOldLoad)
+        let newRequest = Task {
+            await model.loadThumbnailResultWithRetry(assetID: asset.assetID, contentRevision: 2, aspectMode: .original)
+        }
+        let startedNewLoad = await waitForLoadCount(2)
+        XCTAssertTrue(startedNewLoad, "a new revision must start independently of the suspended old revision")
+        if !startedNewLoad { releaseOldLoad.finish() }
+        let newResult = await newRequest.value
+        XCTAssertEqual(newResult, .loaded(Data([2])))
+        releaseOldLoad.finish()
+        let oldResult = await oldRequest.value
+        XCTAssertEqual(oldResult, .cancelled)
+        XCTAssertEqual(model.cachedThumbnailData(for: asset.assetID, contentRevision: 2), Data([2]))
+        XCTAssertNil(model.cachedThumbnailData(for: asset.assetID, contentRevision: 1))
+    }
+
     func testCachedThumbnailSurvivesSoftFirstPageRefresh() async {
         let sourceID = UUID()
         let asset = Self.makeAsset(sourceID: sourceID, fileName: "cached-thumb.jpg")
@@ -2184,6 +2601,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         let second = await model.loadThumbnailResult(assetID: asset.assetID)
 
         XCTAssertEqual(second, .loaded(payload))
+        let original = await model.loadThumbnailResultWithRetry(assetID: asset.assetID, aspectMode: .original)
+        XCTAssertEqual(original, .loaded(payload))
         XCTAssertEqual(service.thumbnailLoadCallCount, 1)
     }
 
@@ -2495,6 +2914,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
     func testCloudPreviewDownloadCanBeCancelledWithoutChangingSelection() async {
         let sourceID = UUID()
         let asset = Self.makeAsset(sourceID: sourceID, fileName: "cancel-cloud.jpg")
+        let progressGate = AsyncStream<Void>.makeStream()
+        defer { progressGate.continuation.finish() }
         let service = FakeLibraryWorkspaceService(
             connectedSource: LibrarySourceSummary(
                 id: sourceID,
@@ -2507,7 +2928,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             startsConnected: true,
             previewError: .cloudOnly,
             cloudPreviewData: Data("should-not-publish".utf8),
-            cloudPreviewProgress: [0.2, 0.6, 1.0]
+            cloudPreviewProgress: [0.2, 0.6, 1.0],
+            cloudPreviewProgressGate: progressGate.stream
         )
         let model = LibraryWorkspaceModel(service: service)
         await model.start()
@@ -2521,8 +2943,9 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         )
         model.cancelCloudPreviewDownload(assetID: asset.assetID)
         await waitForCloudPreviewState(.available(assetID: asset.assetID), model: model)
-        for _ in 0 ..< 10_000 where service.cloudPreviewCancellationCount == 0 {
-            await Task.yield()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while service.cloudPreviewCancellationCount == 0, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
         }
 
         XCTAssertEqual(model.primarySelectedAssetID, asset.assetID)
@@ -4267,6 +4690,11 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             model.personalLibrarySuggestionState,
             .completed(checked: 3, suggested: 2, skipped: 1)
         )
+        await model.refreshReviewState()
+        XCTAssertEqual(
+            model.personalLibrarySuggestionState,
+            .completed(checked: 3, suggested: 2, skipped: 1)
+        )
         XCTAssertTrue(model.supportsAppPersonalSampleSuggestions)
         XCTAssertTrue(model.usesAppPersonalSampleSuggestionsPath)
     }
@@ -4993,7 +5421,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(service.reconcileRunCount, 1)
     }
 
-    func testFirstUseGuideAppearsOnlyUntilTheNewCatalogGetsItsFirstSetupFact() async {
+    func testPresetTagsDoNotHideFirstMediaSourceOnboarding() async {
         let service = FakeLibraryWorkspaceService(
             connectedSource: LibrarySourceSummary(
                 id: UUID(),
@@ -5006,11 +5434,61 @@ final class LibraryWorkspaceModelTests: XCTestCase {
 
         await model.start()
 
-        XCTAssertTrue(model.showsFirstUseGuide)
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+        XCTAssertTrue(model.showsSourceOnboardingPresetTags)
 
         await model.installPresetTags()
 
-        XCTAssertFalse(model.showsFirstUseGuide)
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+        XCTAssertFalse(model.showsSourceOnboardingPresetTags)
+    }
+
+    func testFirstMediaSourceOnboardingDoesNotAppearInFilteredGrid() async {
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: UUID(), displayName: "Fixture", state: .active),
+            reconciledItems: []
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        XCTAssertFalse(model.canSetUpFirstMediaSource)
+
+        await model.start()
+        XCTAssertTrue(model.canSetUpFirstMediaSource)
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+
+        await model.applySearchText("无匹配")
+        XCTAssertTrue(model.canSetUpFirstMediaSource) // The overview is unfiltered.
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+
+        await model.applySearchText("")
+        XCTAssertTrue(model.showsSourceOnboardingInGrid)
+
+        await model.toggleAvailabilityFilter(.available)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+        await model.toggleAvailabilityFilter(.available)
+
+        let navigation = model.beginBrowsingNavigation()
+        await model.navigate(to: .favorites, requestID: navigation)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+    }
+
+    func testFirstMediaSourceOnboardingDoesNotAppearForConnectedEmptySource() async {
+        let source = LibrarySourceSummary(id: UUID(), displayName: "Empty folder", state: .active)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: source,
+            reconciledItems: [],
+            startsConnected: true,
+            hasPendingCatalogReconcileJobs: false
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.start()
+
+        XCTAssertEqual(model.sources.map(\.id), [source.id])
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertFalse(model.canSetUpFirstMediaSource)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
+
+        await model.selectSource(source.id)
+        XCTAssertFalse(model.showsSourceOnboardingInGrid)
     }
 
     func testRescanSelectedPhotosSourceQueuesIncrementalSync() async {
@@ -5378,6 +5856,54 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertTrue(model.favoriteState(for: favorite.assetID).isFavorite)
     }
 
+    func testFavoriteCommittedBeforeSyncErrorUsesPersistedState() async throws {
+        let asset = Self.makeAsset(sourceID: UUID(), fileName: "fixture.jpg")
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: asset.sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset],
+            failAfterFavoriteCommit: true
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.toggleFavorite(assetID: asset.assetID)
+        XCTAssertTrue(model.favoriteState(for: asset.assetID).isFavorite)
+        XCTAssertEqual(model.favoriteState(for: asset.assetID), try service.fetchFavoriteStates(assetIDs: [asset.assetID])[asset.assetID])
+        XCTAssertEqual(model.favoriteStatusMessage, "红心操作未全部完成，已重新读取当前状态。")
+    }
+
+    func testRapidFavoriteReversalKeepsLatestIntentWhileFirstWriteIsBlocked() async throws {
+        let entered = expectation(description: "First write reached the service")
+        let release = DispatchSemaphore(value: 0)
+        let asset = Self.makeAsset(sourceID: UUID(), fileName: "fixture.jpg")
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: asset.sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset],
+            beforeFavoriteWrite: { favorite in
+                if favorite {
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.ensureFavoriteStatesLoaded(assetIDs: [asset.assetID])
+        let first = Task { await model.toggleFavorite(assetID: asset.assetID) }
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertTrue(model.favoriteState(for: asset.assetID).isFavorite)
+        let second = Task { await model.toggleFavorite(assetID: asset.assetID) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.favoriteState(for: asset.assetID).isFavorite && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertFalse(model.favoriteState(for: asset.assetID).isFavorite)
+        release.signal()
+        await first.value
+        await second.value
+        let saved = try XCTUnwrap(service.fetchFavoriteStates(assetIDs: [asset.assetID])[asset.assetID])
+        XCTAssertEqual(saved.intentRevision, 2)
+        XCTAssertFalse(saved.isFavorite)
+        XCTAssertEqual(model.favoriteState(for: asset.assetID), saved)
+    }
+
     func testConcurrentFavoriteStateRequestsUseBoundedBatchedLoads() async {
         let sourceID = UUID()
         let assets = (0 ..< 12).map {
@@ -5723,7 +6249,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             ),
             reconciledItems: [image, video],
             initialItems: [image, video],
-            startsConnected: true
+            startsConnected: true,
+            hasPendingCatalogReconcileJobs: false
         )
         let model = LibraryWorkspaceModel(service: service)
         let selectionQuery = WorldMapCatalogSelectionQuery(
@@ -5761,6 +6288,26 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(service.lastFilter.worldMapSelection, selectionQuery)
         XCTAssertEqual(service.lastFilter.mediaKinds, [.image])
         XCTAssertEqual(service.lastFilter.searchText, "")
+
+        for (mediaScope, expectedIDs, expectedKinds) in [
+            (WorldMapMediaScope.videos, Set([video.assetID]), [MediaKind.video]),
+            (.all, Set([image.assetID, video.assetID]), []),
+        ] {
+            let mixedScope = WorldMapGalleryScope(clusterID: scope.clusterID, displayName: scope.displayName,
+                photoCount: 2, selectionQuery: WorldMapCatalogSelectionQuery(
+                    cellDegrees: selectionQuery.cellDegrees, longitudeBucket: selectionQuery.longitudeBucket,
+                    latitudeBucket: selectionQuery.latitudeBucket, bounds: selectionQuery.bounds, mediaScope: mediaScope))
+            let destination = LibraryBrowsingDestination.worldMapGallery(mixedScope)
+            model.applyImmediateBrowsingPresentation(for: destination)
+            await model.navigate(to: destination, requestID: model.beginBrowsingNavigation())
+            XCTAssertEqual(Set(model.items.map(\.assetID)), expectedIDs)
+            XCTAssertEqual(service.lastFilter.mediaKinds, expectedKinds)
+            XCTAssertEqual(service.lastFilter.worldMapSelection?.effectiveMediaScope, mediaScope)
+        }
+        await model.setMediaKind(.image)
+        XCTAssertEqual(service.lastFilter.mediaKinds, [.image])
+        XCTAssertEqual(service.lastFilter.worldMapSelection?.effectiveMediaScope, .photos)
+        XCTAssertEqual(service.lastFilter.worldMapSelection?.bounds, selectionQuery.bounds)
     }
 
     func testImmediateBrowsingPresentationAppliesSourceFilterBeforeAsyncNavigate() async {
@@ -6752,7 +7299,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         )
         let scan = StubLibrarySlimmingScanPort()
         scan.seedClusters = [cluster]
-        let recycle = FakeLibrarySlimmingRecyclePort()
+        let recycle = FakeLibrarySlimmingRecyclePort(blocksMove: true, blocksList: true)
         let model = LibraryWorkspaceModel(
             service: FakeLibraryWorkspaceService(
                 connectedSource: LibrarySourceSummary(
@@ -6777,14 +7324,111 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         model.selectLibrarySlimmingCluster(presentedClusterID)
         model.selectLibrarySlimmingMember(asset.assetID, additive: false)
 
-        await model.deleteSelectedLibrarySlimmingMembersImmediately()
+        let deletion = Task { @MainActor in
+            await model.deleteSelectedLibrarySlimmingMembersImmediately()
+        }
+        for _ in 0 ..< 100 where !model.librarySlimmingRecyclePendingAssetIDs.contains(asset.assetID) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.isMutatingLibrarySlimmingRecycle)
+        XCTAssertEqual(model.selectedLibrarySlimmingMemberIDs, [asset.assetID])
+        XCTAssertTrue(model.librarySlimmingClusters.contains { $0.memberAssetIDs.contains(asset.assetID) })
+        recycle.releaseBlockedMove()
+        let refreshing = await Task.detached { recycle.waitUntilListRefreshStarts() }.value
+        XCTAssertTrue(refreshing)
+        XCTAssertTrue(model.librarySlimmingRecyclePendingAssetIDs.isEmpty)
+        let deletionMessage = model.librarySlimmingStatusMessage
+        await model.analyzeLibrarySlimming(mode: .seeds)
+        XCTAssertTrue(model.librarySlimmingClusters.isEmpty)
+        recycle.releaseBlockedListRefresh()
+        await deletion.value
 
         XCTAssertEqual(recycle.fastDeleteAssetIDCalls, [[asset.assetID]])
         XCTAssertTrue(recycle.moveAssetIDCalls.isEmpty)
         XCTAssertTrue(model.librarySlimmingClusters.isEmpty)
         XCTAssertEqual(
-            model.librarySlimmingStatusMessage,
+            deletionMessage,
             "已永久删除 1 张，来源空间已可回收"
+        )
+    }
+
+    func testLibrarySlimmingFastDeleteFailureKeepsCardAndSelectionInPlace() async throws {
+        let sourceID = UUID()
+        let asset = Self.makeAsset(sourceID: sourceID, fileName: "fast-delete.jpg")
+        let cluster = SlimmingCluster(
+            id: UUID(),
+            kind: .nearDuplicateScene,
+            memberAssetIDs: [asset.assetID],
+            representativeAssetID: asset.assetID,
+            score: 0.98,
+            modelIdentity: .featurePrintOnly
+        )
+        let scan = StubLibrarySlimmingScanPort()
+        scan.seedClusters = [cluster]
+        let recycle = FakeLibrarySlimmingRecyclePort(
+            moveOutcomes: [.init(
+                recycledEntryIDs: [], skippedPhotosAssetIDs: [], failedAssetIDs: [asset.assetID],
+                authorizationRequiredSourceIDs: [], authorizationRequiredAssetIDs: [],
+                authorizationDeniedPhotosAssetIDs: [], sourceChangedAssetIDs: [asset.assetID]
+            )],
+            blocksMove: true,
+            blocksList: true
+        )
+        let model = LibraryWorkspaceModel(
+            service: FakeLibraryWorkspaceService(
+                connectedSource: LibrarySourceSummary(
+                    id: sourceID,
+                    displayName: "Fixture",
+                    state: .active
+                ),
+                reconciledItems: [asset],
+                initialItems: [asset],
+                startsConnected: true,
+                hasPendingCatalogReconcileJobs: false
+            ),
+            librarySlimming: scan,
+            librarySlimmingRecycle: recycle,
+            idlePrewarmInstallEventMonitor: false
+        )
+        await model.start()
+        await model.selectAssets([asset.assetID])
+        await model.findLibrarySlimmingFromSelection()
+        await model.analyzeLibrarySlimming(mode: .seeds)
+        let presentedClusterID = try XCTUnwrap(model.librarySlimmingClusters.first?.id)
+        model.selectLibrarySlimmingCluster(presentedClusterID)
+        model.selectLibrarySlimmingMember(asset.assetID, additive: false)
+
+        let deletion = Task { @MainActor in
+            await model.deleteSelectedLibrarySlimmingMembersImmediately()
+        }
+        for _ in 0 ..< 100 where !model.librarySlimmingRecyclePendingAssetIDs.contains(asset.assetID) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.isMutatingLibrarySlimmingRecycle)
+        XCTAssertEqual(model.selectedLibrarySlimmingMemberIDs, [asset.assetID])
+        XCTAssertTrue(model.librarySlimmingClusters.contains { $0.memberAssetIDs.contains(asset.assetID) })
+        recycle.releaseBlockedMove()
+        let refreshing = await Task.detached { recycle.waitUntilListRefreshStarts() }.value
+        XCTAssertTrue(refreshing)
+        XCTAssertTrue(model.librarySlimmingRecyclePendingAssetIDs.isEmpty)
+        let deletionMessage = model.librarySlimmingStatusMessage
+        XCTAssertEqual(model.selectedLibrarySlimmingMemberIDs, [asset.assetID])
+        // A refreshed copy of the old analysis must keep the failed card visible.
+        await model.analyzeLibrarySlimming(mode: .seeds)
+        XCTAssertTrue(model.librarySlimmingClusters.contains { $0.memberAssetIDs.contains(asset.assetID) })
+        recycle.releaseBlockedListRefresh()
+        await deletion.value
+
+        XCTAssertEqual(recycle.fastDeleteAssetIDCalls, [[asset.assetID]])
+        XCTAssertTrue(recycle.moveAssetIDCalls.isEmpty)
+        XCTAssertTrue(model.librarySlimmingClusters.contains { $0.memberAssetIDs.contains(asset.assetID) })
+        // Explicitly starting another analysis resets selection by design;
+        // deletion settlement's selection was checked before that refresh.
+        XCTAssertFalse(model.isMutatingLibrarySlimmingRecycle)
+        XCTAssertTrue(model.librarySlimmingRecyclePendingAssetIDs.isEmpty)
+        XCTAssertEqual(
+            deletionMessage,
+            "未删除 1 张，照片已保留（文件校验未通过；请刷新该来源后重试）"
         )
     }
 
@@ -9426,6 +10070,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(model.items.map(\.assetID), [asset.assetID])
         XCTAssertEqual(service.disableCallCount, 1)
         XCTAssertEqual(service.reconcileRunCount, 1)
+        XCTAssertEqual(model.notice, .sourceDisabled(displayName: "Fixture"))
     }
 
     func testDeletingSourceRemovesSourceAndItsCatalogItemsFromWorkspace() async {
@@ -10865,6 +11510,40 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(model.inspectorDetail?.assetID, second.assetID)
     }
 
+    func testClosingViewerWhileInspectorIsLoadingKeepsItClosed() async {
+        let sourceID = UUID()
+        let asset = Self.makeAsset(sourceID: sourceID, fileName: "first.jpg")
+        let next = Self.makeAsset(sourceID: sourceID, fileName: "next.jpg")
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [asset, next]
+        )
+        let model = LibraryWorkspaceModel(service: service)
+        await model.start()
+        await model.connectFolder()
+        await waitForCatalogScanToFinish(model)
+
+        await model.selectAsset(asset.assetID)
+        XCTAssertEqual(model.inspectorDetail?.assetID, asset.assetID)
+        service.blockNextInspectorReadUntilFailure()
+        let opening = Task { await model.openSinglePhotoView(assetID: next.assetID) }
+        for _ in 0 ..< 10_000 where !service.hasStartedBlockedInspectorDetailFetch {
+            await Task.yield()
+        }
+        XCTAssertTrue(service.hasStartedBlockedInspectorDetailFetch)
+        XCTAssertEqual(model.primarySelectedAssetID, next.assetID)
+        XCTAssertNil(model.inspectorDetail)
+        XCTAssertTrue(model.isSinglePhotoPresented)
+        model.closeSinglePhotoView()
+
+        await model.selectAsset(next.assetID)
+        XCTAssertEqual(model.inspectorDetail?.assetID, next.assetID)
+        service.releaseBlockedInspectorDetailFetch()
+        await opening.value
+        XCTAssertFalse(model.isSinglePhotoPresented)
+        XCTAssertEqual(model.inspectorDetail?.assetID, next.assetID)
+    }
+
     func testSinglePhotoNavigationDescribesCatalogPositionAndBoundaries() async {
         let sourceID = UUID()
         let first = Self.makeAsset(sourceID: sourceID, fileName: "first.jpg")
@@ -11285,16 +11964,6 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(grouped.map(\.id), [peopleGroup.id, placesGroup.id])
         XCTAssertEqual(grouped[0].overviews.map(\.id), [friend.id, family.id])
         XCTAssertEqual(grouped[1].overviews.map(\.id), [park.id])
-    }
-
-    func testReviewOverviewKeepsGenerationPanelNarrowerThanSuggestionWorkspace() {
-        XCTAssertEqual(ReviewOverviewLayout.localModelPanelMinimumWidth, 248)
-        XCTAssertEqual(ReviewOverviewLayout.localModelPanelIdealWidth, 288)
-        XCTAssertEqual(ReviewOverviewLayout.localModelPanelMaximumWidth, 320)
-        XCTAssertLessThan(
-            ReviewOverviewLayout.localModelPanelMaximumWidth,
-            ReviewOverviewLayout.cardMinimumWidth + ReviewOverviewLayout.cardSpacing
-        )
     }
 
     @MainActor
@@ -12279,6 +12948,445 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(model.items.map(\.assetID), [video.assetID])
         XCTAssertTrue(model.selectedAssetIDs.isEmpty)
         XCTAssertFalse(model.isSinglePhotoPresented)
+        await model.setVideoDurationFilter(.underMinute)
+        await model.setVideoOrientationFilter(.portrait)
+        XCTAssertEqual(service.lastFilter.videoDuration, .underMinute)
+        XCTAssertEqual(service.lastFilter.videoOrientation, .portrait)
+        await model.setSort(.durationLongest)
+        XCTAssertEqual(service.lastSort, .durationLongest)
+        await model.setMediaKind(.image)
+        XCTAssertEqual(service.lastFilter.videoDuration, .any)
+        XCTAssertEqual(service.lastFilter.videoOrientation, .any)
+        XCTAssertEqual(model.sort, .fileNameAscending)
+        XCTAssertEqual(model.items.map(\.assetID), [photo.assetID])
+
+    }
+
+    func testInteractiveVideoMetadataAndFeedWhenRequested() async throws {
+        guard let path = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_METADATA_FEED_EVIDENCE"] else {
+            throw XCTSkip("Explicit synthetic metadata/feed verification only")
+        }
+        let isModels = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_MODELS"] == "1"
+        let isFeed = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_FEED"] == "1"
+        let evidence = URL(fileURLWithPath: path, isDirectory: true)
+        let fixture = try SimilarityTestSupport.Environment(label: "interactive-video-metadata-feed")
+        defer { fixture.cleanup() }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let bytes = try Data(contentsOf: source)
+        let photo = try fixture.seedAsset(relativePath: "IMG_0001.png", contents: Data([1]),
+            mediaType: "public.png", mediaCreatedAtMs: 1718440200000)
+        let video = try fixture.seedAsset(relativePath: "IMG_0002.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaCreatedAtMs: 1718440201000, mediaKind: .video, durationMs: 2567)
+        let missing = try fixture.seedAsset(relativePath: "IMG_0003.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 2000)
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "INSERT INTO asset_location (asset_id, latitude, longitude, source_kind, updated_at_ms) VALUES (?, 35, 139, 'embeddedGPS', 1)", arguments: [video.assetID.uuidString.lowercased()])
+            try db.execute(sql: "UPDATE asset SET width = 160, height = 90 WHERE id = ?", arguments: [video.assetID.uuidString.lowercased()])
+            try db.execute(sql: "UPDATE asset SET width = 90, height = 160 WHERE id = ?", arguments: [missing.assetID.uuidString.lowercased()])
+        }
+        let catalog = GRDBAssetCatalogQueryRepository(database: fixture.database)
+        let tags = GRDBTagCatalogRepository(database: fixture.database)
+        let tag = try tags.createTag(rawName: "旅行", timestampMs: 1)
+        _ = try tags.batchAccept(tagID: tag.id, assetIDs: [photo.assetID], timestampMs: 2)
+        let feed = ContextualTagFeedService(database: fixture.database)
+        if isFeed {
+            let group = try XCTUnwrap(feed.generate(tagID: tag.id, anchorAssetID: photo.assetID, timestampMs: 3))
+            XCTAssertEqual(Set(group.members.filter { $0.role == .candidate }.map(\.assetID)), Set([video.assetID, missing.assetID]))
+        }
+        let items = try catalog.fetchAssetPage(.init(filter: .init(), sort: .fileNameAscending, cursor: nil, limit: 50)).items
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: fixture.sourceID, displayName: "Synthetic media only", state: .active),
+            reconciledItems: items, tags: [TagListItem(id: tag.id, displayName: "旅行", state: .active)],
+            initialItems: items,
+            startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.mapFixtureDatabase = fixture.database
+        let unavailableClient = FakeLocalModelSuggestionClient(result: .success([]), standardCapability: .unavailable)
+        let model = LibraryWorkspaceModel(service: service, contextualTagFeed: feed,
+            localModelSuggestions: isModels ? Self.makeStandardRuntime(client: unavailableClient) : nil,
+            videoPlaybackProvider: GallerySyntheticVideoProvider(url: source),
+            contextualTagFeedScopePreferences: ContextualTagFeedScopePreferences(keyPrefix: "tests.video-feed.\(UUID())"),
+            idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        await model.setMediaKind(.video)
+        if isFeed { await model.refreshContextualTagFeed(generateRecentAnchors: false) }
+        let host = NSHostingView(rootView: LibraryWorkspaceView(model: model,
+            initialSelection: isFeed ? .contextualTagFeed : .all)
+            .environmentObject(ToolbarDisplayModeSettingsModel()).frame(width: 1400, height: 900))
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1400, height: 900),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = isFeed ? "ImageAll Synthetic Video Feed" : "ImageAll Synthetic Video Metadata"
+        window.contentView = host
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { model.videoViewingSession.stop(); window.close() }
+        var samples: [[String: Any]] = []
+        let finish = evidence.appendingPathComponent("finish"), deadline = Date().addingTimeInterval(600)
+        while Date() < deadline, !FileManager.default.fileExists(atPath: finish.path) {
+            let aggregate = try XCTUnwrap(tags.selectionAggregate(tagIDs: [tag.id], assetIDs: [video.assetID, missing.assetID]).first)
+            samples.append(["modelState": String(describing: model.localModelSuggestionState), "inspector": model.inspectorDetail?.assetID.uuidString ?? "",
+                "items": model.items.map { $0.assetID.uuidString },
+                "sort": String(describing: model.sort), "orientation": model.videoOrientationFilter.rawValue,
+                "duration": model.videoDurationFilter.rawValue,
+                "feedSelection": model.selectedContextualTagFeedAssetIDs.map(\.uuidString).sorted(),
+                "accepted": aggregate.acceptedCount, "rejected": aggregate.rejectedCount,
+                "unknown": aggregate.unknownCount, "pending": try feed.pendingCount(),
+                "playerAsset": model.videoViewingSession.identity?.assetID.uuidString ?? "",
+                "rate": model.videoViewingSession.player.rate])
+            try JSONSerialization.data(withJSONObject: samples)
+                .write(to: evidence.appendingPathComponent("observations.json"), options: .atomic)
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finish.path))
+        if isModels {
+            XCTAssertTrue(samples.contains { ($0["modelState"] as? String)?.contains("personalUnavailable") == true })
+            XCTAssertTrue(samples.contains { ($0["modelState"] as? String)?.contains("serviceUnavailable") == true })
+            XCTAssertEqual(unavailableClient.callCount, 0)
+            XCTAssertEqual(service.mutateTagCallCount, 0)
+            XCTAssertEqual(try feed.pendingCount(), 0)
+        } else if isFeed {
+            let playing = samples.filter { ($0["rate"] as? Float ?? 0) > 0 }
+            XCTAssertTrue(playing.contains { $0["playerAsset"] as? String == video.assetID.uuidString })
+            XCTAssertTrue(playing.allSatisfy { Set($0["feedSelection"] as? [String] ?? []) == Set([video.assetID.uuidString, missing.assetID.uuidString]) }, "Playback must not change candidate selection")
+            XCTAssertTrue(samples.contains { $0["accepted"] as? Int == 2 })
+            XCTAssertTrue(samples.contains { $0["accepted"] as? Int == 0 && $0["unknown"] as? Int == 2 && $0["pending"] as? Int == 1 })
+            XCTAssertEqual(try feed.pendingCount(), 0, "Ignore the reopened group after undo")
+            let reopened = try CatalogDatabase.open(at: fixture.root.appendingPathComponent("catalog.sqlite"))
+            let final = try XCTUnwrap(GRDBTagCatalogRepository(database: reopened).selectionAggregate(tagIDs: [tag.id], assetIDs: [video.assetID, missing.assetID]).first)
+            XCTAssertEqual(final.unknownCount, 2, "Undo and ignore must leave no positive or negative facts")
+            XCTAssertEqual(final.rejectedCount, 0)
+            XCTAssertNil(model.videoViewingSession.player.currentItem)
+        } else {
+            for id in [video.assetID, missing.assetID] {
+                XCTAssertTrue(samples.contains { $0["inspector"] as? String == id.uuidString })
+            }
+            XCTAssertTrue(samples.contains { $0["orientation"] as? String == "portrait" && $0["items"] as? [String] == [missing.assetID.uuidString] })
+            XCTAssertTrue(samples.contains { $0["duration"] as? String == "underMinute" })
+            XCTAssertTrue(samples.contains { $0["sort"] as? String == "durationLongest" && $0["items"] as? [String] == [video.assetID.uuidString, missing.assetID.uuidString] })
+            XCTAssertEqual(try catalog.fetchInspectorDetail(assetID: video.assetID).gpsCoordinate, .init(latitude: 35, longitude: 139))
+            XCTAssertNil(try catalog.fetchInspectorDetail(assetID: missing.assetID).gpsCoordinate)
+            XCTAssertNil(try catalog.fetchInspectorDetail(assetID: missing.assetID).mediaCreatedAtMs)
+        }
+    }
+
+    func testInteractiveVideoMapWhenRequested() async throws {
+        guard let path = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_MAP_EVIDENCE"] else {
+            throw XCTSkip("Explicit synthetic map verification only")
+        }
+        let evidence = URL(fileURLWithPath: path, isDirectory: true)
+        let fixture = try SimilarityTestSupport.Environment(label: "interactive-video-map")
+        defer { fixture.cleanup() }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let video = try fixture.seedAsset(relativePath: "01-map-video.mp4", contents: Data(contentsOf: source),
+            mediaType: "public.mpeg-4", mediaCreatedAtMs: 1718440200000, mediaKind: .video, durationMs: 2567)
+        let photo = try fixture.seedAsset(relativePath: "02-map-photo.png",
+            contents: Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF1sAAAAASUVORK5CYII=")!, mediaType: "public.png")
+        let missing = try fixture.seedAsset(relativePath: "03-no-gps.mp4", contents: Data(contentsOf: source),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 2567)
+        try await fixture.database.pool.write { db in
+            for id in [video.assetID, photo.assetID] {
+                try db.execute(sql: "INSERT INTO asset_location (asset_id, latitude, longitude, source_kind, updated_at_ms) VALUES (?, 35, 139, 'embeddedGPS', 1)",
+                    arguments: [id.uuidString.lowercased()])
+            }
+            try db.execute(sql: "UPDATE asset SET width = 160, height = 90 WHERE media_kind = 'video'")
+        }
+        let catalog = GRDBAssetCatalogQueryRepository(database: fixture.database)
+        let items = try catalog.fetchAssetPage(.init(filter: .init(), sort: .fileNameAscending, cursor: nil, limit: 50)).items
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: fixture.sourceID, displayName: "Synthetic map only", state: .active),
+            reconciledItems: items, initialItems: items, startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.mapFixtureDatabase = fixture.database
+        let model = LibraryWorkspaceModel(service: service, videoPlaybackProvider: GallerySyntheticVideoProvider(url: source),
+            idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        let host = NSHostingView(rootView: LibraryWorkspaceView(model: model, initialSelection: .worldMap)
+            .environmentObject(ToolbarDisplayModeSettingsModel()).frame(width: 1400, height: 900))
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1400, height: 900),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll Synthetic Video Map"
+        window.contentView = host
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { model.videoViewingSession.stop(); window.close() }
+        var samples: [[String: Any]] = []
+        let finish = evidence.appendingPathComponent("finish"), deadline = Date().addingTimeInterval(600)
+        while Date() < deadline, !FileManager.default.fileExists(atPath: finish.path) {
+            samples.append(["galleryScope": model.worldMapGalleryScope?.selectionQuery.effectiveMediaScope.rawValue ?? "",
+                "items": model.items.map { $0.assetID.uuidString },
+                "playerAsset": model.videoViewingSession.identity?.assetID.uuidString ?? "",
+                "backfillStarts": service.worldMapLocationBackfillStartCalls.count,
+                "rate": model.videoViewingSession.player.rate, "state": String(describing: model.videoViewingSession.state)])
+            try JSONSerialization.data(withJSONObject: ["samples": samples, "mapQueries": service.mapFixtureObservations])
+                .write(to: evidence.appendingPathComponent("map-observations.json"), options: .atomic)
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finish.path))
+        for scope in [WorldMapMediaScope.photos, .videos, .all] {
+            XCTAssertTrue(service.mapFixtureObservations.contains { $0["scope"] == scope.rawValue && $0["kind"] == "snapshot" })
+        }
+        XCTAssertTrue(samples.contains { ($0["rate"] as? Float ?? 0) > 0 && $0["playerAsset"] as? String == video.assetID.uuidString
+            && $0["galleryScope"] as? String == "" }, "Playback must occur in the map preview")
+        XCTAssertEqual(service.worldMapLocationBackfillStartCalls, [fixture.sourceID])
+        XCTAssertEqual(samples.first?["backfillStarts"] as? Int, 0)
+        XCTAssertTrue(samples.contains { $0["galleryScope"] as? String == "videos" && $0["items"] as? [String] == [video.assetID.uuidString] })
+        XCTAssertTrue(samples.contains { $0["galleryScope"] as? String == "all" && Set($0["items"] as? [String] ?? []) == Set([photo.assetID.uuidString, video.assetID.uuidString]) })
+        XCTAssertNil(model.videoViewingSession.player.currentItem, "Closing the map preview must release playback")
+        let map = GRDBWorldMapCatalogRepository(database: fixture.database)
+        let all = try map.fetchSnapshot(query: .init(bounds: nil, mediaScope: .all))
+        XCTAssertEqual(all.locatedPhotoCount, 2)
+        XCTAssertEqual(all.unlocatedPhotoCount, 1)
+        XCTAssertNil(try catalog.fetchInspectorDetail(assetID: missing.assetID).mediaCreatedAtMs)
+        try JSONSerialization.data(withJSONObject: ["videoID": video.assetID.uuidString, "photoID": photo.assetID.uuidString,
+            "unlocatedID": missing.assetID.uuidString, "located": all.locatedPhotoCount, "unlocated": all.unlocatedPhotoCount])
+            .write(to: evidence.appendingPathComponent("map-result.json"))
+    }
+
+    func testInteractiveVideoGalleryWhenRequested() async throws {
+        guard let path = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_GALLERY_EVIDENCE"] else {
+            throw XCTSkip("Explicit synthetic gallery verification only")
+        }
+        let isBatch = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_BATCH_REVIEW"] == "1"
+        let isReview = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_REVIEW"] == "1"
+        let isAnalysis = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_ANALYSIS"] == "1"
+        let isCandidates = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_CANDIDATES"] == "1"
+        let evidence = URL(fileURLWithPath: path, isDirectory: true)
+        let analysisEnvironment: SimilarityTestSupport.Environment? = isAnalysis
+            ? try SimilarityTestSupport.Environment(label: "interactive-video-analysis") : nil
+        defer { analysisEnvironment?.cleanup() }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let seeded = try analysisEnvironment?.seedAsset(relativePath: "01-synthetic.mp4",
+            contents: Data(contentsOf: source), mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 3000)
+        let seededSecond = isCandidates ? try analysisEnvironment?.seedAsset(relativePath: "02-synthetic.mp4",
+            contents: Data(contentsOf: source), mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 3000) : nil
+        let sourceID = analysisEnvironment?.sourceID ?? UUID()
+        let first = Self.makeAsset(sourceID: sourceID, assetID: seeded?.assetID ?? UUID(), fileName: "01-synthetic.mp4",
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 3000)
+        let second = Self.makeAsset(sourceID: sourceID, assetID: seededSecond?.assetID ?? UUID(), fileName: "02-synthetic.mp4",
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 3000)
+        let tag = TagListItem(id: UUID(), displayName: "视频验收标签", state: .active)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Synthetic video only", state: .active),
+            reconciledItems: [first, second], tags: [tag], startsConnected: true)
+        let review = FakePersonalizationReviewPort(queueMediaKind: .video, queueItems: [first, second].map {
+            ReviewQueueItemProjection(assetID: $0.assetID, fileName: $0.fileName,
+                availability: $0.availability, contentRevision: $0.contentRevision,
+                acceptedTagCount: 0, rejectedTagCount: 0)
+        })
+        let model = LibraryWorkspaceModel(service: service, review: review,
+            videoPlaybackProvider: GallerySyntheticVideoProvider(url: source), idlePrewarmInstallEventMonitor: false)
+        if let analysisEnvironment {
+            let base = analysisEnvironment.makeCompletionService()
+            model.videoAnalysisService = FolderVideoAnalysisService(database: analysisEnvironment.database,
+                sourceAccess: base.sourceAccess, clock: base.clock)
+        }
+        await model.start()
+        await waitForCatalogScanToFinish(model)
+        await model.setMediaKind(.video)
+        if isReview { await model.enterReviewQueue(tagID: tag.id, displayName: tag.displayName) }
+        let host = NSHostingView(rootView: LibraryWorkspaceView(model: model, initialSelection: .all)
+            .environmentObject(ToolbarDisplayModeSettingsModel()))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1400, height: 900),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll Synthetic Video Gallery"
+        window.contentView = host
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { model.videoViewingSession.stop(); window.close() }
+        var samples: [[String: Any]] = []
+        let observationLog = GalleryObservationLog(url: evidence.appendingPathComponent("gallery-observations.json"))
+        var collectionCostsMs: [Double] = []
+        var writeCostsMs: [Double] = []
+        let finish = evidence.appendingPathComponent("finish"), deadline = Date().addingTimeInterval(300)
+        while Date() < deadline, !FileManager.default.fileExists(atPath: finish.path) {
+            let observationStart = ProcessInfo.processInfo.systemUptime
+            let sample: [String: Any] = ["selectedCount": model.selectedAssetIDs.count, "mutationCount": service.mutateTagCallCount, "selected": model.primarySelectedAssetID?.uuidString ?? "", "single": model.isSinglePhotoPresented,
+                "firstDecision": String(describing: try? service.fetchInspectorDetail(assetID: first.assetID).tags.first { $0.tagID == tag.id }?.decision),
+                "secondDecision": String(describing: try? service.fetchInspectorDetail(assetID: second.assetID).tags.first { $0.tagID == tag.id }?.decision),
+                "time": model.videoViewingSession.player.currentTime().seconds.isFinite ? model.videoViewingSession.player.currentTime().seconds : -1,
+                "rate": model.videoViewingSession.player.rate, "state": String(describing: model.videoViewingSession.state)]
+            samples.append(sample)
+            let encoded = try JSONSerialization.data(withJSONObject: sample)
+            collectionCostsMs.append((ProcessInfo.processInfo.systemUptime - observationStart) * 1_000)
+            let writeCost = try await observationLog.append(encoded)
+            writeCostsMs.append(writeCost)
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try JSONEncoder().encode(["mainThreadCollection": collectionCostsMs, "backgroundWrite": writeCostsMs])
+            .write(to: evidence.appendingPathComponent("gallery-observation-costs-ms.json"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finish.path))
+        if let analysisEnvironment {
+            let times = try await analysisEnvironment.database.pool.read { db in
+                try Int64.fetchAll(db, sql: "SELECT actual_ms FROM video_analysis_frame WHERE asset_id = ? ORDER BY actual_ms",
+                    arguments: [first.assetID.uuidString.lowercased()])
+            }
+            let features = try await analysisEnvironment.database.pool.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM video_analysis_feature") ?? 0
+            }
+            XCTAssertGreaterThanOrEqual(times.count, 3)
+            XCTAssertLessThanOrEqual(times.count, VideoAnalysisSamplingPolicy.maximumFrameCount)
+            XCTAssertTrue(times.contains { $0 < 500 })
+            XCTAssertTrue(times.contains { (1000...2000).contains($0) })
+            XCTAssertTrue(times.contains { $0 > 2000 })
+            XCTAssertEqual(features, isCandidates ? 2 : 1)
+            if isCandidates {
+                let analysis = try XCTUnwrap(model.videoAnalysisService)
+                let candidates = try analysis.contentCandidates(assetID: first.assetID, expectedRevision: 1)
+                let candidate = try XCTUnwrap(candidates.items.first)
+                XCTAssertEqual(candidates.items.count, 1)
+                XCTAssertEqual(candidate.id, second.assetID)
+                XCTAssertGreaterThan(candidate.score, 0.9)
+                XCTAssertTrue(samples.contains { ($0["selected"] as? String) == first.assetID.uuidString
+                    && abs(($0["time"] as? Double ?? -1) - Double(candidate.currentTimeMs) / 1000) < 0.05 })
+                let digests = try await analysisEnvironment.database.pool.read { db in
+                    try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_original_content_digest") ?? 0
+                }
+                XCTAssertEqual(digests, 0, "Content similarity must not create original-byte proofs")
+                try JSONSerialization.data(withJSONObject: ["candidateID": candidate.id.uuidString,
+                    "fileName": candidate.fileName, "score": candidate.score,
+                    "currentTimeMs": candidate.currentTimeMs, "candidateTimeMs": candidate.candidateTimeMs,
+                    "originalDigestCount": digests]).write(to: evidence.appendingPathComponent("candidate-result.json"))
+            }
+            XCTAssertTrue(times.contains { time in time > 1000 && samples.contains {
+                abs(($0["time"] as? Double ?? -1) - Double(time) / 1000) < 0.05 && ($0["rate"] as? Float) == 0
+            } }, "An actual analysis-frame button must seek the paused player")
+            try JSONSerialization.data(withJSONObject: ["timesMs": times, "features": features])
+                .write(to: evidence.appendingPathComponent("analysis-result.json"))
+            return
+        }
+        if isBatch {
+            XCTAssertTrue(samples.contains { $0["selectedCount"] as? Int == 2 })
+            XCTAssertTrue(samples.contains { ($0["firstDecision"] as? String)?.contains("accepted") == true
+                && ($0["secondDecision"] as? String)?.contains("accepted") == true && $0["mutationCount"] as? Int == 1 })
+            XCTAssertEqual(try service.selectionAggregate(tagIDs: [tag.id], assetIDs: [first.assetID, second.assetID]).first?.unknownCount, 2)
+            XCTAssertEqual(model.reviewQueueItems.count, 2)
+            return
+        }
+        XCTAssertTrue(samples.contains { ($0["rate"] as? Float ?? 0) > 0 })
+        XCTAssertTrue(samples.contains { ($0["selected"] as? String) == first.assetID.uuidString && ($0["single"] as? Bool) == true })
+        XCTAssertTrue(samples.contains { ($0["selected"] as? String) == second.assetID.uuidString && ($0["single"] as? Bool) == true })
+        XCTAssertEqual(try service.fetchInspectorDetail(assetID: first.assetID).tags.first { $0.tagID == tag.id }?.decision, .accepted)
+        XCTAssertGreaterThan(service.mutateTagCallCount, 0)
+        if isReview {
+            XCTAssertTrue(samples.contains { ($0["firstDecision"] as? String)?.contains("accepted") == true })
+            XCTAssertTrue(samples.contains { ($0["secondDecision"] as? String)?.contains("rejected") == true })
+            XCTAssertNotEqual(try service.fetchInspectorDetail(assetID: second.assetID).tags.first { $0.tagID == tag.id }?.decision, .rejected,
+                "Undo must restore the second video's decision")
+            XCTAssertTrue(model.reviewQueueItems.contains { $0.assetID == second.assetID })
+            XCTAssertTrue(model.isSinglePhotoPresented)
+        }
+    }
+
+    func testVideoViewingResolvesOffGridRevisionAndRejectsPhotoIdentity() async throws {
+        let sourceID = UUID()
+        let video = Self.makeAsset(sourceID: sourceID, fileName: "revision.mov",
+            mediaType: "com.apple.quicktime-movie", mediaKind: .video, contentRevision: 7)
+        let photo = Self.makeAsset(sourceID: sourceID)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [video, photo], startsConnected: true)
+        service.replaceItems([video, photo])
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        XCTAssertTrue(model.items.isEmpty, "A slimming member need not be in the paged grid")
+        let identity = try await model.videoViewingIdentity(assetID: video.assetID)
+        XCTAssertEqual(identity, .init(assetID: video.assetID, revision: 7))
+        let changed = Self.makeAsset(sourceID: sourceID, assetID: video.assetID, fileName: "revision.mov",
+            mediaType: "com.apple.quicktime-movie", mediaKind: .video, contentRevision: 8)
+        service.replaceItems([changed, photo])
+        let refreshed = try await model.videoViewingIdentity(assetID: video.assetID)
+        XCTAssertEqual(refreshed.revision, 8)
+        do {
+            _ = try await model.videoViewingIdentity(assetID: photo.assetID)
+            XCTFail("Photo identities cannot start video-side actions")
+        } catch { XCTAssertEqual(error as? LibraryOriginalAssetOpenError, .unavailable) }
+    }
+
+    func testOpeningSelectedVideoPublishesOnlyChangedInspectorDetails() async {
+        let sourceID = UUID()
+        let video = Self.makeAsset(sourceID: sourceID, fileName: "watch.mov",
+                                   mediaType: "com.apple.quicktime-movie", mediaKind: .video, durationMs: 2_000)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: .init(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [video], startsConnected: true
+        )
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        await waitForCatalogScanToFinish(model)
+        await model.setMediaKind(.video)
+        await waitForItems([video.assetID], model: model)
+        await model.selectAsset(video.assetID)
+        XCTAssertEqual(model.inspectorDetail?.contentRevision, 1)
+
+        var publishedRevisions: [Int?] = []
+        let subscription = model.$inspectorDetail.dropFirst().sink { publishedRevisions.append($0?.contentRevision) }
+        defer { subscription.cancel() }
+        let priorReads = service.inspectorDetailFetchCallCount
+        await model.openSinglePhotoView(assetID: video.assetID)
+        XCTAssertTrue(model.isSinglePhotoPresented)
+        XCTAssertEqual(service.inspectorDetailFetchCallCount, priorReads + 1)
+        XCTAssertTrue(publishedRevisions.isEmpty)
+
+        let updated = Self.makeAsset(sourceID: sourceID, assetID: video.assetID, fileName: "watch.mov",
+                                     mediaType: "com.apple.quicktime-movie", mediaKind: .video, durationMs: 2_000,
+                                     contentRevision: 2)
+        service.replaceItems([updated])
+        await model.selectAsset(video.assetID)
+        XCTAssertEqual(publishedRevisions, [2])
+        XCTAssertEqual(model.inspectorDetail?.contentRevision, 2)
+    }
+
+    func testVideoViewingKeepsTagActionsAndStopsOnSourceNavigation() async throws {
+        let sourceID = UUID()
+        let video = Self.makeAsset(sourceID: sourceID, fileName: "watch.mov",
+                                   mediaType: "com.apple.quicktime-movie", mediaKind: .video,
+                                   durationMs: 2_000)
+        let tag = TagListItem(id: UUID(), displayName: "观看整理", state: .active)
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: [video], tags: [tag], startsConnected: true
+        )
+        let provider = FakeLibraryVideoPlaybackProvider()
+        let model = LibraryWorkspaceModel(service: service, videoPlaybackProvider: provider,
+                                          videoHoverDelay: .zero, idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        await waitForCatalogScanToFinish(model)
+        await model.setMediaKind(.video)
+        await waitForItems([video.assetID], model: model)
+        model.beginVideoHover(assetID: video.assetID)
+        await waitForVideoHoverPlayback(video.assetID, model: model)
+        let resource = try await model.prepareVideoForViewing(assetID: video.assetID)
+        XCTAssertNil(model.videoHoverPlayback)
+        resource.release()
+        XCTAssertEqual(provider.releaseCount, 2)
+        await model.openSinglePhotoView(assetID: video.assetID)
+        model.beginVideoHover(assetID: video.assetID)
+        XCTAssertNil(model.videoHoverPlayback)
+        await model.applyTagDecision(tagID: tag.id, action: .accept)
+        XCTAssertTrue(model.isSinglePhotoPresented)
+        XCTAssertEqual(model.primarySelectedAssetID, video.assetID)
+        XCTAssertEqual(service.mutateTagCallCount, 1)
+        XCTAssertEqual(try service.fetchInspectorDetail(assetID: video.assetID).tags
+            .first(where: { $0.tagID == tag.id })?.decision, .accepted)
+        let sample = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        await model.videoViewingSession.load(identity: .init(assetID: video.assetID, revision: 1)) {
+            LibraryVideoPlaybackResource(url: sample)
+        }
+        XCTAssertEqual(model.videoViewingSession.state, .ready)
+        _ = model.beginBrowsingNavigation()
+        XCTAssertEqual(model.videoViewingSession.state, .idle)
+        XCTAssertNil(model.videoViewingSession.player.currentItem)
     }
 
     func testVideoHoverStartsOnePlaybackAndReleasesItOnExit() async {
@@ -12445,6 +13553,69 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         XCTAssertEqual(model.videoHoverPlayback?.assetID, video.assetID)
         XCTAssertEqual(model.videoHoverPlayback?.isReady, false)
         XCTAssertEqual(provider.releaseCount, 1)
+    }
+
+    func testSidebarTagFilterReloadsActiveReviewQueueAndClearsSelection() async {
+        let sourceID = UUID()
+        let reviewTag = TagListItem(id: UUID(), displayName: "老大", state: .active)
+        let placeTag = TagListItem(id: UUID(), displayName: "泰国", state: .active)
+        let asset = Self.makeAsset(sourceID: sourceID)
+        let item = ReviewQueueItemProjection(
+            assetID: asset.assetID,
+            fileName: asset.fileName,
+            availability: asset.availability,
+            acceptedTagCount: 1,
+            rejectedTagCount: 0
+        )
+        let review = FakePersonalizationReviewPort(queueItems: [item])
+        let model = LibraryWorkspaceModel(
+            service: FakeLibraryWorkspaceService(
+                connectedSource: LibrarySourceSummary(
+                    id: sourceID, displayName: "Fixture", state: .active
+                ),
+                reconciledItems: [asset],
+                tags: [reviewTag, placeTag],
+                startsConnected: true,
+                hasPendingCatalogReconcileJobs: false
+            ),
+            review: review
+        )
+        await model.start()
+        await model.enterReviewQueue(tagID: reviewTag.id, displayName: reviewTag.displayName)
+        await model.selectReviewItem(item.id)
+
+        let filterReadStarted = expectation(description: "Filtered queue read has started")
+        let catalogRefreshStarted = expectation(description: "Catalog refresh reloads the filtered queue")
+        let releaseFilterRead = DispatchSemaphore(value: 0)
+        review.beforeNextFilteredQueueRead {
+            filterReadStarted.fulfill()
+            _ = releaseFilterRead.wait(timeout: .now() + 5)
+        }
+        let included = Task { await model.toggleIncludedTagFilter(placeTag.id, matchMode: .any) }
+        await fulfillment(of: [filterReadStarted], timeout: 2)
+
+        let pageReads = review.queueFetchCallCount
+        review.beforeNextFilteredQueueRead { catalogRefreshStarted.fulfill() }
+        await model.refreshReviewState(deferQueueReloadWhileLoading: true)
+        XCTAssertEqual(review.queueFetchCallCount, pageReads)
+        releaseFilterRead.signal()
+        await included.value
+
+        XCTAssertEqual(review.lastQueueTagFilter.decisions, [
+            TagDecisionFilter(tagID: placeTag.id, decision: .accepted),
+        ])
+        XCTAssertEqual(review.lastQueueTagFilter.matchMode, .any)
+        XCTAssertTrue(model.selectedAssetIDs.isEmpty)
+        XCTAssertNil(model.selectedReviewItemID)
+        XCTAssertEqual(model.reviewQueueItems.map(\.assetID), [asset.assetID])
+        await fulfillment(of: [catalogRefreshStarted], timeout: 2)
+
+        await model.toggleExcludedTagFilter(placeTag.id)
+        XCTAssertTrue(review.lastQueueTagFilter.decisions.isEmpty)
+        XCTAssertEqual(review.lastQueueTagFilter.excludedTagIDs, [placeTag.id])
+
+        await model.clearTagFilters()
+        XCTAssertTrue(review.lastQueueTagFilter.isEmpty)
     }
 
     func testReviewVideoTabClearsPhotoQueueAndShowsNoPhotoCounts() async {
@@ -12828,6 +13999,11 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         )
 
         await model.enterReviewQueue(tagID: tag.id, displayName: tag.displayName)
+        XCTAssertEqual(model.displayedReviewQueueItems.map(\.assetID), [shared.assetID, next.assetID])
+        await model.selectReviewItem(queueItems[0].id)
+        await model.deferReviewSelection()
+        XCTAssertEqual(model.selectedReviewItemID, queueItems[3].id)
+        model.setReviewGroupsPhotos(false)
         await model.selectReviewItem(queueItems[0].id)
         await model.deferReviewSelection()
 
@@ -12842,6 +14018,96 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         await model.deferReviewSelection()
         XCTAssertEqual(model.selectedReviewItemID, queueItems[3].id)
         XCTAssertEqual(model.selectedAssetIDs, [next.assetID])
+    }
+
+    func testReviewOverviewRendersSyntheticExpandedCards() async throws {
+        let tagID = UUID()
+        let overview = SuggestionTagOverview(
+            id: tagID, displayName: "家人（合成标签）", acceptedSampleCount: 12, rejectedSampleCount: 6,
+            pendingSuggestionCount: 42, taskStatus: .completed, checkedCount: 120, totalCount: 120,
+            skippedCount: 0, missingPositiveCount: 0, missingNegativeCount: 0,
+            canGenerate: false, canUpdate: true, canGeneratePersonalModel: false,
+            canReview: true, canPause: false, canResume: false, canCancel: false, activeJobID: nil)
+        let model = LibraryWorkspaceModel(service: FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: UUID(), displayName: "合成来源", state: .active),
+            reconciledItems: []), review: FakePersonalizationReviewPort(overviews: [overview]),
+            idlePrewarmInstallEventMonitor: false)
+        await model.refreshReviewState(reloadActiveQueue: false)
+        model.expandedReviewTagIDs.insert(tagID)
+        let host = NSHostingView(rootView: ReviewOverviewView(model: model, onOpenQueue: { _, _ in }, onBack: {})
+            .frame(width: 1100, height: 760))
+        host.frame = NSRect(x: 0, y: 0, width: 1100, height: 760)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        host.layoutSubtreeIfNeeded()
+        let representation = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: representation)
+        let png = try XCTUnwrap(representation.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(png.count, 1000)
+        if let directory = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_EVIDENCE_DIR"] {
+            let output = URL(fileURLWithPath: directory, isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try png.write(to: output.appendingPathComponent("native-overview.png"))
+        }
+    }
+
+    func testReviewSkipLoadsNextPageAndUndoPreservesLoadedWindowAndSelection() async {
+        let sourceID = UUID()
+        let tag = TagListItem(id: UUID(), displayName: "Fixture", state: .active)
+        let assets = (0..<6).map { Self.makeAsset(sourceID: sourceID, fileName: "item-\($0).jpg") }
+        let rows = assets.map { ReviewQueueItemProjection(assetID: $0.assetID, fileName: $0.fileName,
+            availability: .available, acceptedTagCount: 0, rejectedTagCount: 0) }
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: assets, tags: [tag])
+        let review = FakePersonalizationReviewPort(queueItems: rows, queuePageSize: 2)
+        review.decidedAssetIDsProvider = { [weak service] id in service?.decidedAssetIDs(tagID: id) ?? [] }
+        let model = LibraryWorkspaceModel(service: service, review: review)
+        await model.enterReviewQueue(tagID: tag.id, displayName: tag.displayName)
+        await model.selectReviewItem(rows[1].id)
+        await model.deferReviewSelection()
+        XCTAssertEqual(model.selectedReviewItemID, rows[2].id)
+        XCTAssertEqual(model.reviewQueueItems.count, 4)
+        await model.loadNextReviewQueuePage(tagID: tag.id)
+        await model.selectReviewItem(rows[4].id)
+        await model.applyReviewDecision(action: .reject)
+        XCTAssertEqual(model.selectedReviewItemID, rows[5].id)
+        XCTAssertEqual(model.reviewFeedback, "已标记不属于 1 项“Fixture”媒体")
+        await model.undoLastReviewMutation()
+        XCTAssertEqual(model.reviewQueueItems.map(\.id), rows.map(\.id))
+        XCTAssertEqual(model.selectedReviewItemID, rows[4].id)
+        XCTAssertEqual(model.reviewRestoreAnchorID, rows[4].id)
+        XCTAssertEqual(model.selectedAssetIDs, [rows[4].assetID])
+    }
+
+    func testReviewReadFailurePreservesLoadedPageAndRetries() async {
+        let tag = TagListItem(id: UUID(), displayName: "Fixture", state: .active)
+        let sourceID = UUID()
+        let assets = (0..<3).map { Self.makeAsset(sourceID: sourceID, fileName: "item-\($0).jpg") }
+        let rows = assets.map { ReviewQueueItemProjection(assetID: $0.assetID, fileName: $0.fileName,
+            availability: .available, acceptedTagCount: 0, rejectedTagCount: 0) }
+        let service = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: sourceID, displayName: "Fixture", state: .active),
+            reconciledItems: assets, tags: [tag])
+        let review = FakePersonalizationReviewPort(queueItems: rows, queuePageSize: 2)
+        review.setQueueReadFailure(true)
+        let model = LibraryWorkspaceModel(service: service, review: review)
+        await model.enterReviewQueue(tagID: tag.id, displayName: tag.displayName)
+        XCTAssertNotNil(model.reviewQueueError)
+        XCTAssertFalse(model.isLoadingReviewQueue)
+        review.setQueueReadFailure(false)
+        await model.loadReviewQueueFirstPage(tagID: tag.id)
+        XCTAssertNil(model.reviewQueueError)
+        await model.selectReviewItem(rows[1].id)
+        review.setQueueReadFailure(true)
+        await model.deferReviewSelection()
+        XCTAssertNotNil(model.reviewQueueError)
+        XCTAssertEqual(model.reviewQueueItems.count, 2)
+        XCTAssertEqual(model.selectedReviewItemID, rows[1].id)
+        review.setQueueReadFailure(false)
+        await model.deferReviewSelection()
+        XCTAssertNil(model.reviewQueueError)
+        XCTAssertEqual(model.selectedReviewItemID, rows[2].id)
     }
 
     func testTrainingWorkspaceRefreshFiltersRunsAndFallsBackSelection() async {
@@ -13128,7 +14394,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
 
         XCTAssertEqual(
             TrainingWorkspaceActivityPresentation.title(activity),
-            "快速个人模型正在训练"
+            "样本匹配模型正在训练"
         )
         XCTAssertEqual(
             TrainingWorkspaceActivityPresentation.detail(activity),
@@ -13145,8 +14411,8 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             TrainingWorkspaceMethodPresentation(method: .featureKnn),
             TrainingWorkspaceMethodPresentation(
                 method: .featureKnn,
-                title: "为标签寻找相似照片",
-                shortTitle: "相似照片",
+                title: "正反样本对比（可选）",
+                shortTitle: "正反样本对比",
                 technicalName: "特征向量近邻",
                 detail: "用已确认属于和不属于该标签的照片作参考，找出新的相似照片并送去审核。",
                 requirement: "每个标签至少 2 个属于、2 个不属于",
@@ -13157,11 +14423,11 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             TrainingWorkspaceMethodPresentation(method: .personalCentroid),
             TrainingWorkspaceMethodPresentation(
                 method: .personalCentroid,
-                title: "更新快速个人模型",
-                shortTitle: "快速个人模型",
+                title: "更新样本匹配模型",
+                shortTitle: "样本匹配模型",
                 technicalName: "质心模型",
-                detail: "为每个选中标签单独训练一个快速个人模型；互不影响，可单独回滚。",
-                requirement: "每个标签至少 2 个已确认样本",
+                detail: "将每个标签的已确认照片归纳为代表样本，用于寻找匹配照片；标签互不影响，可单独回滚。",
+                requirement: "每个标签至少 2 个已确认样本；无需拒绝样本",
                 systemImage: "brain.head.profile"
             )
         )
@@ -13169,11 +14435,11 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             TrainingWorkspaceMethodPresentation(method: .personalAdamW),
             TrainingWorkspaceMethodPresentation(
                 method: .personalAdamW,
-                title: "训练增强个人模型",
-                shortTitle: "增强个人模型",
+                title: "训练学习识别模型",
+                shortTitle: "学习识别模型",
                 technicalName: "AdamW 线性模型",
-                detail: "为每个选中标签单独做更充分的本机训练；标签之间互不影响。",
-                requirement: "每个标签至少 2 个已确认样本",
+                detail: "用已确认照片在本机训练分类模型，识别可能属于该标签的照片；标签之间互不影响。",
+                requirement: "每个标签至少 2 个已确认样本；无需拒绝样本",
                 systemImage: "brain.head.profile.fill"
             )
         )
@@ -13271,10 +14537,10 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             photoScope: .selectedAssets(count: 12)
         )
 
-        XCTAssertEqual(summary.methodText, "快速个人模型（质心模型）")
+        XCTAssertEqual(summary.methodText, "样本匹配模型（质心模型）")
         XCTAssertEqual(summary.tagText, "板栗、猫")
         XCTAssertEqual(summary.photoScopeText, "当前选择的 12 张照片")
-        XCTAssertEqual(summary.requirementText, "每个标签至少 2 个已确认样本")
+        XCTAssertEqual(summary.requirementText, "每个标签至少 2 个已确认样本；无需拒绝样本")
     }
 
     func testTrainingWorkspaceJSONPresentationRedactsProtectedLocatorFields() throws {
@@ -14363,6 +15629,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
         mediaType: String = "public.jpeg",
         mediaKind: MediaKind = .image,
         durationMs: Int64? = nil,
+        contentRevision: Int = 1,
         availability: AssetAvailability = .available,
         sourceDisplayName: String = "Fixture"
     ) -> AssetGridItemProjection {
@@ -14381,7 +15648,7 @@ final class LibraryWorkspaceModelTests: XCTestCase {
             width: 32,
             height: 32,
             availability: availability,
-            contentRevision: 1,
+            contentRevision: contentRevision,
             acceptedTagCount: 0,
             rejectedTagCount: 0
         )
@@ -14454,6 +15721,51 @@ final class WorldMapSpikeTests: XCTestCase {
 }
 
 final class WorldMapCatalogS1Tests: XCTestCase {
+    func testCancellingViewportReadLeavesTheCatalogAvailableForTheNextScope() async throws {
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let repository = GRDBWorldMapCatalogRepository(database: database)
+        let sourceID = UUID(), photo = UUID(), video = UUID()
+        try await database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            try Self.seedAsset(db, id: photo, sourceID: sourceID, index: 0)
+            try Self.seedAsset(db, id: video, sourceID: sourceID, index: 1)
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video' WHERE id = ?",
+                           arguments: [video.uuidString.lowercased()])
+            try Self.seedLocation(db, assetID: photo, latitude: 3, longitude: 179, sourceKind: "embeddedGPS")
+            try Self.seedLocation(db, assetID: video, latitude: 4, longitude: -179, sourceKind: "embeddedGPS")
+        }
+
+        let started = expectation(description: "viewport SQLite statement started")
+        let resumeRead = DispatchSemaphore(value: 0)
+        try await database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event, statement.sql.hasPrefix("WITH bucketed") {
+                    started.fulfill()
+                    _ = resumeRead.wait(timeout: .now() + 6)
+                }
+            }
+        }
+        let read = Task { try await repository.loadSnapshot(query: .global) }
+        await fulfillment(of: [started], timeout: 5)
+        read.cancel()
+        resumeRead.signal()
+        do {
+            _ = try await read.value
+            XCTFail("Cancelled viewport read completed successfully")
+        } catch is CancellationError {
+            // GRDB must release the interrupted reader before the next scope.
+        }
+        try await database.pool.read { $0.trace(options: []) }
+
+        let videoQuery = WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 177, south: 2, east: 183, north: 6), mediaScope: .videos
+        )
+        let next = try await repository.loadSnapshot(query: videoQuery)
+        XCTAssertEqual(next, try repository.fetchSnapshot(query: videoQuery))
+        XCTAssertEqual(next.eligiblePhotoCount, 1)
+        XCTAssertEqual(next.clusters.first?.longitude, -179)
+    }
+
     func testWorldMapSnapshotCacheRestoresProcessedGlobalSnapshotAcrossInstances() throws {
         let cachesDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("imageall-world-map-cache-\(UUID().uuidString)", isDirectory: true)
@@ -14466,6 +15778,57 @@ final class WorldMapCatalogS1Tests: XCTestCase {
 
         let nextSession = WorldMapSnapshotCache(cachesDirectory: cachesDirectory)
         XCTAssertEqual(nextSession.snapshot(for: .global), snapshot)
+    }
+
+    func testWorldMapReusesRevisitedViewsOnlyWithinTheSameCatalogVersion() throws {
+        let url = try makeTempDatabaseURL()
+        let database = try CatalogDatabase.open(at: url)
+        let cacheRoot = url.deletingLastPathComponent()
+        let sourceID = UUID()
+        let assetID = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: 0)
+            try Self.seedLocation(db, assetID: assetID, latitude: 3, longitude: 179, sourceKind: "embeddedGPS")
+        }
+
+        let cache = WorldMapSnapshotCache(cachesDirectory: cacheRoot)
+        let repo = GRDBWorldMapCatalogRepository(database: database, snapshotCache: cache)
+        let viewport = WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 177, south: 2, east: 180, north: 6)
+        )
+        let aggregates = CatalogSQLStatementCounter()
+        try database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event, statement.sql.hasPrefix("WITH bucketed") {
+                    aggregates.increment()
+                }
+            }
+        }
+        defer { try? database.pool.read { $0.trace(options: []) } }
+
+        let global = try repo.fetchSnapshot(query: .global)
+        let initial = try repo.fetchSnapshot(query: viewport)
+        XCTAssertEqual(initial.clusters.first?.longitude, 179)
+        XCTAssertEqual(try repo.fetchSnapshot(query: .global), global)
+        XCTAssertEqual(try repo.fetchSnapshot(query: viewport), initial)
+        XCTAssertEqual(aggregates.value, 2)
+
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset_location SET longitude = 178.5 WHERE asset_id = ?",
+                           arguments: [assetID.uuidString.lowercased()])
+        }
+        let changed = try repo.fetchSnapshot(query: viewport)
+        XCTAssertEqual(changed.clusters.first?.longitude, 178.5)
+        XCTAssertEqual(changed.locatedPhotoCount, 1)
+        XCTAssertEqual(try repo.fetchSnapshot(query: viewport), changed)
+        XCTAssertEqual(aggregates.value, 3)
+
+        let reopenedCache = WorldMapSnapshotCache(cachesDirectory: cacheRoot)
+        XCTAssertEqual(reopenedCache.snapshot(for: .global), global)
+        let reopened = GRDBWorldMapCatalogRepository(database: database, snapshotCache: reopenedCache)
+        XCTAssertEqual(try reopened.fetchSnapshot(query: .global).clusters.first?.longitude, 178.5)
+        XCTAssertEqual(aggregates.value, 4)
     }
 
     func testWorldMapSnapshotCacheIgnoresCorruptPersistentPayload() throws {
@@ -14557,6 +15920,49 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         XCTAssertTrue(snapshot.canStart)
         XCTAssertFalse(snapshot.canCancel)
         XCTAssertEqual(jobCount, 0, "reading backfill status must never enqueue a scan")
+    }
+
+    func testVideoOnlyBackfillRechecksLegacyUnknownGPSAndStopsAfterCurrentInspection() throws {
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let sourceID = UUID(), assetID = UUID(), jobID = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: 0)
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video', video_metadata_version = 0 WHERE id = ?",
+                           arguments: [assetID.uuidString.lowercased()])
+            try Self.seedLocation(db, assetID: assetID, latitude: nil, longitude: nil, sourceKind: "none")
+        }
+        let repository = GRDBWorldMapLocationBackfillRepository(database: database)
+        XCTAssertEqual(try repository.fetchSnapshots().first?.totalPhotoCount, 0)
+        let pending = try XCTUnwrap(repository.fetchSnapshots(mediaScope: .all).first)
+        XCTAssertEqual(pending.totalPhotoCount, 1)
+        XCTAssertEqual(pending.inspectedPhotoCount, 0)
+        XCTAssertTrue(pending.canStart)
+        let queue = JobTestSupport.makeQueue(database: database)
+        var enqueues = 0
+        let control = WorldMapLocationBackfillControl(repository: repository, queue: queue,
+            clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs),
+            enqueueFolder: { id in
+                enqueues += 1
+                _ = try queue.enqueue(FolderReconcileJobFactory.makeEnqueueCommand(
+                    jobID: jobID, sourceID: id, notBeforeMs: JobTestSupport.baseTimeMs))
+            }, requestPhotosFullRepair: { _ in XCTFail("folder must not request Photos") })
+        try control.start(sourceID: sourceID, mediaScope: .all)
+        XCTAssertEqual(enqueues, 1)
+        XCTAssertEqual(try repository.fetchSnapshots(mediaScope: .all).first?.phase, .queued)
+        try control.start(sourceID: sourceID, mediaScope: .all)
+        XCTAssertEqual(enqueues, 1)
+        try control.cancel(sourceID: sourceID)
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET video_metadata_version = ? WHERE id = ?",
+                arguments: [AVFoundationFolderVideoMetadataReader.policyVersion, assetID.uuidString.lowercased()])
+        }
+        let inspected = try XCTUnwrap(repository.fetchSnapshots(mediaScope: .all).first)
+        XCTAssertEqual(inspected.inspectedPhotoCount, 1)
+        XCTAssertEqual(inspected.locatedPhotoCount, 0)
+        XCTAssertEqual(inspected.phase, .completed)
+        try control.start(sourceID: sourceID, mediaScope: .all)
+        XCTAssertEqual(enqueues, 1)
     }
 
     func testLocationBackfillRetryResumesTheExistingSourceJob() throws {
@@ -15487,6 +16893,116 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         )
     }
 
+    func testMapMediaScopesKeepCountsSelectionAndGalleryInAgreement() throws {
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let sourceID = UUID()
+        let photo = UUID(), video = UUID(), unlocated = UUID(), missing = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            for (index, id) in [photo, video, unlocated, missing].enumerated() {
+                try Self.seedAsset(db, id: id, sourceID: sourceID, index: index)
+                if id != photo {
+                    try db.execute(sql: "UPDATE asset SET media_kind = 'video' WHERE id = ?",
+                                   arguments: [id.uuidString.lowercased()])
+                }
+                if id != unlocated {
+                    try Self.seedLocation(db, assetID: id, latitude: 39.9, longitude: 116.4, sourceKind: "embeddedGPS")
+                }
+            }
+            try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?",
+                           arguments: [missing.uuidString.lowercased()])
+        }
+        let map = GRDBWorldMapCatalogRepository(database: database)
+        let gallery = GRDBAssetCatalogQueryRepository(database: database)
+        for (scope, expected, eligible) in [
+            (WorldMapMediaScope.photos, Set([photo]), 1),
+            (.videos, Set([video]), 2),
+            (.all, Set([photo, video]), 3),
+        ] {
+            let query = WorldMapCatalogQuery(bounds: nil, mediaScope: scope)
+            let snapshot = try map.fetchSnapshot(query: query)
+            XCTAssertEqual(snapshot.eligiblePhotoCount, eligible)
+            XCTAssertEqual(snapshot.locatedPhotoCount, expected.count)
+            XCTAssertEqual(snapshot.unlocatedPhotoCount, eligible - expected.count)
+            let backfill = try XCTUnwrap(GRDBWorldMapLocationBackfillRepository(database: database)
+                .fetchSnapshots(mediaScope: scope).first)
+            XCTAssertEqual(backfill.totalPhotoCount, eligible)
+            XCTAssertEqual(backfill.locatedPhotoCount, expected.count)
+            let cluster = try XCTUnwrap(snapshot.clusters.first)
+            XCTAssertEqual(cluster.photoCount, expected.count)
+            XCTAssertEqual(cluster.selectionQuery.effectiveMediaScope, scope)
+            let selection = try map.fetchSelection(query: cluster.selectionQuery)
+            XCTAssertEqual(Set(selection.assets.map(\.assetID)), expected)
+            for asset in selection.assets {
+                XCTAssertEqual(asset.mediaKind, asset.assetID == photo ? .image : .video)
+                XCTAssertEqual(asset.contentRevision, 1)
+            }
+            let limited = cluster.selectionQuery.limited(to: 1)
+            XCTAssertEqual(limited.effectiveMediaScope, scope)
+            XCTAssertEqual(try map.fetchSelection(query: limited).totalPhotoCount, expected.count)
+            let page = try gallery.fetchAssetPage(AssetPageRequest(
+                filter: AssetPageFilter(worldMapSelection: cluster.selectionQuery),
+                sort: .fileNameAscending, cursor: nil, limit: 50))
+            XCTAssertEqual(Set(page.items.map(\.assetID)), expected)
+        }
+        XCTAssertEqual(try gallery.fetchInspectorDetail(assetID: video).gpsCoordinate,
+            AssetLocationCoordinate(latitude: 39.9, longitude: 116.4))
+        XCTAssertEqual(try gallery.fetchInspectorDetail(assetID: photo).gpsCoordinate,
+            AssetLocationCoordinate(latitude: 39.9, longitude: 116.4))
+        XCTAssertNil(try gallery.fetchInspectorDetail(assetID: unlocated).gpsCoordinate)
+        // A place-tag inference is useful on the map, but is never presented as GPS.
+        try database.pool.write { db in
+            let placeID = UUID()
+            try db.execute(sql: "INSERT INTO place (id, canonical_name, kind, latitude, longitude, created_at_ms, updated_at_ms) VALUES (?, '合成地点', 'city', 39.9, 116.4, 1, 1)", arguments: [placeID.uuidString.lowercased()])
+            try db.execute(sql: "INSERT INTO asset_location (asset_id, latitude, longitude, source_kind, place_id, updated_at_ms) VALUES (?, 39.9, 116.4, 'placeTag', ?, 1)", arguments: [unlocated.uuidString.lowercased(), placeID.uuidString.lowercased()])
+        }
+        XCTAssertNil(try gallery.fetchInspectorDetail(assetID: unlocated).gpsCoordinate)
+        let legacy = try JSONDecoder().decode(WorldMapCatalogQuery.self,
+            from: JSONEncoder().encode(WorldMapCatalogQuery.global))
+        XCTAssertNil(legacy.mediaScope)
+        XCTAssertEqual(try map.fetchSnapshot(query: legacy).locatedPhotoCount, 1)
+        let cacheRoot = try makeTempDatabaseURL().deletingLastPathComponent()
+        let cache = WorldMapSnapshotCache(cachesDirectory: cacheRoot)
+        let photos = try map.fetchSnapshot(query: .global)
+        let videosQuery = WorldMapCatalogQuery(bounds: nil, mediaScope: .videos)
+        let videos = try map.fetchSnapshot(query: videosQuery)
+        cache.store(photos, for: .global)
+        cache.store(videos, for: videosQuery)
+        XCTAssertEqual(cache.snapshot(for: .global), photos)
+        XCTAssertEqual(cache.snapshot(for: videosQuery), videos)
+
+        let counter = CatalogSQLStatementCounter()
+        try database.pool.read { db in
+            db.trace { event in
+                if case let .statement(statement) = event,
+                   statement.sql.uppercased().hasPrefix("SELECT COUNT(*)\nFROM ASSET") {
+                    counter.increment()
+                }
+            }
+        }
+        defer { try? database.pool.read { $0.trace(options: []) } }
+        let all = WorldMapCatalogQuery(bounds: nil, mediaScope: .all)
+        let away = WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: -10, south: 3, east: 10, north: 12),
+            mediaScope: .all
+        )
+        let globe = try map.fetchSnapshot(query: all)
+        let panned = try map.fetchSnapshot(query: away)
+        XCTAssertEqual(panned.eligiblePhotoCount, globe.eligiblePhotoCount)
+        XCTAssertEqual(panned.locatedPhotoCount, globe.locatedPhotoCount)
+        XCTAssertTrue(panned.clusters.isEmpty)
+        XCTAssertEqual(counter.value, 2)
+
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET availability = 'missing' WHERE id = ?",
+                           arguments: [unlocated.uuidString.lowercased()])
+        }
+        let refreshed = try map.fetchSnapshot(query: away)
+        XCTAssertEqual(refreshed.eligiblePhotoCount, globe.eligiblePhotoCount - 1)
+        XCTAssertEqual(refreshed.locatedPhotoCount, globe.locatedPhotoCount - 1)
+        XCTAssertEqual(counter.value, 4)
+    }
+
     func testClusterSelectionDrillsDownToOnlyThatPhotoTowerAndReportsTruncation() throws {
         let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
         let sourceID = UUID()
@@ -15697,6 +17213,130 @@ final class WorldMapCatalogS1Tests: XCTestCase {
         )
 
         XCTAssertEqual(Set(page.items.map(\.assetID)), Set([eastAssetID, westAssetID]))
+    }
+
+    func testMapCoordinateProbesPreserveLateViewportMatchesAndRoundedBucketEdges() throws {
+        let database = try CatalogDatabase.open(at: makeTempDatabaseURL())
+        let sourceID = UUID()
+        let roundedIntoBucket = UUID()
+        let outsideBucket = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            for index in 0..<128 {
+                let assetID = UUID()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: index)
+                try Self.seedLocation(db, assetID: assetID, latitude: -0.00001, longitude: -1, sourceKind: "embeddedGPS")
+            }
+            try Self.seedAsset(db, id: roundedIntoBucket, sourceID: sourceID, index: 128)
+            try Self.seedLocation(
+                db, assetID: roundedIntoBucket, latitude: -Double.ulpOfOne,
+                longitude: -Double.ulpOfOne, sourceKind: "embeddedGPS"
+            )
+            try Self.seedAsset(db, id: outsideBucket, sourceID: sourceID, index: 129)
+            try Self.seedLocation(db, assetID: outsideBucket, latitude: 0, longitude: -1e-10, sourceKind: "embeddedGPS")
+            for index in 130..<2_048 {
+                try Self.seedAsset(db, id: UUID(), sourceID: sourceID, index: index)
+            }
+        }
+
+        let repository = GRDBWorldMapCatalogRepository(database: database)
+        let empty = try repository.fetchSnapshot(query: WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 1, south: -0.000001, east: 2, north: 0.001)
+        ))
+        XCTAssertTrue(empty.clusters.isEmpty)
+        XCTAssertEqual(empty.locatedPhotoCount, 130)
+
+        let visibleQuery = WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: -0.000001, south: -0.00002, east: 0.000001, north: 0.001)
+        )
+        let visible = try repository.fetchSnapshot(query: visibleQuery)
+        XCTAssertEqual(visible.clusters.reduce(0) { $0 + $1.photoCount }, 2)
+        let selection = try repository.fetchSelection(query: WorldMapCatalogSelectionQuery(
+            cellDegrees: 0.002, longitudeBucket: 90_000, latitudeBucket: 45_000
+        ))
+        XCTAssertEqual(selection.totalPhotoCount, 1)
+        XCTAssertEqual(selection.assets.map(\.assetID), [roundedIntoBucket])
+
+        // Exhaust the latitude probe before it reaches either visible asset.
+        // Ineligible coordinates still occupy space in the coordinate index.
+        try database.pool.write { db in
+            for index in 2_048..<4_096 {
+                let assetID = UUID()
+                let latitude = -0.000019 + Double(index - 2_048) * 1e-9
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: index)
+                try Self.seedLocation(db, assetID: assetID, latitude: latitude, longitude: -1, sourceKind: "embeddedGPS")
+            }
+            try db.execute(sql: """
+                UPDATE asset SET availability = 'missing'
+                WHERE id IN (SELECT asset_id FROM asset_location WHERE latitude < -0.00001)
+                """)
+        }
+        XCTAssertEqual(try repository.fetchSnapshot(query: visibleQuery), visible)
+
+        // A complete prefix can cross the antimeridian and retain both
+        // inclusive endpoints after more than 64 distinct latitudes.
+        try database.pool.write { db in
+            for index in 0..<96 {
+                let assetID = UUID()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: 4_096 + index)
+                try Self.seedLocation(db, assetID: assetID, latitude: 1 + Double(index) / 100, longitude: 20,
+                                      sourceKind: "embeddedGPS")
+            }
+            for (index, longitude) in [-180.0, 180.0].enumerated() {
+                let assetID = UUID()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: 4_192 + index)
+                try Self.seedLocation(db, assetID: assetID, latitude: 2, longitude: longitude, sourceKind: "embeddedGPS")
+            }
+        }
+        let wrapped = try repository.fetchSnapshot(query: WorldMapCatalogQuery(
+            bounds: WorldMapCatalogBounds(west: 179.98, south: 1, east: 180.02, north: 2)
+        ))
+        XCTAssertEqual(wrapped.clusters.reduce(0) { $0 + $1.photoCount }, 2)
+        XCTAssertEqual(Set(wrapped.clusters.map(\.longitude)), [-180, 180])
+    }
+
+    func testAnalyzedDenseAndSmallMediaScopesKeepViewportResultsExact() throws {
+        let url = try makeTempDatabaseURL()
+        let database = try CatalogDatabase.open(at: url)
+        let sourceID = UUID()
+        try database.pool.write { db in
+            try Self.seedSource(db, id: sourceID)
+            for index in 0..<2_100 {
+                let assetID = UUID()
+                let id = assetID.uuidString.lowercased()
+                try Self.seedAsset(db, id: assetID, sourceID: sourceID, index: index)
+                if index < 12 {
+                    try db.execute(sql: "UPDATE asset SET media_kind = 'video' WHERE id = ?", arguments: [id])
+                }
+                let longitude = index < 1_024 ? (index.isMultiple(of: 2) ? -179.8 : 179.8) : 40.0
+                try Self.seedLocation(db, assetID: assetID, latitude: 3 + Double(index % 16) / 20,
+                                      longitude: longitude, sourceKind: "embeddedGPS")
+                if index == 0 || index == 12 {
+                    try db.execute(sql: """
+                        INSERT INTO recycle_entry (
+                            id, asset_id, source_kind, trashed_at_ms, purge_after_ms,
+                            state, created_at_ms, updated_at_ms
+                        ) VALUES (?, ?, 'file', 1, 2, ?, 1, 1)
+                        """, arguments: [UUID().uuidString.lowercased(), id, index == 0 ? "recycled" : "restored"])
+                }
+            }
+        }
+
+        let bounds = WorldMapCatalogBounds(west: 178, south: 2, east: 182, north: 6)
+        let all = WorldMapCatalogQuery(bounds: bounds, mediaScope: .all)
+        let videos = WorldMapCatalogQuery(bounds: bounds, mediaScope: .videos)
+        let before = GRDBWorldMapCatalogRepository(database: database)
+        let expectedAll = try before.fetchSnapshot(query: all)
+        let expectedVideos = try before.fetchSnapshot(query: videos)
+        XCTAssertEqual(expectedAll.eligiblePhotoCount, 2_099)
+        XCTAssertEqual(expectedAll.clusters.reduce(0) { $0 + $1.photoCount }, 1_023)
+        XCTAssertEqual(expectedVideos.clusters.reduce(0) { $0 + $1.photoCount }, 11)
+
+        try database.pool.write { db in try db.execute(sql: "ANALYZE") }
+        let analyzed = try CatalogDatabase.openWithoutMigration(at: url, readonly: true)
+        let after = GRDBWorldMapCatalogRepository(database: analyzed)
+        XCTAssertEqual(try after.fetchSnapshot(query: all), expectedAll)
+        XCTAssertEqual(try after.fetchSnapshot(query: videos), expectedVideos)
     }
 
     private static func seedSource(_ db: Database, id: UUID) throws {
@@ -15941,6 +17581,7 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = webView
         window.orderBack(nil)
         defer { window.close() }
@@ -16019,6 +17660,7 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = webView
         window.orderBack(nil)
         defer { window.close() }
@@ -16037,26 +17679,39 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
         XCTAssertEqual(viewport.bearing, 18, accuracy: 0.01)
         XCTAssertEqual(viewport.pitch, 52, accuracy: 0.01)
 
-        let selectedID = try await evaluateJavaScriptString(
+        let selectionStates = try await evaluateJavaScriptString(
             """
-            window.ImageAllWorldMap.updateClusters({
-                revision: 1,
-                clusters: [{
-                    id: "restore-me",
-                    longitude: 121.4737,
-                    latitude: 31.2304,
-                    photoCount: 12,
-                    gpsCount: 9,
-                    tagCount: 3,
-                    displayName: "上海"
-                }]
-            });
-            window.ImageAllWorldMap.restoreSelection("restore-me");
-            window.ImageAllWorldMap.snapshotState().selectedClusterID;
+            (() => {
+                const renderer = window.ImageAllWorldMap;
+                const clusters = [
+                    { id: "shanghai", longitude: 121.4737, latitude: 31.2304,
+                      photoCount: 12, gpsCount: 9, tagCount: 3, displayName: "上海" },
+                    { id: "restore-me", longitude: 120.58, latitude: 31.3,
+                      photoCount: 8, gpsCount: 7, tagCount: 1, displayName: "苏州" }
+                ];
+                const state = () => {
+                    const { selectedClusterID, keyboardClusterID } = renderer.snapshotState();
+                    return [selectedClusterID, keyboardClusterID];
+                };
+                renderer.updateClusters({ revision: 1, clusters }, "restore-me");
+                const restored = state();
+                renderer.restoreSelection(null);
+                const cleared = state();
+                renderer.restoreSelection("restore-me");
+                const reselected = state();
+                renderer.updateClusters({ revision: 2, clusters: [clusters[0]] }, "restore-me");
+                return JSON.stringify([restored, cleared, reselected, state()]);
+            })();
             """,
             in: webView
         )
-        XCTAssertEqual(selectedID, "restore-me")
+        let states = try JSONDecoder().decode([[String?]].self, from: Data(XCTUnwrap(selectionStates).utf8))
+        XCTAssertEqual(states, [
+            ["restore-me", "restore-me"],
+            [nil, "shanghai"],
+            ["restore-me", "restore-me"],
+            [nil, "shanghai"],
+        ])
         XCTAssertFalse(handler.eventTypes.contains("clusterClicked"))
 
         configuration.userContentController.removeScriptMessageHandler(forName: "worldMapBridge")
@@ -16083,6 +17738,7 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = webView
         window.orderBack(nil)
         defer { window.close() }
@@ -16138,7 +17794,7 @@ final class WorldMapWebKitSmokeTests: XCTestCase {
         )
         XCTAssertEqual(snapshot["clusterID"] as? String, "paris")
         XCTAssertEqual(snapshot["selectedClusterID"] as? String, "paris")
-        XCTAssertTrue((snapshot["label"] as? String)?.contains("巴黎，30 张照片") == true)
+        XCTAssertTrue((snapshot["label"] as? String)?.contains("巴黎，30 项影像") == true)
         XCTAssertEqual(snapshot["previousDisabled"] as? Bool, false)
         XCTAssertEqual(snapshot["nextDisabled"] as? Bool, false)
         XCTAssertEqual(handler.clusterClickedIDs, ["paris"])
@@ -16733,6 +18389,9 @@ private final class FakeLibrarySlimmingRecyclePort: LibrarySlimmingRecyclePort, 
                 totalAssetCount: assetIDs.count
             )
         )
+        if blocksMove {
+            _ = moveReleaseSemaphore.wait(timeout: .now() + 5)
+        }
         return lock.withLock {
             storedFastDeleteAssetIDCalls.append(assetIDs)
             guard !storedMoveOutcomes.isEmpty else {
@@ -17053,6 +18712,43 @@ private final class RecordingContextualTagFeedPort: ContextualTagFeedPort, @unch
 }
 
 final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendable {
+    var sceneReviewTags: GRDBTagCatalogRepository?
+    var sourceImportFixture: SourceImportUIFixture?
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
+        try sourceImportFixture?.importer.interruptedImports(sourceID: sourceID) ?? []
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws {
+        guard let fixture = sourceImportFixture else { throw FolderMediaImportError.invalidInput }
+        try fixture.importer.cleanInterruptedImport(sourceID: sourceID, batchID: batchID)
+    }
+
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        guard let fixture = sourceImportFixture else { throw FolderMediaImportError.invalidInput }
+        return try fixture.importer.importMedia(sourceID: sourceID, inputs: inputs)
+    }
+
+    // Set before starting the synthetic UI; only this fixture delegates to real catalog queries.
+    var mapFixtureDatabase: CatalogDatabase?
+    private var storedMapFixtureObservations: [[String: String]] = []
+    var mapFixtureObservations: [[String: String]] { lock.withLock { storedMapFixtureObservations } }
+
+    func fetchWorldMapSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
+        guard let database = mapFixtureDatabase else { return .empty }
+        let snapshot = try GRDBWorldMapCatalogRepository(database: database).fetchSnapshot(query: query)
+        lock.withLock { storedMapFixtureObservations.append(["kind": "snapshot", "scope": query.effectiveMediaScope.rawValue,
+            "located": String(snapshot.locatedPhotoCount), "unlocated": String(snapshot.unlocatedPhotoCount)]) }
+        return snapshot
+    }
+
+    func fetchWorldMapSelection(query: WorldMapCatalogSelectionQuery) throws -> WorldMapCatalogSelection {
+        guard let database = mapFixtureDatabase else { return .empty }
+        let selection = try GRDBWorldMapCatalogRepository(database: database).fetchSelection(query: query)
+        lock.withLock { storedMapFixtureObservations.append(["kind": "selection", "scope": query.effectiveMediaScope.rawValue,
+            "count": String(selection.totalPhotoCount)]) }
+        return selection
+    }
+
     private let lock = NSLock()
     private let connectedSource: LibrarySourceSummary
     private let reconciledItems: [AssetGridItemProjection]
@@ -17100,18 +18796,21 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     private let thumbnailCancelOnCall: Int?
     private let cloudPreviewData: Data
     private let cloudPreviewProgress: [Double]
+    private let cloudPreviewProgressGate: AsyncStream<Void>?
     private let cloudPreviewFailureCount: Int
     private var storedRemainingThumbnailFailures: Int
     private var storedThumbnailCancelConsumed = false
     private let reconcileGate = DispatchSemaphore(value: 0)
     private var storedHasStartedBlockedReconcile = false
     private let inspectorDetailGate = DispatchSemaphore(value: 0)
+    private var failBlockedInspectorRead = false
     private var remainingBlockedInspectorDetailFetches = 0
     private var storedHasStartedBlockedInspectorDetailFetch = false
     private var storedInspectorDetailFetchCallCount = 0
     private var storedSelectionAggregateCallCount = 0
     private var storedCloudPreviewDownloadCallCount = 0
     private var storedCloudPreviewCancellationCount = 0
+    var thumbnailLoadOverride: (@Sendable (Int) async -> Data)?
     private var storedThumbnailLoadCallCount = 0
     private var storedFavoriteStateFetchCallCount = 0
     private var storedActiveFavoriteStateFetches = 0
@@ -17122,6 +18821,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     private var storedActiveThumbnailLoads = 0
     private var storedPeakConcurrentThumbnailLoads = 0
     private let thumbnailLoadDelayNanoseconds: UInt64
+    private let failAfterFavoriteCommit: Bool
+    private let beforeFavoriteWrite: (@Sendable (Bool) -> Void)?
     private let favoriteStateFetchDelayNanoseconds: UInt64
     private var storedPreviewLoadCallCount = 0
     private var storedOriginalAspectPrewarmCallCount = 0
@@ -17199,6 +18900,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         thumbnailLoadDelayNanoseconds: UInt64 = 0,
         cloudPreviewData: Data = Data(),
         cloudPreviewProgress: [Double] = [],
+        cloudPreviewProgressGate: AsyncStream<Void>? = nil,
         cloudPreviewFailureCount: Int = 0,
         exportParentURL: URL? = nil,
         portableExportResult: PortableCatalogExportResult? = nil,
@@ -17223,6 +18925,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         blocksInspectorDetailFetches: Int = 0,
         blocksCatalogSourceMonitoring: Bool = false,
         favoriteStates: [UUID: MediaFavoriteState] = [:],
+        failAfterFavoriteCommit: Bool = false,
+        beforeFavoriteWrite: (@Sendable (Bool) -> Void)? = nil,
         favoriteStateFetchDelayNanoseconds: UInt64 = 0,
         sourceFolders: [LibrarySourceFolder] = []
     ) {
@@ -17247,10 +18951,13 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         self.thumbnailFailureError = thumbnailFailureError
         self.thumbnailCancelOnCall = thumbnailCancelOnCall
         self.thumbnailLoadDelayNanoseconds = thumbnailLoadDelayNanoseconds
+        self.failAfterFavoriteCommit = failAfterFavoriteCommit
+        self.beforeFavoriteWrite = beforeFavoriteWrite
         self.favoriteStateFetchDelayNanoseconds = favoriteStateFetchDelayNanoseconds
         storedRemainingThumbnailFailures = thumbnailFailureCount
         self.cloudPreviewData = cloudPreviewData
         self.cloudPreviewProgress = cloudPreviewProgress
+        self.cloudPreviewProgressGate = cloudPreviewProgressGate
         self.cloudPreviewFailureCount = cloudPreviewFailureCount
         self.exportParentURL = exportParentURL
         self.portableExportResult = portableExportResult
@@ -17319,6 +19026,14 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         reconcileGate.signal()
     }
 
+    func blockNextInspectorReadUntilFailure() {
+        lock.withLock {
+            remainingBlockedInspectorDetailFetches = 1
+            failBlockedInspectorRead = true
+            storedHasStartedBlockedInspectorDetailFetch = false
+        }
+    }
+
     func releaseBlockedInspectorDetailFetch() {
         inspectorDetailGate.signal()
     }
@@ -17349,6 +19064,10 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
 
     var photosFullRepairCallCount: Int {
         lock.withLock { storedPhotosFullRepairCallCount }
+    }
+
+    var photosReactivateCallCount: Int {
+        lock.withLock { storedPhotosReactivateCallCount }
     }
 
     var lastPhotosSyncSourceID: UUID? {
@@ -17525,9 +19244,17 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         lock.withLock { folderMonitoringCallback = nil }
     }
 
-    func triggerFolderMonitoringChange() {
+    var isMonitoringSources: Bool {
+        lock.withLock { folderMonitoringCallback != nil }
+    }
+
+    func triggerFolderMonitoringChange(
+        hasPendingReconcile: Bool = true,
+        sources: [LibrarySourceSummary]? = nil
+    ) {
         let callback = lock.withLock {
-            storedHasPendingCatalogReconcileJobs = true
+            storedHasPendingCatalogReconcileJobs = hasPendingReconcile
+            if let sources { storedSources = sources }
             return folderMonitoringCallback
         }
         callback?()
@@ -17820,11 +19547,25 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func enqueueReconcile(sourceIDs: [UUID]) throws {
+        if let fixture = sourceImportFixture { try fixture.enqueue(); return }
         guard !sourceIDs.isEmpty else { return }
         lock.withLock {
             storedEnqueueReconcileCalls.append(sourceIDs)
             storedHasPendingCatalogReconcileJobs = true
         }
+    }
+
+    func fetchWorldMapLocationBackfillSnapshots(mediaScope: WorldMapMediaScope) throws -> [WorldMapLocationBackfillSnapshot] {
+        XCTAssertEqual(mediaScope, .all)
+        if let database = mapFixtureDatabase {
+            return try GRDBWorldMapLocationBackfillRepository(database: database).fetchSnapshots(mediaScope: mediaScope)
+        }
+        return []
+    }
+
+    func startWorldMapLocationBackfill(sourceID: UUID, mediaScope: WorldMapMediaScope) throws {
+        XCTAssertEqual(mediaScope, .all)
+        try startWorldMapLocationBackfill(sourceID: sourceID)
     }
 
     func startWorldMapLocationBackfill(sourceID: UUID) throws {
@@ -17841,7 +19582,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func hasPendingCatalogReconcileJobs() throws -> Bool {
-        lock.withLock { storedHasPendingCatalogReconcileJobs }
+        if let fixture = sourceImportFixture { return try fixture.queue.hasBlockingReconcileWork(nowMs: FolderReconcileTestSupport.baseTimeMs) }
+        return lock.withLock { storedHasPendingCatalogReconcileJobs }
     }
 
     func sourceIsReconcileClean(sourceID: UUID) throws -> Bool {
@@ -17857,6 +19599,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func runPendingReconcileJobs(sourceIDs: Set<UUID>?) throws {
+        if let fixture = sourceImportFixture { try fixture.scan(); return }
         if scanFails {
             throw FakeWorkspaceError.scanFailed
         }
@@ -17908,6 +19651,11 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         sort: AssetPageSort,
         cursor: AssetPageCursor?
     ) throws -> AssetPageResult {
+        if let database = mapFixtureDatabase {
+            lock.withLock { storedLastFilter = filter; storedLastSort = sort }
+            return try GRDBAssetCatalogQueryRepository(database: database).fetchAssetPage(
+                .init(filter: filter, sort: sort, cursor: cursor, limit: 50))
+        }
         if let blockedSearchText, filter.searchText == blockedSearchText {
             lock.withLock { storedHasStartedBlockedAssetPageFetch = true }
             assetPageFetchGate.wait()
@@ -17973,7 +19721,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
             }
             let cursorAssetID: UUID? = cursor.map {
                 switch $0.payload {
-                case let .timeSort(_, _, assetID),
+                case let .numericSort(_, _, assetID),
+                     let .timeSort(_, _, assetID),
                      let .embeddedTimeSort(_, _, assetID),
                      let .fileModifiedTimeSort(_, _, assetID),
                      let .fileNameSort(_, _, assetID):
@@ -18035,7 +19784,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         assetIDs: [UUID],
         isFavorite: Bool
     ) throws -> FavoriteMutationSummary {
-        lock.withLock {
+        beforeFavoriteWrite?(isFavorite)
+        return try lock.withLock {
             let uniqueIDs = Set(assetIDs)
             for assetID in uniqueIDs {
                 let previous = storedFavoriteStates[assetID] ?? .none(assetID: assetID)
@@ -18050,6 +19800,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
                     lastErrorCode: nil
                 )
             }
+            if failAfterFavoriteCommit { throw CocoaError(.fileReadUnknown) }
             return FavoriteMutationSummary(
                 changedCount: uniqueIDs.count,
                 localOnlyCount: uniqueIDs.count,
@@ -18064,7 +19815,24 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         .zero
     }
 
+    func loadThumbnailPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await LibraryImagePayload(data: loadThumbnail(assetID: assetID), contentRevision: contentRevision)
+    }
+
+    func loadOriginalAspectThumbnailPayloadIfCached(
+        assetID: UUID,
+        contentRevision: Int?
+    ) async throws -> LibraryImagePayload? {
+        guard let data = try await loadOriginalAspectThumbnailIfCached(assetID: assetID) else { return nil }
+        return LibraryImagePayload(data: data, contentRevision: contentRevision)
+    }
+
+    func loadPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await LibraryImagePayload(data: loadPreview(assetID: assetID), contentRevision: contentRevision)
+    }
+
     func loadThumbnail(assetID: UUID) async throws -> Data {
+        if let fixture = sourceImportFixture { return try await fixture.images.loadOrGenerate(.init(assetID: assetID, variant: .gridRegular)).encodedBytes }
         let callCount = lock.withLock { () -> Int in
             storedThumbnailLoadCallCount += 1
             storedActiveThumbnailLoads += 1
@@ -18076,6 +19844,9 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         }
         defer {
             lock.withLock { storedActiveThumbnailLoads -= 1 }
+        }
+        if let thumbnailLoadOverride {
+            return await thumbnailLoadOverride(callCount)
         }
         if thumbnailLoadDelayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: thumbnailLoadDelayNanoseconds)
@@ -18109,6 +19880,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func loadPreview(assetID: UUID) async throws -> Data {
+        if let fixture = sourceImportFixture { return try await fixture.images.loadOrGenerate(.init(assetID: assetID, variant: .preview)).encodedBytes }
         lock.withLock { storedPreviewLoadCallCount += 1 }
         if let previewError {
             throw previewError
@@ -18154,6 +19926,10 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
             for progress in cloudPreviewProgress {
                 try Task.checkCancellation()
                 onProgress(progress)
+                if let cloudPreviewProgressGate {
+                    var gate = cloudPreviewProgressGate.makeAsyncIterator()
+                    _ = await gate.next()
+                }
                 for _ in 0 ..< 100 {
                     try Task.checkCancellation()
                     await Task.yield()
@@ -18170,7 +19946,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func listTags() throws -> [TagListItem] {
-        lock.withLock { storedTags }
+        if let sceneReviewTags { return try sceneReviewTags.listTags(includeArchived: false) }
+        return lock.withLock { storedTags }
     }
 
     func listTagGroups() throws -> [TagGroupListItem] {
@@ -18197,7 +19974,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     func installStandardOntologyPackage(
         _ package: StandardOntologyPackageInput
     ) throws -> StandardOntologyInstallResult {
-        lock.withLock {
+        if let sceneReviewTags { return try sceneReviewTags.installStandardOntologyPackage(package, timestampMs: 1_830_000_000_000) }
+        return lock.withLock {
             storedStandardOntologyInstallCallCount += 1
             let existingNames = Set(storedTags.map(\.displayName))
             let installed = package.concepts.map { concept in
@@ -18225,7 +20003,9 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
                 sourceState: item.sourceState,
                 relativePath: item.relativePath,
                 fileName: item.fileName,
+                mediaKind: item.mediaKind,
                 mediaType: item.mediaType,
+                durationMs: item.durationMs,
                 mediaCreatedAtMs: item.mediaCreatedAtMs,
                 mediaModifiedAtMs: item.mediaModifiedAtMs,
                 width: item.width,
@@ -18239,6 +20019,9 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func fetchInspectorDetail(assetID: UUID) throws -> AssetInspectorDetail {
+        if let database = mapFixtureDatabase {
+            return try GRDBAssetCatalogQueryRepository(database: database).fetchInspectorDetail(assetID: assetID)
+        }
         let shouldBlock = lock.withLock { () -> Bool in
             storedInspectorDetailFetchCallCount += 1
             guard remainingBlockedInspectorDetailFetches > 0 else { return false }
@@ -18248,6 +20031,7 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         }
         if shouldBlock {
             inspectorDetailGate.wait()
+            if lock.withLock({ failBlockedInspectorRead }) { throw FakeWorkspaceError.notFound }
         }
         if inspectorDetailFails {
             throw FakeWorkspaceError.notFound
@@ -18269,7 +20053,9 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
                 sourceState: item.sourceState,
                 relativePath: item.relativePath,
                 fileName: item.fileName,
+                mediaKind: item.mediaKind,
                 mediaType: item.mediaType,
+                durationMs: item.durationMs,
                 mediaCreatedAtMs: item.mediaCreatedAtMs,
                 mediaModifiedAtMs: item.mediaModifiedAtMs,
                 width: item.width,
@@ -18293,7 +20079,10 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func selectionAggregate(tagIDs: [UUID], assetIDs: [UUID]) throws -> [TagSelectionAggregate] {
-        lock.withLock {
+        if let database = mapFixtureDatabase {
+            return try GRDBTagCatalogRepository(database: database).selectionAggregate(tagIDs: tagIDs, assetIDs: assetIDs)
+        }
+        return lock.withLock {
             storedSelectionAggregateCallCount += 1
             return tagIDs.map { tagID in
                 let states = assetIDs.map { decisions[$0]?[tagID] ?? .unknown }
@@ -18312,6 +20101,16 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
         assetIDs: [UUID],
         action: LibraryTagDecisionAction
     ) throws -> TagMutationPriorStateSnapshot {
+        if let sceneReviewTags {
+            let timestamp: Int64 = 1_830_000_000_001
+            let result: TagMutationResult
+            switch action {
+            case .accept: result = try sceneReviewTags.batchAccept(tagID: tagID, assetIDs: assetIDs, timestampMs: timestamp)
+            case .reject: result = try sceneReviewTags.batchReject(tagID: tagID, assetIDs: assetIDs, timestampMs: timestamp)
+            case .clear: result = try sceneReviewTags.batchClear(tagID: tagID, assetIDs: assetIDs, timestampMs: timestamp)
+            }
+            return TagMutationPriorStateSnapshot(tagID: tagID, priorStates: result.priorStates)
+        }
         if tagMutationFails {
             throw FakeWorkspaceError.tagMutationFailed
         }
@@ -19007,6 +20806,7 @@ private final class BlockingTrainingWorkspacePort: TrainingWorkspacePort, @unche
 }
 
 private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @unchecked Sendable {
+    private let queueMediaKind: MediaKind
     private let lock = NSLock()
     private var storedOverviews: [SuggestionTagOverview]
     private var storedQueueItems: [ReviewQueueItemProjection]
@@ -19024,6 +20824,10 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
     private var storedPersonalSuggestionInvalidationCallCount = 0
     private var storedPersonalModelRebuildEnqueueCallCount = 0
     private var storedQueueFetchCallCount = 0
+    private var storedLastQueueTagFilter = ReviewQueueTagFilter()
+    private var storedBeforeFilteredQueueRead: (@Sendable () -> Void)?
+    private var failsQueueRead = false
+    func setQueueReadFailure(_ fails: Bool) { lock.withLock { failsQueueRead = fails } }
     private var storedReviewStateSnapshotCallCount = 0
     private let queuePageSize: Int?
     private let trainingSnapshot: PersonalTrainingSnapshot?
@@ -19037,6 +20841,7 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
     private(set) var runPendingJobsCallCount = 0
 
     init(
+        queueMediaKind: MediaKind = .image,
         overviews: [SuggestionTagOverview] = [],
         queueItems: [ReviewQueueItemProjection] = [],
         pendingByAsset: [UUID: [AssetPendingSuggestion]] = [:],
@@ -19049,6 +20854,7 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
         queuePageSize: Int? = nil,
         featureCompletion: (candidates: Int, aboveThreshold: Int, skipped: Int)? = nil
     ) {
+        self.queueMediaKind = queueMediaKind
         storedOverviews = overviews
         storedQueueItems = queueItems
         storedPendingByAsset = pendingByAsset
@@ -19152,7 +20958,8 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
         cursor: ReviewQueueCursor?,
         limit: Int
     ) throws -> ReviewQueuePage {
-        lock.withLock {
+        try lock.withLock {
+            if failsQueueRead { throw PersonalizationReviewError.persistenceFailure }
             storedQueueFetchCallCount += 1
             lastQueueSourceIDs = sourceIDs
             let excluded = decidedAssetIDsProvider?(tagID) ?? []
@@ -19168,6 +20975,45 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
                 : nil
             return ReviewQueuePage(items: items, nextCursor: nextCursor)
         }
+    }
+
+    func fetchReviewQueue(
+        mediaKind: MediaKind, tagID: UUID, sourceIDs: [UUID]?,
+        cursor: ReviewQueueCursor?, limit: Int
+    ) throws -> ReviewQueuePage {
+        guard mediaKind == queueMediaKind else { return ReviewQueuePage(items: [], nextCursor: nil) }
+        return try fetchReviewQueue(tagID: tagID, sourceIDs: sourceIDs, cursor: cursor, limit: limit)
+    }
+
+    func fetchReviewQueue(
+        mediaKind: MediaKind,
+        tagID: UUID,
+        sourceIDs: [UUID]?,
+        tagFilter: ReviewQueueTagFilter,
+        cursor: ReviewQueueCursor?,
+        limit: Int
+    ) throws -> ReviewQueuePage {
+        let beforeRead = lock.withLock {
+            storedLastQueueTagFilter = tagFilter
+            guard !tagFilter.isEmpty else { return nil as (@Sendable () -> Void)? }
+            defer { storedBeforeFilteredQueueRead = nil }
+            return storedBeforeFilteredQueueRead
+        }
+        beforeRead?()
+        guard mediaKind == queueMediaKind else {
+            return ReviewQueuePage(items: [], nextCursor: nil)
+        }
+        return try fetchReviewQueue(
+            tagID: tagID, sourceIDs: sourceIDs, cursor: cursor, limit: limit
+        )
+    }
+
+    var lastQueueTagFilter: ReviewQueueTagFilter {
+        lock.withLock { storedLastQueueTagFilter }
+    }
+
+    func beforeNextFilteredQueueRead(_ operation: @escaping @Sendable () -> Void) {
+        lock.withLock { storedBeforeFilteredQueueRead = operation }
     }
 
     func pendingSuggestionsForAsset(assetID: UUID) throws -> [AssetPendingSuggestion] {
@@ -19446,5 +21292,96 @@ private final class FakePersonalizationReviewPort: PersonalizationReviewPort, @u
 
     func releaseBlockedPendingJobs() {
         pendingJobsBlocker.signal()
+    }
+}
+
+/// Publish a complete JSON array for live readers without serializing the history on the UI thread.
+private actor GalleryObservationLog {
+    let url: URL
+    private var contents = Data("[".utf8)
+
+    init(url: URL) { self.url = url }
+
+    func append(_ sample: Data) throws -> Double {
+        let start = ProcessInfo.processInfo.systemUptime
+        if contents.count > 1 { contents.append(contentsOf: ",".utf8) }
+        contents.append(sample)
+        contents.append(contentsOf: "]".utf8)
+        defer { contents.removeLast() }
+        try contents.write(to: url, options: .atomic)
+        return (ProcessInfo.processInfo.systemUptime - start) * 1_000
+    }
+}
+
+private struct GallerySyntheticVideoProvider: LibraryVideoPlaybackProviding {
+    let url: URL
+    func prepareVideoPlayback(assetID: UUID) async throws -> LibraryVideoPlaybackResource {
+        LibraryVideoPlaybackResource(url: url)
+    }
+}
+
+
+final class SourceImportUIFixture: @unchecked Sendable {
+    let sourceID: UUID
+    let database: CatalogDatabase
+    let queue: GRDBJobQueue
+    let coordinator: JobExecutionCoordinator
+    let images: DerivedImageCacheService
+    let importer: FolderSourceMediaImportService
+    let target: URL
+    let existingBytes: Data
+
+    init(root: URL, reopening id: UUID? = nil) throws {
+        sourceID = id ?? UUID()
+        target = root.appendingPathComponent("Target")
+        let input = root.appendingPathComponent("Input")
+        if id == nil {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            try FileManager.default.createDirectory(at: input.appendingPathComponent("Nested"), withIntermediateDirectories: true)
+        }
+        func png(_ red: UInt8, _ green: UInt8, _ blue: UInt8) -> Data {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 320, pixelsHigh: 240,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 1280, bitsPerPixel: 32)!
+            for i in stride(from: 0, to: 320 * 240 * 4, by: 4) {
+                rep.bitmapData![i] = red; rep.bitmapData![i+1] = green; rep.bitmapData![i+2] = blue; rep.bitmapData![i+3] = 255
+            }
+            return rep.representation(using: .png, properties: [:])!
+        }
+        existingBytes = png(50, 100, 220)
+        if id == nil {
+            try existingBytes.write(to: target.appendingPathComponent("existing.png"))
+            try png(220, 80, 50).write(to: input.appendingPathComponent("red.png"))
+            try png(50, 180, 90).write(to: input.appendingPathComponent("Nested/green.png"))
+        }
+        database = try CatalogDatabase.open(at: root.appendingPathComponent("catalog.sqlite"))
+        let bookmark = Data("synthetic-source-only".utf8)
+        let bookmarks = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: target])
+        let repository = GRDBFolderSourceAuthorizationRepository(database: database)
+        if id == nil {
+            try repository.connectFolder(sourceID: sourceID, displayName: "可丢弃导入验收", bookmark: bookmark,
+                mutationBookmark: bookmark, jobID: UUID(), nowMs: FolderReconcileTestSupport.baseTimeMs)
+        }
+        queue = FolderReconcileTestSupport.makeQueue(database: database)
+        let access = FolderReconcileTestSupport.makeSourceAccess(database: database, bookmarkPort: bookmarks)
+        coordinator = FolderReconcileTestSupport.makeCoordinator(queue: queue, handler: FolderReconcileHandler(rootAccess: access))
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Caches/ImageAll"), withIntermediateDirectories: true)
+        images = DerivedImageCacheService(database: database, cachesDirectory: root.appendingPathComponent("Caches/ImageAll"),
+            sourceAccess: access, clock: FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs))
+        importer = FolderSourceMediaImportService(sourceRepository: repository, bookmarkPort: bookmarks)
+        try scan()
+    }
+    func enqueue() throws {
+        _ = try queue.enqueueOrReuseActive(FolderReconcileJobFactory.makeEnqueueCommand(jobID: UUID(), sourceID: sourceID,
+            notBeforeMs: FolderReconcileTestSupport.baseTimeMs))
+    }
+    func scan() throws {
+        while let result = try coordinator.claimAndExecuteOnce(.init(owner: "source-import-ui", leaseDurationMs: 60000,
+            allowedKinds: [FolderReconcileJobFactory.kind], allowedSourceIDs: [sourceID])) {
+            guard result.snapshot.state == .completed else { throw FolderMediaImportError.changed }
+        }
+    }
+    func page() throws -> AssetPageResult {
+        try GRDBAssetCatalogQueryRepository(database: database).fetchAssetPage(.init(filter: .init(), sort: .fileNameAscending, cursor: nil, limit: 50))
     }
 }

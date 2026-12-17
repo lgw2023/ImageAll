@@ -28,12 +28,12 @@ struct RemoteHostIdentity: @unchecked Sendable {
     /// Loads a persisted identity or generates and persists a new one. Safe to call once
     /// per process; the underlying Keychain items persist across launches so the same
     /// `hostID` and certificate fingerprint survive restarts (pairing depends on this).
-    static func loadOrCreate(defaults: UserDefaults = .standard) -> RemoteHostIdentity {
+    static func loadOrCreate(defaults: UserDefaults = .standard, keychain: SecKeychain? = nil) -> RemoteHostIdentity {
         let hostID = loadOrCreateHostID(defaults: defaults)
-        if let existing = loadExistingIdentity(hostID: hostID) {
+        if let existing = loadExistingIdentity(hostID: hostID, keychain: keychain) {
             return existing
         }
-        if let created = createAndPersistIdentity(hostID: hostID) {
+        if let created = createAndPersistIdentity(hostID: hostID, keychain: keychain) {
             return created
         }
         logger.error("Remote host TLS identity unavailable; falling back to cleartext")
@@ -54,33 +54,31 @@ struct RemoteHostIdentity: @unchecked Sendable {
         return id
     }
 
+    static func existingHostID(defaults: UserDefaults = .standard) -> UUID? {
+        defaults.string(forKey: hostIDDefaultsKey).flatMap(UUID.init(uuidString:))
+    }
+
     // MARK: - Keychain lookup
 
-    private static func loadExistingIdentity(hostID: UUID) -> RemoteHostIdentity? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: keychainLabel,
-            kSecUseDataProtectionKeychain as String: true,
-            kSecReturnRef as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+    private static func loadExistingIdentity(hostID: UUID, keychain: SecKeychain?) -> RemoteHostIdentity? {
+        var query = searchScope(keychain)
+        query[kSecClass as String] = kSecClassIdentity
+        query[kSecAttrLabel as String] = keychainLabel
+        query[kSecReturnRef as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let certificate = item else {
+        guard status == errSecSuccess, let item, CFGetTypeID(item) == SecIdentityGetTypeID() else {
             if status != errSecItemNotFound {
-                logger.error("Remote host TLS certificate lookup failed: \(status, privacy: .public)")
+                logger.error("Remote host TLS identity lookup failed: \(status, privacy: .public)")
             }
             return nil
         }
-        guard CFGetTypeID(certificate) == SecCertificateGetTypeID() else { return nil }
-        let secCertificate = certificate as! SecCertificate // swiftlint:disable:this force_cast
-        guard let der = certificateDERData(secCertificate) else { return nil }
-        var identityRef: SecIdentity?
-        let identityStatus = SecIdentityCreateWithCertificate(nil, secCertificate, &identityRef)
-        guard identityStatus == errSecSuccess, let identity = identityRef else {
-            logger.error("Remote host TLS identity lookup failed: \(identityStatus, privacy: .public)")
-            return nil
-        }
+        let identity = item as! SecIdentity
+        var certificate: SecCertificate?
+        guard SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess,
+              let certificate else { return nil }
+        let der = SecCertificateCopyData(certificate) as Data
         return RemoteHostIdentity(
             hostID: hostID,
             secIdentity: identity,
@@ -91,18 +89,18 @@ struct RemoteHostIdentity: @unchecked Sendable {
 
     // MARK: - Identity creation
 
-    private static func createAndPersistIdentity(hostID: UUID) -> RemoteHostIdentity? {
+    private static func createAndPersistIdentity(hostID: UUID, keychain: SecKeychain?) -> RemoteHostIdentity? {
         do {
-            let keyAttributes: [String: Any] = [
+            var keyAttributes: [String: Any] = [
                 kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
                 kSecAttrKeySizeInBits as String: 256,
-                kSecUseDataProtectionKeychain as String: true,
                 kSecPrivateKeyAttrs as String: [
                     kSecAttrIsPermanent as String: true,
                     kSecAttrApplicationTag as String: keychainKeyTag,
                     kSecAttrLabel as String: keychainLabel,
                 ],
             ]
+            keyAttributes.merge(insertScope(keychain)) { _, value in value }
             var createError: Unmanaged<CFError>?
             guard let privateKey = SecKeyCreateRandomKey(keyAttributes as CFDictionary, &createError) else {
                 let error = createError?.takeRetainedValue()
@@ -126,31 +124,26 @@ struct RemoteHostIdentity: @unchecked Sendable {
             }
 
             // Remove any stale certificate under the same label before inserting the new one.
-            let deleteQuery: [String: Any] = [
+            var deleteQuery: [String: Any] = [
                 kSecClass as String: kSecClassCertificate,
                 kSecAttrLabel as String: keychainLabel,
-                kSecUseDataProtectionKeychain as String: true,
             ]
+            deleteQuery.merge(searchScope(keychain)) { _, value in value }
             SecItemDelete(deleteQuery as CFDictionary)
 
-            let addQuery: [String: Any] = [
+            var addQuery: [String: Any] = [
                 kSecClass as String: kSecClassCertificate,
                 kSecValueRef as String: certificate,
                 kSecAttrLabel as String: keychainLabel,
-                kSecUseDataProtectionKeychain as String: true,
             ]
+            addQuery.merge(insertScope(keychain)) { _, value in value }
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
             guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
                 logger.error("Remote host TLS certificate persist failed: \(addStatus, privacy: .public)")
                 return nil
             }
 
-            var identityRef: SecIdentity?
-            let identityStatus = SecIdentityCreateWithCertificate(nil, certificate, &identityRef)
-            guard identityStatus == errSecSuccess, let identity = identityRef else {
-                logger.error("Remote host TLS identity creation failed: \(identityStatus, privacy: .public)")
-                return nil
-            }
+            guard let identity = SecIdentityCreate(nil, certificate, privateKey) else { return nil }
 
             logger.info("Remote host TLS identity generated for host \(hostID.uuidString, privacy: .public)")
             return RemoteHostIdentity(
@@ -165,8 +158,14 @@ struct RemoteHostIdentity: @unchecked Sendable {
         }
     }
 
-    private static func certificateDERData(_ certificate: SecCertificate) -> Data? {
-        SecCertificateCopyData(certificate) as Data
+    private static func searchScope(_ keychain: SecKeychain?) -> [String: Any] {
+        if let keychain { return [kSecMatchSearchList as String: [keychain]] }
+        return [kSecUseDataProtectionKeychain as String: true]
+    }
+
+    private static func insertScope(_ keychain: SecKeychain?) -> [String: Any] {
+        if let keychain { return [kSecUseKeychain as String: keychain] }
+        return [kSecUseDataProtectionKeychain as String: true]
     }
 
     private static func sha256Hex(_ data: Data) -> String {

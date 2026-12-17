@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import XCTest
 @testable import ImageAll
@@ -51,6 +52,28 @@ final class CompositionRootTests: XCTestCase {
         XCTAssertEqual(package.concepts.map(\.conceptID), [
             "scene.environment", "scene.outdoor", "scene.water",
         ])
+    }
+
+    func testBundledSceneCapabilityRequiresOptInAndAnIntactApprovedManifest() async throws {
+        let contents = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        let url = contents.appendingPathComponent("Resources/TinyCLIPScenes")
+        let disabled = AppSceneSuggestionClient(directory: url, isEnabled: { false })
+        let unavailable = try await disabled.standardCapability()
+        XCTAssertEqual(unavailable, .unavailable)
+        let client = AppSceneSuggestionClient(directory: url, isEnabled: { true })
+        let capability = try await client.standardCapability()
+        XCTAssertEqual(capability, .available(StandardOntologyCatalog.tinyCLIPScenes.capability))
+
+        let altered = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: altered, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: altered) }
+        try Data("{}".utf8).write(to: altered.appendingPathComponent("manifest.json"))
+        do {
+            _ = try await AppSceneSuggestionClient(directory: altered, isEnabled: { true }).standardCapability()
+            XCTFail("An altered manifest must fail capability discovery")
+        } catch let error as LocalModelSuggestionClientError {
+            XCTAssertEqual(error, .identityMismatch)
+        }
     }
 
     func testProductionCompositionRootDoesNotCreateLoopbackRuntime() {
@@ -139,19 +162,30 @@ final class CompositionRootTests: XCTestCase {
         }
         XCTAssertTrue(activated)
         let tempRoot = try StartupTestSupport.makeTempRoot(testCase: self)
-        let startup = CompositionRoot().makeStartupModel(
-            modelActivationCoordinator: activation,
-            dependencies: StartupTestSupport.makeDependencies(root: tempRoot)
-        )
-
-        let ready = await waitUntil(timeoutSeconds: 5) {
-            startup.workspaceModel != nil
+        let dependencies = StartupTestSupport.makeDependencies(root: tempRoot)
+        guard case let .ready(token) = CatalogBootstrapCoordinator(dependencies: dependencies).bootstrap() else {
+            return XCTFail("Synthetic catalog bootstrap failed")
         }
-
-        XCTAssertTrue(ready)
-        XCTAssertTrue(startup.workspaceModel?.supportsPersonalModelRebuild == true)
-        XCTAssertTrue(startup.workspaceModel?.supportsSelectedAssetEmbeddingCache == true)
-        try startup.closeForTesting()
+        defer { try? token.close() }
+        let runtimes = try XCTUnwrap(CompositionRoot.WorkspaceModelRuntimes(
+            runtime: token.runtime, catalogScopeID: try token.runtime.database.catalogScopeID(),
+            activation: activation, clock: dependencies.clock
+        ))
+        let workspace = LibraryWorkspaceModel(
+            service: FakeLibraryWorkspaceService(
+                connectedSource: LibrarySourceSummary(id: UUID(), displayName: "Fixture", state: .active),
+                reconciledItems: []
+            ),
+            appPersonalModelRebuilder: runtimes.appPersonalModelRebuilder,
+            selectedAssetEmbeddingCache: runtimes.selectedAssetEmbeddingCache
+        )
+        XCTAssertTrue(workspace.supportsPersonalModelRebuild)
+        XCTAssertTrue(workspace.supportsSelectedAssetEmbeddingCache)
+        let png = try XCTUnwrap(NSBitmapImageRep(cgImage: generatedImage()).representation(using: .png, properties: [:]))
+        let embedding = try await runtimes.selectedAssetEmbeddingCache.cacheSelectedAsset(
+            assetID: UUID(), contentRevision: 1, imageData: { png }
+        )
+        XCTAssertEqual(embedding.values.count, 384)
     }
 
     func testCompositionRootProducesFoundationReadyPresentation() async throws {

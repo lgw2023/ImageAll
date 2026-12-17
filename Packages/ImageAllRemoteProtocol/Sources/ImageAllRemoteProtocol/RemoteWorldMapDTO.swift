@@ -1,5 +1,9 @@
 import Foundation
 
+public enum RemoteWorldMapMediaScope: String, Codable, Sendable, Equatable {
+    case photos, videos, all
+}
+
 public struct RemoteWorldMapBounds: Codable, Sendable, Equatable {
     public let west: Double
     public let south: Double
@@ -19,6 +23,7 @@ public struct RemoteWorldMapSelectionQuery: Codable, Sendable, Equatable {
     public let longitudeBucket: Int
     public let latitudeBucket: Int
     public let bounds: RemoteWorldMapBounds?
+    public let mediaScope: RemoteWorldMapMediaScope?
     public let maximumAssets: Int
 
     public init(
@@ -26,13 +31,15 @@ public struct RemoteWorldMapSelectionQuery: Codable, Sendable, Equatable {
         longitudeBucket: Int,
         latitudeBucket: Int,
         bounds: RemoteWorldMapBounds? = nil,
-        maximumAssets: Int = 36
+        maximumAssets: Int = 36,
+        mediaScope: RemoteWorldMapMediaScope? = nil
     ) {
         self.cellDegrees = cellDegrees
         self.longitudeBucket = longitudeBucket
         self.latitudeBucket = latitudeBucket
         self.bounds = bounds
         self.maximumAssets = maximumAssets
+        self.mediaScope = mediaScope
     }
 }
 
@@ -100,19 +107,22 @@ public struct RemoteWorldMapAsset: Codable, Sendable, Equatable, Identifiable {
     public let availability: RemoteAssetAvailability
     public let contentRevision: Int
     public let favorite: RemoteAssetFavoriteState?
+    public let mediaKind: RemoteAssetMediaKind?
 
     public init(
         id: UUID,
         fileName: String?,
         availability: RemoteAssetAvailability,
         contentRevision: Int,
-        favorite: RemoteAssetFavoriteState? = nil
+        favorite: RemoteAssetFavoriteState? = nil,
+        mediaKind: RemoteAssetMediaKind? = nil
     ) {
         self.id = id
         self.fileName = fileName
         self.availability = availability
         self.contentRevision = contentRevision
         self.favorite = favorite
+        self.mediaKind = mediaKind
     }
 }
 
@@ -151,6 +161,7 @@ public struct RemoteWorldMapLocationBackfillSnapshot: Codable, Sendable, Equatab
     public let scanProgress: RemoteJobProgress?
     public let canStart: Bool
     public let canCancel: Bool
+    public let mediaScope: RemoteWorldMapMediaScope?
 
     public var id: UUID { sourceID }
 
@@ -166,7 +177,8 @@ public struct RemoteWorldMapLocationBackfillSnapshot: Codable, Sendable, Equatab
         activeJobID: UUID? = nil,
         scanProgress: RemoteJobProgress? = nil,
         canStart: Bool,
-        canCancel: Bool
+        canCancel: Bool,
+        mediaScope: RemoteWorldMapMediaScope? = nil
     ) {
         self.sourceID = sourceID
         self.sourceKind = sourceKind
@@ -180,6 +192,7 @@ public struct RemoteWorldMapLocationBackfillSnapshot: Codable, Sendable, Equatab
         self.scanProgress = scanProgress
         self.canStart = canStart
         self.canCancel = canCancel
+        self.mediaScope = mediaScope
     }
 }
 
@@ -192,15 +205,18 @@ public struct RemoteWorldMapLocationBackfillCommandRequest: Codable, Sendable, E
     public let operationID: UUID
     public let sourceID: UUID
     public let action: RemoteWorldMapLocationBackfillAction
+    public let mediaScope: RemoteWorldMapMediaScope?
 
     public init(
         operationID: UUID,
         sourceID: UUID,
-        action: RemoteWorldMapLocationBackfillAction
+        action: RemoteWorldMapLocationBackfillAction,
+        mediaScope: RemoteWorldMapMediaScope? = nil
     ) {
         self.operationID = operationID
         self.sourceID = sourceID
         self.action = action
+        self.mediaScope = mediaScope
     }
 }
 

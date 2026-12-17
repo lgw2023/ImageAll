@@ -220,8 +220,11 @@ final class CatalogSchemaTests: XCTestCase {
         XCTAssertTrue(dump.contains("quick_check=ok"))
 
         for table in CatalogSchemaExpectations.businessTables {
-            XCTAssertTrue(dump.contains("table:\(table)"))
-            XCTAssertTrue(dump.contains("CREATE TABLE \(table)"))
+            let ddl = try database.pool.read { db in
+                try XCTUnwrap(String.fetchOne(db, sql: "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+                                              arguments: [table]))
+            }
+            XCTAssertTrue(dump.contains("table:\(table)\n\(ddl)\n"), table)
         }
 
         XCTAssertTrue(dump.contains("table:grdb_migrations"))

@@ -1,4 +1,6 @@
+@preconcurrency import AVFoundation
 import CryptoKit
+import Darwin
 import GRDB
 import ImageIO
 import UniformTypeIdentifiers
@@ -6,6 +8,883 @@ import XCTest
 @testable import ImageAll
 
 final class IdenticalDuplicateDetectionTests: XCTestCase {
+    func testStoryVideoFreezePreservesOriginalBytesAndCleansCancelledCopy() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let bytes = try Data(contentsOf: fixture) + Data(repeating: 0, count: OriginalVideoDigestService.chunkByteCount)
+        let item = try env.seedAsset(relativePath: "clip.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1000)
+        let base = env.makeCompletionService()
+        let service = FolderVideoAnalysisService(database: env.database, sourceAccess: base.sourceAccess, clock: base.clock)
+        let output = env.root.appendingPathComponent("frozen.mp4")
+        let frozen = try service.freezeStoryVideo(assetID: item.assetID, expectedRevision: 1, destination: output)
+        XCTAssertEqual(try Data(contentsOf: output), bytes)
+        XCTAssertEqual(frozen.sha256, Data(SHA256.hash(data: bytes)))
+        XCTAssertEqual(frozen.byteCount, Int64(bytes.count))
+        XCTAssertEqual(frozen.durationMs, 1000)
+        XCTAssertThrowsError(try service.freezeStoryVideo(assetID: item.assetID, expectedRevision: 1, destination: output))
+        XCTAssertEqual(try Data(contentsOf: output), bytes)
+        let cancelled = env.root.appendingPathComponent("cancelled.mp4")
+        var calls = 0
+        XCTAssertThrowsError(try service.freezeStoryVideo(assetID: item.assetID, expectedRevision: 1, destination: cancelled) {
+            calls += 1
+            if calls >= 3 { throw CancellationError() }
+        })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
+        XCTAssertThrowsError(try service.freezeStoryVideo(assetID: item.assetID, expectedRevision: 2, destination: cancelled))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
+
+        let writable = try FileHandle(forWritingTo: output)
+        try writable.write(contentsOf: Data([bytes[0] ^ 1]))
+        try writable.close()
+        XCTAssertNotEqual(try Data(contentsOf: output), bytes)
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+
+        let attribute = "com.imageall.synthetic-freeze-test"
+        let marker = Data([42])
+        XCTAssertEqual(marker.withUnsafeBytes {
+            setxattr(item.fileURL.path, attribute, $0.baseAddress, $0.count, 0, 0)
+        }, 0)
+        let withoutMetadata = env.root.appendingPathComponent("bytes-only.mp4")
+        _ = try service.freezeStoryVideo(assetID: item.assetID, expectedRevision: 1, destination: withoutMetadata)
+        XCTAssertEqual(try Data(contentsOf: withoutMetadata), bytes)
+        XCTAssertEqual(getxattr(item.fileURL.path, attribute, nil, 0, 0, 0), 1)
+        XCTAssertEqual(getxattr(withoutMetadata.path, attribute, nil, 0, 0, 0), -1)
+        XCTAssertEqual(errno, ENOATTR)
+    }
+
+    func testStoryPhotosFreezeUsesLocalOriginalAndRemovesFailedIdentityCopy() async throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let local = env.root.appendingPathComponent("photos.mp4")
+        let bytes = try Data(contentsOf: fixture) + Data(repeating: 0, count: OriginalVideoDigestService.chunkByteCount)
+        try bytes.write(to: local)
+        let id = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1000)
+        let port = SyntheticVideoAnalysisSource(url: local)
+        let base = env.makeCompletionService()
+        let service = FolderVideoAnalysisService(database: env.database, sourceAccess: base.sourceAccess,
+            clock: base.clock, photosSource: port)
+        let media: any TimeStoryMediaLoading = TimeStoryProductionMedia(images: StoryFreezeImageStub(), videos: service)
+        let destination = env.root.appendingPathComponent("story.mp4")
+        let result = try await media.freezeStoryVideo(assetID: id, expectedRevision: 1, destination: destination)
+        XCTAssertEqual(result.sha256, Data(SHA256.hash(data: bytes)))
+        XCTAssertEqual(try Data(contentsOf: destination), bytes)
+        let image = try await media.loadStoryImage(assetID: id)
+        XCTAssertEqual(image, Data([42]))
+        let failed = env.root.appendingPathComponent("failed.mp4")
+        XCTAssertThrowsError(try service.freezeStoryVideo(assetID: id, expectedRevision: 1, destination: failed) {
+            if FileManager.default.fileExists(atPath: failed.path) { port.resourceIdentity = "changed-after-copy-start" }
+        })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failed.path))
+        port.failure = PhotosLibraryError.cloudOnly
+        XCTAssertThrowsError(try service.freezeStoryVideo(assetID: id, expectedRevision: 1, destination: failed)) {
+            XCTAssertEqual($0 as? PhotosLibraryError, .cloudOnly)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failed.path))
+        XCTAssertEqual(try Data(contentsOf: local), bytes)
+    }
+
+    func testPhotosMultiFrameUsesLocalResourceIdentityAndRejectsCloudOrChangedSource() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let local = env.sourceRoot.appendingPathComponent("photos-resource.mp4")
+        try Data(contentsOf: fixture).write(to: local)
+        let id = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        let port = SyntheticVideoAnalysisSource(url: local)
+        let base = env.makeCompletionService()
+        let service = FolderVideoAnalysisService(database: env.database, sourceAccess: base.sourceAccess,
+            clock: base.clock, photosSource: port)
+        let cold = try service.analyzeWithFeatures(assetID: id, expectedRevision: 1)
+        XCTAssertEqual(cold.sampling.frames.count, 3)
+        let warm = try service.analyzeWithFeatures(assetID: id, expectedRevision: 1)
+        XCTAssertTrue(warm.reusedFeatures)
+        XCTAssertEqual(warm.sampling.attemptedFrameCount, 0)
+        port.resourceIdentity = "changed-resource"
+        let changed = try service.analyzeWithFeatures(assetID: id, expectedRevision: 1)
+        XCTAssertFalse(changed.reusedFeatures)
+        XCTAssertEqual(changed.sampling.attemptedFrameCount, 3)
+        port.failure = PhotosLibraryError.cloudOnly
+        XCTAssertThrowsError(try service.analyzeWithFeatures(assetID: id)) {
+            XCTAssertEqual($0 as? PhotosLibraryError, .cloudOnly)
+        }
+        port.failure = nil
+        XCTAssertThrowsError(try service.analyze(assetID: id, forceRebuild: true, onFrame: { _ in
+            port.resourceIdentity = "changed-during-analysis"
+        }))
+        XCTAssertThrowsError(try service.analyzeWithFeatures(assetID: id, checkCancellation: { throw CancellationError() })) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        let recovered = try service.analyzeWithFeatures(assetID: id)
+        XCTAssertFalse(recovered.reusedFeatures)
+        XCTAssertEqual(recovered.sampling.attemptedFrameCount, 3)
+        let loader = VideoMultiFrameFeatureLoader(analysis: service, cachesDirectory: env.root.appendingPathComponent("features"))
+        XCTAssertEqual(try loader.loadOrGenerateSync(assetID: id).identity.preprocessingRevision, 2)
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = 2 WHERE id = ?", arguments: [id.uuidString.lowercased()])
+        }
+        XCTAssertThrowsError(try service.analyzeWithFeatures(assetID: id, expectedRevision: 1))
+        XCTAssertEqual(try service.analyzeWithFeatures(assetID: id, expectedRevision: 2).sampling.attemptedFrameCount, 3)
+    }
+
+    func testContentCandidatesUseAnalyzedDurationScopeAndNeverCreateExactGroups() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let bytes = try Data(contentsOf: fixture)
+        let baseItem = try env.seedAsset(relativePath: "base.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        let copy = try env.seedAsset(relativePath: "candidate.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        let missing = try env.seedAsset(relativePath: "missing.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        let unseen = try env.seedAsset(relativePath: "unseen.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        let base = env.makeCompletionService()
+        let service = FolderVideoAnalysisService(database: env.database, sourceAccess: base.sourceAccess, clock: base.clock)
+        for id in [baseItem.assetID, copy.assetID, missing.assetID] { _ = try service.analyzeWithFeatures(assetID: id) }
+        try FileManager.default.removeItem(at: env.sourceRoot.appendingPathComponent("missing.mp4"))
+        let result = try service.contentCandidates(assetID: baseItem.assetID, expectedRevision: 1)
+        XCTAssertEqual(result.items.map(\.id), [copy.assetID])
+        XCTAssertEqual(result.skippedCount, 1)
+        XCTAssertEqual(result.items.first?.score ?? 0, 1, accuracy: 0.0001)
+        XCTAssertFalse(result.items.contains(where: { $0.id == unseen.assetID }))
+        let clusters = try IdenticalDuplicateClusterService(database: env.database)
+            .clusterIdenticalDuplicates(assetIDs: [baseItem.assetID, copy.assetID], mediaKind: .video)
+        XCTAssertTrue(clusters.isEmpty, "Content evidence must not become byte-identical authority")
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET duration_ms = 9000 WHERE id = ?",
+                arguments: [copy.assetID.uuidString.lowercased()])
+        }
+        XCTAssertTrue(try service.contentCandidates(assetID: baseItem.assetID, expectedRevision: 1).items.isEmpty)
+        XCTAssertThrowsError(try service.contentCandidates(assetID: baseItem.assetID, expectedRevision: 1,
+            checkCancellation: { throw CancellationError() }))
+    }
+
+    func testRealVideoFeaturesTrainPredictAndResolveFrozenReviewEvidence() async throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let positiveURL = env.root.appendingPathComponent("positive.mov")
+        let negativeURL = env.root.appendingPathComponent("negative.mov")
+        try await Self.writeVideoControl(positiveURL, variant: 3)
+        try await Self.writeVideoControl(negativeURL, variant: 2)
+        let positive = try Data(contentsOf: positiveURL)
+        let negative = try Data(contentsOf: negativeURL)
+        var assets: [UUID] = []
+        for index in 0..<5 {
+            assets.append(try env.seedAsset(relativePath: "training-\(index).mov",
+                contents: index == 2 || index == 3 ? negative : positive,
+                mediaType: "com.apple.quicktime-movie", mediaKind: .video, durationMs: 4000).assetID)
+        }
+        let tagID = UUID()
+        try await env.database.pool.write { db in
+            try db.execute(sql: "INSERT INTO tag (id, name, normalized_name, state, created_at_ms, updated_at_ms) VALUES (?, 'Circle', 'circle', 'active', 1, 1)",
+                arguments: [tagID.uuidString.lowercased()])
+        }
+        let tags = GRDBTagCatalogRepository(database: env.database)
+        _ = try tags.batchAccept(tagID: tagID, assetIDs: Array(assets[0...1]), timestampMs: 2)
+        _ = try tags.batchReject(tagID: tagID, assetIDs: Array(assets[2...3]), timestampMs: 2)
+        let base = env.makeCompletionService()
+        let analysis = FolderVideoAnalysisService(database: env.database, sourceAccess: base.sourceAccess, clock: base.clock)
+        let loader = VideoMultiFrameFeatureLoader(analysis: analysis, cachesDirectory: env.root.appendingPathComponent("features"))
+        let service = PersonalizedSuggestionService(database: env.database, featureLoader: loader)
+        let result = try await service.generateSuggestions(tagID: tagID, candidateAssetIDs: [assets[4]],
+            mediaKind: .video, representation: .videoMultiFrame)
+        XCTAssertEqual(result.predictedCandidateCount, 1)
+        let reader = VideoPredictionEvidenceReader(database: env.database)
+        let snapshot = try XCTUnwrap(reader.read(assetID: assets[4], revision: 1, tagID: tagID))
+        XCTAssertEqual(snapshot.frames.count, 5)
+        XCTAssertTrue(snapshot.frames.allSatisfy { $0.jpegBytes != nil })
+        let actual = try analysis.analyzeWithFeatures(assetID: assets[4], expectedRevision: 1)
+        XCTAssertTrue(actual.reusedFeatures)
+        XCTAssertEqual(actual.sampling.attemptedFrameCount, 0)
+        XCTAssertEqual(snapshot.frames.map(\.actualTimeMs), actual.sampling.frames.map(\.actualTimeMs))
+        XCTAssertEqual(snapshot.frames.compactMap(\.jpegBytes), actual.sampling.frames.map(\.jpegBytes))
+        let counts = try await env.database.pool.read { db in
+            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tag_model_sample WHERE preprocessing_revision = 2"),
+             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tag_model WHERE media_kind = 'image'"))
+        }
+        XCTAssertEqual(counts.0, 4)
+        XCTAssertEqual(counts.1, 0)
+        // Re-run through the production enqueue/worker boundary with cold frame caches.
+        try await env.database.pool.write { db in
+            try db.execute(sql: "DELETE FROM video_analysis_frame")
+            try db.execute(sql: "DELETE FROM video_analysis_feature")
+        }
+        let now = FolderReconcileTestSupport.baseTimeMs + 100_000
+        let queue = JobTestSupport.makeQueue(database: env.database, nowMs: now, retryDelayMs: 0)
+        let handler = FullLibrarySuggestionsHandler(dependencies: .init(database: env.database, queue: queue,
+            featureLoader: loader, clock: FixedJobClock(nowMs: now), multiFrameFeatureLoader: loader))
+        let coordinator = JobExecutionCoordinator(queue: queue,
+            registry: MultiJobHandlerRegistry(handlers: [handler]),
+            leaseContextProvider: GRDBJobLeaseContextProvider(queue: queue))
+        let review = PersonalizationReviewService(database: env.database, queue: queue,
+            executionCoordinator: coordinator, tags: tags, clock: FixedJobClock(nowMs: now))
+        let jobID = try review.enqueueFullLibrarySuggestions(mediaKind: .video, tagID: tagID,
+            mode: .generate, sourceIDs: [env.sourceID], representation: .videoMultiFrame)
+        let payload = try FullLibrarySuggestionsCodec.decodePayload(queue.fetchJob(id: jobID).payload)
+        XCTAssertEqual(payload.representation, .videoMultiFrame)
+        XCTAssertEqual(payload.frozenPositiveSamples.count, 2)
+        XCTAssertEqual(payload.frozenNegativeSamples.count, 2)
+        _ = try coordinator.claimAndExecuteOnce(.init(owner: "synthetic-video-worker", leaseDurationMs: 60_000,
+            allowedKinds: [FullLibrarySuggestionsJobFactory.kind]))
+        XCTAssertEqual(try queue.fetchJob(id: jobID).state, .completed)
+        let queued = try XCTUnwrap(reader.read(assetID: assets[4], revision: 1, tagID: tagID))
+        XCTAssertGreaterThan(queued.modelRevision, snapshot.modelRevision)
+        XCTAssertEqual(queued.frames.count, 5)
+        XCTAssertTrue(queued.frames.allSatisfy { $0.jpegBytes != nil })
+        let page = try review.fetchReviewQueue(mediaKind: .video, tagID: tagID,
+            sourceIDs: [env.sourceID], cursor: nil, limit: 10)
+        XCTAssertEqual(page.items.map(\.assetID), [assets[4]])
+        XCTAssertNotNil(try GRDBTrainingRunRepository(database: env.database).fetch(jobID: jobID))
+        if let evidencePath = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_REVIEW_EVIDENCE"] {
+            try await LibraryVideoViewingTests.verifyInteractiveFrozenReviewEvidence(
+                database: env.database, analysis: analysis, review: review, assetID: assets[4], tagID: tagID,
+                sourceURL: env.sourceRoot.appendingPathComponent("training-4.mov"), evidencePath: evidencePath)
+        }
+        _ = try tags.batchAccept(tagID: tagID, assetIDs: [assets[4]], timestampMs: 3)
+        XCTAssertNil(try reader.read(assetID: assets[4], revision: 1, tagID: tagID))
+    }
+
+    func testVideoFeatureEvidencePersistsAndRebuildsDamagedOrStaleResults() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let item = try env.seedAsset(relativePath: "features.mp4", contents: Data(contentsOf: fixture),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        let base = env.makeCompletionService()
+        let service = FolderVideoAnalysisService(database: env.database, sourceAccess: base.sourceAccess, clock: base.clock)
+        let cold = try service.analyzeWithFeatures(assetID: item.assetID)
+        XCTAssertFalse(cold.reusedFeatures)
+        let loader = VideoMultiFrameFeatureLoader(analysis: service,
+            cachesDirectory: env.root.appendingPathComponent("feature-cache", isDirectory: true))
+        let payload = try loader.loadOrGenerateSync(assetID: item.assetID)
+        XCTAssertEqual(payload.identity.preprocessingRevision, 2)
+        XCTAssertEqual(payload.elementCount, cold.features.aggregate.count)
+        let evidence = try XCTUnwrap(payload.videoEvidence)
+        XCTAssertEqual(evidence.vectorSHA256, payload.vectorSHA256)
+        XCTAssertEqual(evidence.frames.map(\.actualTimeMs), cold.sampling.frames.map(\.actualTimeMs))
+        XCTAssertEqual(evidence.frames.map(\.jpegSHA256), cold.sampling.frames.map { Data(SHA256.hash(data: $0.jpegBytes)) })
+        XCTAssertEqual(try PersonalizedSuggestionScoringCore.decode(payload), cold.features.aggregate)
+        XCTAssertNotNil(try GRDBPersonalizationRepository(database: env.database).featureRegistration(identity: payload.identity))
+        let reopened = try CatalogDatabase.open(at: env.root.appendingPathComponent("catalog.sqlite"))
+        let restarted = FolderVideoAnalysisService(database: reopened, sourceAccess: base.sourceAccess, clock: base.clock)
+        let warm = try restarted.analyzeWithFeatures(assetID: item.assetID)
+        XCTAssertTrue(warm.reusedFeatures)
+        XCTAssertEqual(warm.sampling.attemptedFrameCount, 0)
+        XCTAssertEqual(warm.features.aggregate, cold.features.aggregate)
+        XCTAssertEqual(warm.features.frames.map(\.timeMs), cold.features.frames.map(\.timeMs))
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE video_analysis_feature SET payload = ?", arguments: [Data("broken".utf8)])
+        }
+        let repaired = try service.analyzeWithFeatures(assetID: item.assetID)
+        XCTAssertFalse(repaired.reusedFeatures)
+        XCTAssertEqual(repaired.sampling.attemptedFrameCount, 0)
+        let forced = try service.analyzeWithFeatures(assetID: item.assetID, forceRebuild: true)
+        XCTAssertFalse(forced.reusedFeatures)
+        XCTAssertEqual(forced.sampling.attemptedFrameCount, 3)
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?",
+                arguments: [item.assetID.uuidString.lowercased()])
+        }
+        let revised = try service.analyzeWithFeatures(assetID: item.assetID)
+        XCTAssertFalse(revised.reusedFeatures)
+        XCTAssertEqual(revised.sampling.attemptedFrameCount, 3)
+        XCTAssertThrowsError(try service.analyzeWithFeatures(assetID: item.assetID, expectedRevision: 1))
+    }
+
+    func testLateTargetAndSharedCoverVideoControlsWithRealVision() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("VideoControls-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let late = root.appendingPathComponent("late-circle.mov")
+        let different = root.appendingPathComponent("same-cover-squares.mov")
+        let target = root.appendingPathComponent("target-circle.mov")
+        try await Self.writeVideoControl(late, variant: 1)
+        try await Self.writeVideoControl(different, variant: 2)
+        try await Self.writeVideoControl(target, variant: 3)
+        let sampler = AVFoundationVideoAnalysisSampler()
+        let sampling = try sampler.sample(sourceFileDescriptorURL: late, mediaType: "com.apple.quicktime-movie", durationMs: 4_000)
+        let otherSampling = try sampler.sample(sourceFileDescriptorURL: different, mediaType: "com.apple.quicktime-movie", durationMs: 4_000)
+        let targetSampling = try sampler.sample(sourceFileDescriptorURL: target, mediaType: "com.apple.quicktime-movie", durationMs: 4_000)
+        let features = try VideoMultiFrameFeatureSet.generate(sampling)
+        let other = try VideoMultiFrameFeatureSet.generate(otherSampling)
+        let reference = try VideoMultiFrameFeatureSet.generate(targetSampling)
+        let evidence = try features.contentMatch(to: reference)
+        let coverScore = zip(features.frames[0].values, other.frames[0].values).reduce(Float(0)) { $0 + $1.0 * $1.1 }
+        let candidateScore = try features.contentMatch(to: other).score
+        let poster = try AVFoundationDerivedVideoPosterGenerator().makePosterBytes(
+            sourceFileDescriptorURL: late, mediaType: "com.apple.quicktime-movie", durationMs: 4_000, maximumPixelSize: 512)
+        // Use the same Vision generator directly for the existing single-poster input.
+        let posterFeature = try VideoMultiFrameFeatureSet.singleImageUnitFeature(poster)
+        let posterTargetScore = zip(posterFeature, reference.frames[0].values).reduce(Float(0)) { $0 + $1.0 * $1.1 }
+        let hit = try XCTUnwrap(features.frames.first(where: { $0.timeMs == evidence.leftTimeMs }))
+        let hitScore = zip(hit.values, reference.frames[0].values).reduce(Float(0)) { $0 + $1.0 * $1.1 }
+        XCTAssertEqual(sampling.frames.count, 5)
+        XCTAssertGreaterThanOrEqual(evidence.leftTimeMs, 2_000)
+        XCTAssertGreaterThan(hitScore, posterTargetScore + 0.05)
+        XCTAssertGreaterThan(coverScore, 0.98)
+        XCTAssertLessThan(candidateScore, coverScore - 0.05)
+        let report: [String: Any] = ["fixtureOnly": true, "posterTargetCosine": posterTargetScore,
+            "bestFrameTargetCosine": hitScore, "evidenceTimeMs": evidence.leftTimeMs,
+            "sharedCoverCosine": coverScore, "multiFrameCoverageCosine": candidateScore,
+            "decodedFrames": sampling.attemptedFrameCount, "jpegBytes": sampling.encodedByteCount,
+            "samplingSeconds": sampling.elapsedSeconds, "actualTimesMs": sampling.frames.map(\.actualTimeMs),
+            "representation": features.representationIdentity]
+        let json = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        print("VIDEO_CONTENT_CONTROL \(String(decoding: json, as: UTF8.self))")
+        if let evidenceRoot = ProcessInfo.processInfo.environment["IMAGEALL_VIDEO_EVIDENCE_DIR"] {
+            let output = URL(fileURLWithPath: evidenceRoot)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try json.write(to: output.appendingPathComponent("content-control-measurements.json"))
+            for url in [late, different, target] {
+                try Data(contentsOf: url).write(to: output.appendingPathComponent(url.lastPathComponent))
+            }
+            for frame in sampling.frames {
+                try frame.jpegBytes.write(to: output.appendingPathComponent("late-circle-\(frame.actualTimeMs)ms.jpg"))
+            }
+        }
+    }
+
+    private static func writeVideoControl(_ url: URL, variant: Int) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 256, AVVideoHeightKey: 192])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
+            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 256, kCVPixelBufferHeightKey as String: 192])
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error! }
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<40 {
+            try Task.checkCancellation()
+            let deadline = ProcessInfo.processInfo.systemUptime + 10
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing, ProcessInfo.processInfo.systemUptime < deadline else {
+                    writer.cancelWriting(); throw FeaturePrintError.generationFailed
+                }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            var buffer: CVPixelBuffer?
+            guard CVPixelBufferCreate(nil, 256, 192, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess,
+                  let buffer else { throw FeaturePrintError.generationFailed }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            let pixels = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            let kind = variant == 3 ? 1 : (frame < 20 ? 0 : variant)
+            for y in 0..<192 { for x in 0..<256 {
+                let offset = y * stride + x * 4
+                var red = 230, green = 230, blue = 230
+                if kind == 0 {
+                    let shade = (x / 16) % 2 == 0 ? 40 : 200
+                    red = shade; green = shade; blue = shade
+                } else if kind == 1, (x - 128) * (x - 128) + (y - 96) * (y - 96) < 65 * 65 {
+                    red = 235; green = 25; blue = 30
+                } else if kind == 2, (x / 32 + y / 32) % 2 == 0 {
+                    red = 20; green = 40; blue = 230
+                }
+                pixels[offset] = UInt8(blue); pixels[offset + 1] = UInt8(green)
+                pixels[offset + 2] = UInt8(red); pixels[offset + 3] = 255
+            }}
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            guard adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(frame), timescale: 10)) else {
+                throw writer.error ?? FeaturePrintError.generationFailed
+            }
+        }
+        writer.endSession(atSourceTime: CMTime(value: 4, timescale: 1))
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? FeaturePrintError.generationFailed }
+    }
+
+    func testVideoMultiFrameFeaturesUseVisionAndRejectPosterModelIdentity() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let sample = try AVFoundationVideoAnalysisSampler().sample(sourceFileDescriptorURL: fixture,
+            mediaType: "public.mpeg-4", durationMs: 1_000)
+        let features = try VideoMultiFrameFeatureSet.generate(sample)
+        XCTAssertEqual(features.frames.map(\.timeMs), sample.frames.map(\.actualTimeMs))
+        XCTAssertFalse(features.aggregate.isEmpty)
+        XCTAssertEqual(try features.modelInput(expectedRepresentation: VideoMultiFrameFeatureSet.identity), features.aggregate)
+        XCTAssertThrowsError(try features.modelInput(expectedRepresentation: "videoPoster.v1"))
+        XCTAssertEqual(try features.contentMatch(to: features).score, 1, accuracy: 0.0001)
+        XCTAssertThrowsError(try VideoMultiFrameFeatureSet.generate(sample, checkCancellation: { throw CancellationError() }))
+        // A common cover alone must not imply coverage of the remaining video.
+        let left = VideoMultiFrameFeatureSet(representationIdentity: VideoMultiFrameFeatureSet.identity,
+            frames: [.init(timeMs: 0, values: [1, 0, 0]), .init(timeMs: 500, values: [0, 1, 0])], aggregate: [0.7, 0.7, 0])
+        let right = VideoMultiFrameFeatureSet(representationIdentity: VideoMultiFrameFeatureSet.identity,
+            frames: [.init(timeMs: 0, values: [1, 0, 0]), .init(timeMs: 500, values: [0, 0, 1])], aggregate: [0.7, 0, 0.7])
+        XCTAssertEqual(try left.contentMatch(to: right).score, 0.5, accuracy: 0.0001)
+        print("VIDEO_VISION_FEATURES frames=\(features.frames.count) dimension=\(features.aggregate.count) identity=\(features.representationIdentity)")
+    }
+
+    func testFolderMultiframeCheckpointsResumeAndRejectRevisionOrSourceChanges() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let bytes = try Data(contentsOf: fixture)
+        let item = try env.seedAsset(relativePath: "analysis.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        let base = env.makeCompletionService()
+        let service = FolderVideoAnalysisService(database: env.database, sourceAccess: base.sourceAccess, clock: base.clock)
+        XCTAssertThrowsError(try service.analyze(assetID: item.assetID, onFrame: { _ in throw CancellationError() })) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        let resumed = try service.analyze(assetID: item.assetID)
+        XCTAssertEqual(resumed.reusedFrameCount, 1)
+        XCTAssertEqual(resumed.attemptedFrameCount, 2)
+        XCTAssertEqual(resumed.frames.count, 3)
+        let warm = try service.analyze(assetID: item.assetID)
+        XCTAssertEqual(warm.reusedFrameCount, 3)
+        XCTAssertEqual(warm.attemptedFrameCount, 0)
+        let second = try env.seedAsset(relativePath: "second.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 1_000)
+        _ = try service.analyze(assetID: second.assetID)
+        XCTAssertThrowsError(try service.analyze(assetID: item.assetID, forceRebuild: true,
+            checkCancellation: { throw CancellationError() }))
+        XCTAssertEqual(try service.analyze(assetID: item.assetID).reusedFrameCount, 3)
+        let forced = try service.analyze(assetID: item.assetID, forceRebuild: true)
+        XCTAssertEqual(forced.reusedFrameCount, 0)
+        XCTAssertEqual(forced.attemptedFrameCount, 3)
+        XCTAssertEqual(try service.analyze(assetID: second.assetID).reusedFrameCount, 3)
+        let cache = VideoAnalysisFrameCache(database: env.database, clock: base.clock)
+        let key = VideoAnalysisFrameCache.Key(assetID: item.assetID, contentRevision: 1,
+            policy: "future-policy", sourceIdentity: "unrelated-source")
+        XCTAssertTrue(try cache.frames(key: key).isEmpty)
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?",
+                arguments: [item.assetID.uuidString.lowercased()])
+        }
+        let rebuilt = try service.analyze(assetID: item.assetID)
+        XCTAssertEqual(rebuilt.reusedFrameCount, 0)
+        XCTAssertEqual(rebuilt.attemptedFrameCount, 3)
+        try env.database.pool.write { db in
+            try db.execute(sql: "DELETE FROM video_analysis_frame")
+        }
+        XCTAssertThrowsError(try service.analyze(assetID: item.assetID, onFrame: { _ in
+            try (bytes + Data([0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65]))
+                .write(to: env.sourceRoot.appendingPathComponent("analysis.mp4"))
+        }))
+        XCTAssertThrowsError(try service.analyze(assetID: item.assetID))
+        print("VIDEO_FRAME_CACHE resumeDecoded=\(resumed.attemptedFrameCount) resumeReused=\(resumed.reusedFrameCount) warmDecoded=\(warm.attemptedFrameCount) revisionDecoded=\(rebuilt.attemptedFrameCount)")
+    }
+
+    func testBoundedVideoAnalysisSamplesRealFramesAndCancelsWithoutResult() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let sampler = AVFoundationVideoAnalysisSampler()
+        let result = try sampler.sample(sourceFileDescriptorURL: fixture,
+            mediaType: "public.mpeg-4", durationMs: 1_000)
+        XCTAssertEqual(result.policyIdentity, "videoFrames.uniform5.512.jpeg80.v1")
+        XCTAssertGreaterThanOrEqual(result.frames.count, 3)
+        XCTAssertLessThanOrEqual(result.attemptedFrameCount, 5)
+        XCTAssertEqual(Set(result.frames.map(\.actualTimeMs)).count, result.frames.count)
+        XCTAssertLessThanOrEqual(result.encodedByteCount, VideoAnalysisSamplingPolicy.maximumEncodedBytes)
+        for frame in result.frames {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(frame.jpegBytes as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertLessThanOrEqual(max(image.width, image.height), 512)
+            XCTAssertLessThanOrEqual(abs(frame.requestedTimeMs - frame.actualTimeMs), 100)
+        }
+        print("VIDEO_MULTIFRAME_MEASUREMENT frames=\(result.frames.count) attempts=\(result.attemptedFrameCount) bytes=\(result.encodedByteCount) seconds=\(result.elapsedSeconds) actualMs=\(result.frames.map(\.actualTimeMs))")
+        var checks = 0
+        XCTAssertThrowsError(try sampler.sample(sourceFileDescriptorURL: fixture,
+            mediaType: "public.mpeg-4", durationMs: 1_000, checkCancellation: {
+                checks += 1
+                if checks == 4 { throw CancellationError() }
+            })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(checks, 4)
+        XCTAssertEqual(VideoAnalysisSamplingPolicy.timestamps(durationMs: 100), [0])
+        XCTAssertEqual(VideoAnalysisSamplingPolicy.timestamps(durationMs: 0), [])
+        XCTAssertEqual(VideoAnalysisSamplingPolicy.timestamps(durationMs: 10_000), [500, 2_500, 5_000, 7_500, 9_500])
+    }
+
+    func testPlayableVideoContainerRewriteIsNotByteIdentical() async throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let bytes = try Data(contentsOf: fixture)
+        // A valid ISO BMFF top-level empty 'free' box changes the container only.
+        let rewrittenBytes = bytes + Data([0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65])
+        let original = try env.seedAsset(relativePath: "original.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: nil)
+        let copy = try env.seedAsset(relativePath: "copy.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: nil)
+        let rewritten = try env.seedAsset(relativePath: "rewritten.mp4", contents: rewrittenBytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: nil)
+        let base = env.makeCompletionService()
+        let service = OriginalVideoDigestService(database: env.database, sourceAccess: base.sourceAccess, clock: base.clock)
+        let ids = [original.assetID, copy.assetID, rewritten.assetID]
+        for id in ids { _ = try service.completeFolderVideo(assetID: id) }
+        let clusters = try IdenticalDuplicateClusterService(database: env.database)
+            .clusterIdenticalDuplicates(assetIDs: ids, mediaKind: .video)
+        XCTAssertEqual(clusters.count, 1)
+        XCTAssertEqual(Set(clusters.first?.memberAssetIDs ?? []), Set([original.assetID, copy.assetID]))
+        let first = AVURLAsset(url: env.sourceRoot.appendingPathComponent("original.mp4"))
+        let changed = AVURLAsset(url: env.sourceRoot.appendingPathComponent("rewritten.mp4"))
+        let firstDuration = try await first.load(.duration)
+        let changedDuration = try await changed.load(.duration)
+        XCTAssertGreaterThan(firstDuration.seconds, 0)
+        XCTAssertEqual(firstDuration.seconds, changedDuration.seconds, accuracy: 0.001)
+        let firstFrame = try await AVAssetImageGenerator(asset: first).image(at: .zero)
+        let changedFrame = try await AVAssetImageGenerator(asset: changed).image(at: .zero)
+        XCTAssertEqual(firstFrame.image.width, changedFrame.image.width)
+        XCTAssertEqual(firstFrame.image.height, changedFrame.image.height)
+        let firstPixels = try XCTUnwrap(firstFrame.image.dataProvider?.data) as Data
+        let changedPixels = try XCTUnwrap(changedFrame.image.dataProvider?.data) as Data
+        XCTAssertEqual(Data(SHA256.hash(data: firstPixels)), Data(SHA256.hash(data: changedPixels)))
+        XCTAssertNotEqual(Data(SHA256.hash(data: bytes)), Data(SHA256.hash(data: rewrittenBytes)))
+    }
+
+    func testPhotoKitOriginalVideoJobGroupsResourcesAndExplainsCloudAndEditedResults() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 23, count: 700_001)
+        let folder = try env.seedAsset(relativePath: "copy.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: nil)
+        let photos = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video)
+        let edited = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video)
+        let cloud = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video)
+        let reader = SyntheticPhotosVideoDigestReader(bytes: bytes)
+        reader.cloudIDs = ["LOCAL-\(cloud.uuidString.lowercased())"]
+        reader.editedIDs = ["LOCAL-\(edited.uuidString.lowercased())"]
+        let base = env.makeCompletionService(videoPosterGenerator: SimilarityVideoPosterStub())
+        let completion = FingerprintCompletionService(database: env.database, sourceAccess: base.sourceAccess,
+            photosVideoOriginals: reader, clock: base.clock, videoPosterGenerator: SimilarityVideoPosterStub())
+        let features = DictionarySlimmingFeatureLoader(vectors: [:])
+        let embeddings = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let queue = JobTestSupport.makeQueue(database: env.database)
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: completion,
+            featureLoader: features, embeddingLoader: embeddings)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database, queue: queue,
+            fingerprintCompletion: completion, featureLoader: features, embeddingLoader: embeddings,
+            scanner: scanner, clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        let job = try analysis.enqueue(mode: .catalog, assetIDs: [folder.assetID, photos, edited, cloud],
+            seedAssetIDs: [], mediaKind: .video)
+        try analysis.runPending()
+        let finished = try analysis.snapshot(jobID: job.jobID)
+        XCTAssertEqual(finished.state, .completed)
+        let exact = try XCTUnwrap(finished.result?.clusters.first { $0.kind == .byteIdentical })
+        XCTAssertEqual(Set(exact.memberAssetIDs), Set([folder.assetID, photos, edited]))
+        let summary = try XCTUnwrap(finished.result?.photosOriginalVideoSummary)
+        XCTAssertEqual(summary.cloudOnlyCount, 1)
+        XCTAssertEqual(summary.adjustedOriginalCount, 1)
+        XCTAssertTrue(summary.caption?.contains("未下载") == true)
+        XCTAssertTrue(summary.caption?.contains("编辑结果") == true)
+        XCTAssertEqual(reader.calls, 3, "Poster completion retries must not reread entire Photos resources")
+        XCTAssertEqual(LibrarySlimmingClusterPresentation(exact, mediaKind: .video).kindTitle, "视频原件相同")
+        let rows = try env.database.pool.read { db in
+            try Row.fetchAll(db, sql: "SELECT status, sha256 FROM asset_photos_original_video_digest")
+        }
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertEqual(rows.filter { ($0["status"] as String) == "verified" }.count, 2)
+        XCTAssertNil(rows.first { ($0["status"] as String) == "cloudOnly" }?["sha256"] as Data?)
+        let progress = LibrarySlimmingScanProgress(phase: .preparingFingerprints, completed: 0, total: 1,
+            completedBytes: 256 * 1024, totalBytes: 0)
+        XCTAssertTrue(progress.caption.contains("已读取"))
+    }
+
+    func testPhotoKitOriginalVideoCancellationRevisionAndCloudRefreshDiscardOldProof() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let asset = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video)
+        let reader = SyntheticPhotosVideoDigestReader(bytes: Data(repeating: 13, count: 500_000))
+        let service = PhotosOriginalVideoDigestService(database: env.database, reader: reader,
+            clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        func evidenceCount() throws -> Int {
+            try env.database.pool.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_photos_original_video_digest WHERE status = 'verified'") ?? 0
+            }
+        }
+        try service.complete(assetID: asset)
+        XCTAssertEqual(try evidenceCount(), 1)
+        var checks = 0
+        XCTAssertThrowsError(try service.complete(assetID: asset, checkCancellation: {
+            checks += 1
+            if checks > 2 { throw CancellationError() }
+        })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try evidenceCount(), 0)
+        try service.complete(assetID: asset)
+        reader.cloudIDs = ["LOCAL-\(asset.uuidString.lowercased())"]
+        try service.complete(assetID: asset)
+        XCTAssertEqual(try evidenceCount(), 0)
+        XCTAssertEqual(try PhotosOriginalVideoDigestService.summary(database: env.database, assetIDs: [asset]).cloudOnlyCount, 1)
+        reader.cloudIDs = []
+        reader.onCompletedRead = {
+            try env.database.pool.write { db in
+                try db.execute(sql: "UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?",
+                    arguments: [asset.uuidString.lowercased()])
+            }
+        }
+        try service.complete(assetID: asset)
+        XCTAssertEqual(try evidenceCount(), 0)
+    }
+
+    func testLegacyExplicitVideoMethodDoesNotReadPhotoKitOriginals() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let asset = try env.seedPhotosAsset(mediaType: "public.mpeg-4", mediaKind: .video)
+        let base = env.makeCompletionService()
+        let reader = SyntheticPhotosVideoDigestReader(bytes: Data([1, 2, 3]))
+        let completion = FingerprintCompletionService(database: env.database, sourceAccess: base.sourceAccess,
+            photosVideoOriginals: reader, clock: base.clock)
+        _ = try? completion.completeExplicitAnalysisAsset(assetID: asset,
+            checkCancellation: {}, onByteProgress: { _, _ in })
+        XCTAssertEqual(reader.calls, 0)
+        let legacy = Data(#"{"mode":"catalog","mediaKind":"video","originalVideoDigestPolicy":"folder-original-sha256-v1"}"#.utf8)
+        XCTAssertEqual(try LibrarySlimmingAnalysisJobFactory.decodePayload(legacy).originalVideoDigestPolicy,
+            OriginalVideoDigestService.policy)
+    }
+
+    func testExplicitVideoAnalysisJobPausesInsideOriginalReadThenResumesToExactResult() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 1, count: OriginalVideoDigestService.chunkByteCount * 3)
+        let a = try env.seedAsset(relativePath: "a.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: nil)
+        let b = try env.seedAsset(relativePath: "b.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: nil)
+        let base = env.makeCompletionService(videoPosterGenerator: SimilarityVideoPosterStub())
+        let completion = ExplicitVideoAnalysisTestCompletion(base: base)
+        let features = DictionarySlimmingFeatureLoader(vectors: [:])
+        let embeddings = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let queue = JobTestSupport.makeQueue(database: env.database)
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: base,
+            featureLoader: features, embeddingLoader: embeddings)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database, queue: queue,
+            fingerprintCompletion: completion, featureLoader: features, embeddingLoader: embeddings,
+            scanner: scanner, clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        let job = try analysis.enqueue(mode: .catalog, assetIDs: [a.assetID, b.assetID], seedAssetIDs: [], mediaKind: .video)
+        var requested = false
+        completion.onChunk = { done, _ in
+            guard done > 0, !requested else { return }
+            requested = true
+            let running = try analysis.snapshot(jobID: job.jobID)
+            XCTAssertNotNil(running.scanProgress?.totalBytes)
+            _ = try analysis.pause(jobID: job.jobID)
+        }
+        try analysis.runPending()
+        let paused = try analysis.snapshot(jobID: job.jobID)
+        XCTAssertTrue(requested)
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertNil(paused.result)
+        XCTAssertEqual(try env.database.pool.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_original_content_digest") }, 0)
+        completion.onChunk = nil
+        _ = try analysis.resume(jobID: job.jobID)
+        try analysis.runPending()
+        let finished = try analysis.snapshot(jobID: job.jobID)
+        XCTAssertEqual(finished.state, .completed)
+        XCTAssertEqual(finished.result?.clusters.map(\.kind), [.byteIdentical])
+        XCTAssertEqual(Set(finished.result?.clusters.first?.memberAssetIDs ?? []), Set([a.assetID, b.assetID]))
+        XCTAssertEqual(try env.database.pool.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_original_content_digest") }, 2)
+        let digestService = OriginalVideoDigestService(database: env.database, sourceAccess: base.sourceAccess, clock: base.clock)
+        XCTAssertTrue(try digestService.completeFolderVideo(assetID: a.assetID).reused)
+    }
+
+    func testExplicitVideoAnalysisCancellationPublishesNeitherDigestNorResult() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let asset = try env.seedAsset(relativePath: "cancel.mp4",
+            contents: Data(repeating: 1, count: OriginalVideoDigestService.chunkByteCount * 2),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+        let base = env.makeCompletionService(videoPosterGenerator: SimilarityVideoPosterStub())
+        let completion = ExplicitVideoAnalysisTestCompletion(base: base)
+        let features = DictionarySlimmingFeatureLoader(vectors: [:])
+        let embeddings = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let queue = JobTestSupport.makeQueue(database: env.database)
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: base,
+            featureLoader: features, embeddingLoader: embeddings)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database, queue: queue,
+            fingerprintCompletion: completion, featureLoader: features, embeddingLoader: embeddings,
+            scanner: scanner, clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        let job = try analysis.enqueue(mode: .catalog, assetIDs: [asset.assetID], seedAssetIDs: [], mediaKind: .video)
+        completion.onChunk = { done, _ in
+            if done > 0 { _ = try queue.applyStateCommand(.init(jobID: job.jobID, operation: .cancel)) }
+        }
+        try analysis.runPending()
+        let cancelled = try analysis.snapshot(jobID: job.jobID)
+        XCTAssertEqual(cancelled.state, .cancelled)
+        XCTAssertNil(cancelled.result)
+        XCTAssertEqual(try env.database.pool.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_original_content_digest") }, 0)
+    }
+
+    func testLegacyVideoAnalysisDoesNotAcquireOriginalByteAuthorityOnResume() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let asset = try env.seedAsset(relativePath: "legacy.mp4", contents: Data([1, 2, 3]),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+        let base = env.makeCompletionService(videoPosterGenerator: SimilarityVideoPosterStub())
+        let completion = ExplicitVideoAnalysisTestCompletion(base: base)
+        completion.onChunk = { _, _ in XCTFail("legacy job must not read full video bytes") }
+        let features = DictionarySlimmingFeatureLoader(vectors: [:])
+        let embeddings = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let queue = JobTestSupport.makeQueue(database: env.database)
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: base,
+            featureLoader: features, embeddingLoader: embeddings)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database, queue: queue,
+            fingerprintCompletion: completion, featureLoader: features, embeddingLoader: embeddings,
+            scanner: scanner, clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        let job = try analysis.enqueue(mode: .catalog, assetIDs: [asset.assetID], seedAssetIDs: [], mediaKind: .video)
+        let legacy = Data(#"{"mode":"catalog","mediaKind":"video"}"#.utf8)
+        XCTAssertNil(try LibrarySlimmingAnalysisJobFactory.decodePayload(legacy).originalVideoDigestPolicy)
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE job SET payload = ? WHERE id = ?", arguments: [legacy, job.jobID.uuidString.lowercased()])
+        }
+        _ = try analysis.pause(jobID: job.jobID)
+        _ = try analysis.resume(jobID: job.jobID)
+        try analysis.runPending()
+        XCTAssertEqual(try analysis.snapshot(jobID: job.jobID).state, .completed)
+        XCTAssertEqual(try env.database.pool.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_original_content_digest") }, 0)
+        let unknown = Data(#"{"mode":"catalog","mediaKind":"video","originalVideoDigestPolicy":"unknown"}"#.utf8)
+        XCTAssertThrowsError(try LibrarySlimmingAnalysisJobFactory.decodePayload(unknown))
+    }
+
+    func testExplicitOriginalVideoDigestStreamsReusesAndKeepsPosterIndependent() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data((0..<(OriginalVideoDigestService.chunkByteCount * 3 + 71)).map { UInt8($0 % 251) })
+        let asset = try env.seedAsset(relativePath: "original.mp4", contents: bytes,
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+        let completion = env.makeCompletionService(videoPosterGenerator: SimilarityVideoPosterStub())
+        let poster = try completion.completeAsset(assetID: asset.assetID)
+        let service = OriginalVideoDigestService(database: env.database,
+            sourceAccess: completion.sourceAccess, clock: completion.clock)
+        var counts: [Int64] = []
+        let first = try service.completeFolderVideo(assetID: asset.assetID, onProgress: { done, total in
+            XCTAssertEqual(total, Int64(bytes.count)); counts.append(done)
+        })
+        XCTAssertEqual(first.sha256, Data(SHA256.hash(data: bytes)))
+        XCTAssertFalse(first.reused)
+        XCTAssertEqual(counts, [0, 262_144, 524_288, 786_432, 786_503])
+        let reused = try service.completeFolderVideo(assetID: asset.assetID)
+        XCTAssertTrue(reused.reused)
+        XCTAssertEqual(reused.sha256, first.sha256)
+        XCTAssertEqual(try completion.completeAsset(assetID: asset.assetID), poster)
+        XCTAssertNotEqual(poster.sha256, first.sha256)
+        let rows = try env.database.pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_original_content_digest")
+        }
+        XCTAssertEqual(rows, 1)
+    }
+
+    func testOriginalVideoDigestRejectsCancellationMutationReplacementAndRevisionRace() throws {
+        for scenario in 0..<4 {
+            let env = try SimilarityTestSupport.Environment(label: "\(#function)-\(scenario)")
+            defer { env.cleanup() }
+            let bytes = Data(repeating: 17, count: OriginalVideoDigestService.chunkByteCount * 2 + 7)
+            let asset = try env.seedAsset(relativePath: "video.mp4", contents: bytes,
+                mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+            let completion = env.makeCompletionService()
+            let service = OriginalVideoDigestService(database: env.database,
+                sourceAccess: completion.sourceAccess, clock: completion.clock)
+            var changed = false
+            XCTAssertThrowsError(try service.completeFolderVideo(assetID: asset.assetID,
+                checkCancellation: { if scenario == 0 && changed { throw CancellationError() } },
+                onProgress: { done, _ in
+                    guard done > 0, !changed else { return }
+                    changed = true
+                    switch scenario {
+                    case 1:
+                        let handle = try FileHandle(forWritingTo: asset.fileURL)
+                        defer { try? handle.close() }
+                        try handle.write(contentsOf: Data([99]))
+                    case 2:
+                        let replacement = env.sourceRoot.appendingPathComponent("replacement.mp4")
+                        try bytes.write(to: replacement)
+                        try FileManager.default.removeItem(at: asset.fileURL)
+                        try FileManager.default.moveItem(at: replacement, to: asset.fileURL)
+                    case 3:
+                        try env.database.pool.write { db in
+                            try db.execute(sql: "UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?",
+                                arguments: [asset.assetID.uuidString.lowercased()])
+                        }
+                    default: break
+                    }
+                })) { error in
+                    if scenario == 0 { XCTAssertTrue(error is CancellationError) }
+                    else { XCTAssertEqual(error as? FingerprintCompletionError, .sourceChanged) }
+                }
+            XCTAssertEqual(try env.database.pool.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM asset_original_content_digest")
+            }, 0)
+        }
+    }
+
+    func testOriginalVideoDigestDoesNotReuseAfterWriteWithRestoredModificationTime() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let asset = try env.seedAsset(relativePath: "video.mp4", contents: Data(repeating: 1, count: 100),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+        let completion = env.makeCompletionService()
+        let service = OriginalVideoDigestService(database: env.database,
+            sourceAccess: completion.sourceAccess, clock: completion.clock)
+        let first = try service.completeFolderVideo(assetID: asset.assetID)
+        var original = stat()
+        XCTAssertEqual(stat(asset.fileURL.path, &original), 0)
+        let handle = try FileHandle(forWritingTo: asset.fileURL)
+        try handle.write(contentsOf: Data(repeating: 2, count: 100))
+        try handle.close()
+        var times = [original.st_atimespec, original.st_mtimespec]
+        XCTAssertEqual(utimensat(AT_FDCWD, asset.fileURL.path, &times, 0), 0)
+        let second = try service.completeFolderVideo(assetID: asset.assetID)
+        XCTAssertFalse(second.reused)
+        XCTAssertNotEqual(second.sha256, first.sha256)
+    }
+
+    func testVideoExactGroupsRequireFullBytesAndCurrentRevisionWithoutPosterDependency() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let a = try env.seedAsset(relativePath: "a.mp4", contents: Data([1, 2, 3]),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+        let copy = try env.seedAsset(relativePath: "copy.mp4", contents: Data([1, 2, 3]),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+        let different = try env.seedAsset(relativePath: "same-poster.mp4", contents: Data([1, 7, 8]),
+            mediaType: "public.mpeg-4", mediaKind: .video, durationMs: 4_000)
+        let container = try env.seedAsset(relativePath: "rewrapped.mov", contents: Data([1, 2, 3, 0]),
+            mediaType: "com.apple.quicktime-movie", mediaKind: .video, durationMs: 4_000)
+        let completion = env.makeCompletionService(videoPosterGenerator: SimilarityVideoPosterStub())
+        let service = OriginalVideoDigestService(database: env.database,
+            sourceAccess: completion.sourceAccess, clock: completion.clock)
+        let ids = [a.assetID, copy.assetID, different.assetID, container.assetID]
+        for id in ids { _ = try service.completeFolderVideo(assetID: id) }
+        let clusterer = IdenticalDuplicateClusterService(database: env.database)
+        let withoutPosters = try clusterer.clusterIdenticalDuplicates(assetIDs: ids, mediaKind: .video)
+        XCTAssertEqual(withoutPosters.count, 1)
+        XCTAssertEqual(withoutPosters.first?.kind, .byteIdentical)
+        XCTAssertEqual(Set(withoutPosters.first?.memberAssetIDs ?? []), Set([a.assetID, copy.assetID]))
+        for id in ids { _ = try completion.completeAsset(assetID: id) }
+        let withPosters = try clusterer.clusterIdenticalDuplicates(assetIDs: ids, mediaKind: .video)
+        XCTAssertEqual(withPosters.filter { $0.kind == .byteIdentical }, withoutPosters)
+        XCTAssertEqual(withPosters.filter { $0.kind == .perceptualDuplicate }.count, 1)
+        XCTAssertTrue(try clusterer.clusterIdenticalDuplicates(assetIDs: ids, mediaKind: .image).isEmpty)
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = 2 WHERE id = ?", arguments: [copy.assetID.uuidString.lowercased()])
+        }
+        XCTAssertFalse(try clusterer.clusterIdenticalDuplicates(assetIDs: ids, mediaKind: .video).contains { $0.kind == .byteIdentical })
+    }
+
     func testVideoFingerprintUsesOnlyRepresentativePosterAcrossFolderAndPhotoKit() throws {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
@@ -273,7 +1152,102 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         XCTAssertTrue(clusters.isEmpty)
     }
 
+    func testPerceptualCandidateLookupPreservesGreedyGroupsAndEvidence() throws {
+        let count = max(640, Int(ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_PERCEPTUAL_CLUSTER"] ?? "") ?? 640)
+        let runs = count > 640 ? 3 : 1
+        for skewed in (runs > 1 ? [false, true] : [false]) {
+            let env = try SimilarityTestSupport.Environment(label: "perceptual-corpus")
+            defer { env.cleanup() }
+            let ids = try seedPerceptualCorpus(env: env, count: skewed ? min(count, 8_192) : count, skewed: skewed)
+            let service = IdenticalDuplicateClusterService(database: env.database)
+            for run in 1...runs {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let clusters = try service.clusterIdenticalDuplicates(assetIDs: Array(ids.reversed()) + [ids[0]])
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                let expected = [
+                    IdenticalDuplicateCluster(kind: .byteIdentical, memberAssetIDs: [ids[3], ids[4]],
+                        representativeAssetID: ids[3], score: 0),
+                    IdenticalDuplicateCluster(kind: .perceptualDuplicate, memberAssetIDs: [ids[0], ids[1]],
+                        representativeAssetID: ids[0], score: 8),
+                ]
+                XCTAssertEqual(clusters.filter { $0.memberAssetIDs.contains { ids.prefix(8).contains($0) } }, expected)
+                if runs == 1 {
+                    let crossChunkPair = IdenticalDuplicateCluster(kind: .perceptualDuplicate,
+                        memberAssetIDs: [ids[258], ids[259]], representativeAssetID: ids[258], score: 0)
+                    XCTAssertEqual(clusters, expected + [crossChunkPair])
+                } else {
+                    let lines: [String] = clusters.map { cluster in
+                        let members = cluster.memberAssetIDs.map(\.uuidString).joined(separator: ",")
+                        return "\(cluster.kind.rawValue) \(cluster.representativeAssetID.uuidString) \(cluster.score) \(members)"
+                    }
+                    let canonical = lines.joined(separator: "\n")
+                    let digest = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+                    print("PERCEPTUAL_CLUSTER count=\(ids.count) skewed=\(skewed) run=\(run) ms=\(elapsed) clusters=\(clusters.count) digest=\(digest)")
+                }
+            }
+        }
+    }
+
+    private func seedPerceptualCorpus(env: SimilarityTestSupport.Environment, count: Int, skewed: Bool) throws -> [UUID] {
+        let ids = (1...count).map { UUID(uuidString: String(format: "00000000-0000-4000-8000-%012llx", Int64($0)))! }
+        let distanceEight = [0, 1, 13, 14, 26, 27, 39, 52].reduce(UInt64(0)) { $0 | 1 << $1 }
+        let disjointEight = distanceEight << 2
+        let crossChunkHash: UInt64 = 0x537b_59bc_e547_ec06
+        let signature = Data(repeating: 20, count: 768)
+        let similarSignature = Data(repeating: 21, count: 768)
+        let unrelatedSignature = Data(repeating: 255, count: 768)
+        try FolderReconcileTestSupport.seedActiveFolderSource(database: env.database, sourceID: env.sourceID, bookmark: env.bookmark)
+        var generator: UInt64 = 90501
+        try env.database.pool.write { db in
+            let asset = try db.makeStatement(sql: """
+                INSERT INTO asset (id, source_id, locator_kind, relative_path, file_name, locator_state,
+                    media_kind, media_type, content_revision, availability, record_created_at_ms, record_updated_at_ms)
+                VALUES (?, ?, 'file', ?, ?, 'current', 'image', 'public.png', ?, 'available', 0, 0)
+                """)
+            let fingerprint = try db.makeStatement(sql: """
+                INSERT INTO asset_similarity_fingerprint (asset_id, content_revision, algo_version,
+                    perceptual_hash, content_sha256, content_digest_origin, verification_signature,
+                    pixel_width, pixel_height, created_at_ms, updated_at_ms)
+                VALUES (?, 1, ?, ?, ?, ?, ?, ?, 900, 0, 0)
+                """)
+            let sourceID = env.sourceID.uuidString.lowercased()
+            for (i, id) in ids.enumerated() {
+                try autoreleasepool {
+                    let key = id.uuidString.lowercased()
+                    let name = "asset-\(i).png"
+                    try asset.execute(arguments: [key, sourceID, name, name, i == 7 ? 2 : 1])
+                    generator ^= generator << 13
+                    generator ^= generator >> 7
+                    generator ^= generator << 17
+                    let randomHash = skewed && i.isMultiple(of: 3) ? generator & 0x0fff_ffff : generator
+                    // Two exact originals and one stale row are excluded, so this pair
+                    // occupies loaded positions 255 and 256 across a signature chunk boundary.
+                    let isCrossChunkPair = i == 258 || i == 259
+                    let keyHash = i < 8 ? [0, distanceEight, disjointEight, 0, 0, 0, 0, distanceEight][i]
+                        : (isCrossChunkPair ? crossChunkHash : randomHash)
+                    let knownOriginal = i == 3 || i == 4
+                    let verification = i == 5 ? unrelatedSignature : (i == 259 ? similarSignature : signature)
+                    let width = isCrossChunkPair ? 7000 : (i == 6 ? 3510 : (i >= 8 ? 2000 : 1200))
+                    try fingerprint.execute(arguments: [key, IdenticalDuplicatePolicy.perceptualAlgoVersion,
+                        PerceptualImageHash.encodeHash(keyHash), Data(repeating: 84, count: 32),
+                        knownOriginal ? AssetContentDigestOrigin.verifiedOriginalBytes.rawValue : AssetContentDigestOrigin.visualDerivative.rawValue,
+                        verification, width])
+                }
+            }
+        }
+        return ids
+    }
+
     func testDifferentSolidColorsDoNotBecomeDeletionGradeDuplicates() throws {
+        let baseline = Data(repeating: 0, count: 768)
+        let atThreshold = Data(repeating: 12, count: 768)
+        var aboveThreshold = atThreshold
+        aboveThreshold[0] = 13
+        XCTAssertTrue(PerceptualImageHash.verificationMatches(leftSignature: baseline, leftWidth: 1920, leftHeight: 1080,
+            rightSignature: atThreshold, rightWidth: 1920, rightHeight: 1080))
+        XCTAssertFalse(PerceptualImageHash.verificationMatches(leftSignature: baseline, leftWidth: 1920, leftHeight: 1080,
+            rightSignature: aboveThreshold, rightWidth: 1920, rightHeight: 1080))
+
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
 
@@ -314,8 +1288,10 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
 
         XCTAssertEqual(photoFingerprint.sha256, folderFingerprint.sha256)
         XCTAssertEqual(photos.requestCount, 1)
+        let assetIDs = [photosAssetID, folderAsset.assetID]
+        XCTAssertEqual(try completion.completedAssetIDs(in: assetIDs), Set(assetIDs))
         let clusters = try IdenticalDuplicateClusterService(database: env.database)
-            .clusterIdenticalDuplicates(assetIDs: [photosAssetID, folderAsset.assetID])
+            .clusterIdenticalDuplicates(assetIDs: assetIDs)
         XCTAssertEqual(clusters.map(\.kind), [.byteIdentical])
 
         try env.database.pool.write { db in
@@ -327,6 +1303,14 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         photos.bytes = nil
         _ = try completion.completeAsset(assetID: photosAssetID)
         XCTAssertEqual(photos.requestCount, 1, "second completion must use the durable local original")
+
+        try env.database.pool.write { db in
+            try db.execute(
+                sql: "UPDATE asset SET content_revision = content_revision + 1 WHERE id = ?",
+                arguments: [folderAsset.assetID.uuidString.lowercased()]
+            )
+        }
+        XCTAssertEqual(try completion.completedAssetIDs(in: assetIDs), [photosAssetID])
     }
 
     func testPhotosFingerprintFallsBackToLocalFeatureImageWhenOriginalIsCloudOnly() throws {
@@ -361,6 +1345,10 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         XCTAssertEqual(featureImages.requestCount, 1)
         XCTAssertEqual(try cache.storageUsage(), .zero, "preview/thumbnail bytes must not be stored as originals")
         XCTAssertEqual(fingerprint.sha256, Data(SHA256.hash(data: previewBytes)))
+        XCTAssertEqual(
+            try completion.completedAssetIDs(in: [photosAssetID, folderAsset.assetID]),
+            [folderAsset.assetID]
+        )
         XCTAssertFalse(
             clusters.contains { $0.kind == .byteIdentical },
             "feature/preview bytes must never prove deletion-grade byte identity"
@@ -710,6 +1698,102 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         }
     }
 
+    func testLibraryAnalysisEnqueueRollsBackEarlierMemberBatchesWhenLastSeedIsMissing() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        try FolderReconcileTestSupport.seedActiveFolderSource(
+            database: env.database, sourceID: env.sourceID, bookmark: env.bookmark
+        )
+        let ids = (1...257).map { UUID(uuidString: String(format: "10000000-0000-4000-8000-%012d", $0))! }
+        try env.database.pool.write { db in
+            let insert = try db.makeStatement(sql: """
+                INSERT INTO asset (id, source_id, locator_kind, relative_path, file_name, locator_state,
+                    media_kind, media_type, content_revision, availability, record_created_at_ms, record_updated_at_ms)
+                VALUES (?, ?, 'file', ?, ?, 'current', 'image', 'public.png', 1, 'available', 0, 0)
+                """)
+            let sourceID = env.sourceID.uuidString.lowercased()
+            for (ordinal, id) in ids.enumerated() {
+                let name = "asset-\(ordinal).png"
+                try insert.execute(arguments: [id.uuidString.lowercased(), sourceID, name, name])
+            }
+        }
+        let completion = env.makeCompletionService()
+        let featureLoader = DictionarySlimmingFeatureLoader(vectors: [:])
+        let embeddingLoader = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: completion,
+            featureLoader: featureLoader, embeddingLoader: embeddingLoader)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database,
+            queue: JobTestSupport.makeQueue(database: env.database), fingerprintCompletion: completion,
+            featureLoader: featureLoader, embeddingLoader: embeddingLoader, scanner: scanner,
+            clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+        let missing = try XCTUnwrap(UUID(uuidString: "ffffffff-ffff-4fff-8fff-ffffffffffff"))
+        XCTAssertThrowsError(try analysis.enqueue(mode: .seeds, assetIDs: ids, seedAssetIDs: [missing])) {
+            XCTAssertEqual($0 as? FingerprintCompletionError, .ineligible)
+        }
+        XCTAssertTrue(try analysis.listJobs().isEmpty)
+        XCTAssertEqual(try env.database.pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM library_slimming_scan_member")
+        }, 0)
+
+        let seed = try XCTUnwrap(ids.last)
+        let snapshot = try analysis.enqueue(mode: .seeds, assetIDs: Array(ids.dropLast().reversed()), seedAssetIDs: [seed])
+        XCTAssertEqual(snapshot.seedAssetIDs, [seed])
+        XCTAssertEqual(try env.database.pool.read { db in
+            try String.fetchAll(db, sql: "SELECT asset_id FROM library_slimming_scan_member ORDER BY ordinal")
+        }, ids.map { $0.uuidString.lowercased() })
+    }
+
+    func testSeedAnalysisResumesVectorPreparationAndSkipsUnusedSceneReads() throws {
+        let env = try SimilarityTestSupport.Environment(label: #function)
+        defer { env.cleanup() }
+        let completion = env.makeCompletionService()
+        let identicalBytes = try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: 1, uti: .png))
+        var ids: [UUID] = []
+        for index in 0..<40 {
+            let bytes = index < 2 ? identicalBytes
+                : try XCTUnwrap(SimilarityTestSupport.patternedImageData(seed: UInt8(index), uti: .png))
+            let asset = try env.seedAsset(relativePath: "asset-\(index).png", contents: bytes, mediaType: "public.png")
+            _ = try completion.completeAsset(assetID: asset.assetID)
+            ids.append(asset.assetID)
+        }
+        let duplicateIDs = Set(ids.prefix(2))
+        let seed = try XCTUnwrap(ids.first)
+        let ordered = ids.sorted()
+        let clock = FixedJobClock(nowMs: JobTestSupport.baseTimeMs)
+        let queue = JobTestSupport.makeQueue(database: env.database)
+        let featureLoader = RecordingAnalysisFeatureLoader()
+        let embeddingLoader = DictionarySlimmingEmbeddingLoader(vectors: [:])
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: completion,
+            featureLoader: featureLoader, embeddingLoader: embeddingLoader)
+        let analysis = LibrarySlimmingAnalysisService(database: env.database, queue: queue,
+            fingerprintCompletion: completion, featureLoader: featureLoader, embeddingLoader: embeddingLoader,
+            scanner: scanner, clock: clock)
+        let enqueued = try analysis.enqueue(mode: .seeds, assetIDs: ids, seedAssetIDs: [seed])
+        featureLoader.setCallback { count in
+            if count == 17 { _ = try analysis.pause(jobID: enqueued.jobID) }
+        }
+        defer { featureLoader.setCallback(nil) }
+
+        try analysis.runPending()
+        let paused = try analysis.snapshot(jobID: enqueued.jobID)
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertEqual(paused.progress.completed, ids.count + 32)
+        XCTAssertEqual(featureLoader.reads, Array(ordered.prefix(32)))
+        XCTAssertNil(paused.result)
+
+        _ = try analysis.resume(jobID: enqueued.jobID)
+        try analysis.runPending()
+        let finished = try analysis.snapshot(jobID: enqueued.jobID)
+        let result = try XCTUnwrap(finished.result)
+        XCTAssertEqual(finished.state, .completed)
+        XCTAssertEqual(result.clusters.map(\.kind), [.byteIdentical])
+        XCTAssertEqual(Set(try XCTUnwrap(result.clusters.first).memberAssetIDs), duplicateIDs)
+        XCTAssertTrue(result.pendingAnalysisAssetIDs.isEmpty)
+        XCTAssertEqual(featureLoader.reads, ordered)
+    }
+
     func testLibraryAnalysisJobPausesResumesAndPersistsAutomaticCompletion() throws {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
@@ -958,6 +2042,12 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         XCTAssertEqual(summary.maxAttempts, 10)
         XCTAssertEqual(summary.sourceNames, ["Fixture"])
         XCTAssertEqual(try queue.fetchJob(id: enqueued.jobID).maxAttempts, 10)
+
+        XCTAssertEqual(try analysis.listJobs(), [summary])
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Renamed' WHERE display_name = 'Fixture'")
+        }
+        XCTAssertEqual(try analysis.listJobs().first?.sourceNames, ["Renamed"])
     }
 
     func testLibraryAnalysisEnqueuePreservesPausedJob() throws {
@@ -1070,6 +2160,18 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
             seedAssetIDs: []
         )
 
+        scanner.afterProgress = {
+            let running = try analysis.snapshot(jobID: enqueued.jobID)
+            XCTAssertEqual(running.state, .running)
+            XCTAssertEqual(running.scanProgress?.phase, .loadingFeaturePrints)
+            XCTAssertEqual(running.scanProgress?.completed, 1)
+            XCTAssertEqual(running.scanProgress?.total, 2)
+            XCTAssertEqual(running.scanProgress?.completionPass, 1)
+            let summary = try XCTUnwrap(analysis.listJobs().first)
+            XCTAssertEqual(summary.scanProgress, running.scanProgress)
+            let activity = try XCTUnwrap(queue.fetchActivityItems().first)
+            XCTAssertEqual(JobActivityPresentation.progressText(for: activity), running.scanProgress?.caption)
+        }
         try analysis.runPending()
 
         let finished = try analysis.snapshot(jobID: enqueued.jobID)
@@ -1125,9 +2227,36 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
     }
 }
 
+final class RecordingAnalysisFeatureLoader: SlimmingFeatureVectorLoading, @unchecked Sendable {
+    private let lock = NSLock()
+    private let vectors: [UUID: [Float]]
+    private var assetIDs: [UUID] = []
+    private var callback: (@Sendable (Int) throws -> Void)?
+
+    init(vectors: [UUID: [Float]] = [:]) {
+        self.vectors = vectors
+    }
+
+    var reads: [UUID] { lock.withLock { assetIDs } }
+
+    func setCallback(_ callback: (@Sendable (Int) throws -> Void)?) {
+        lock.withLock { self.callback = callback }
+    }
+
+    func featureVector(assetID: UUID) throws -> [Float]? {
+        let (count, callback) = lock.withLock {
+            assetIDs.append(assetID)
+            return (assetIDs.count, self.callback)
+        }
+        try callback?(count)
+        return vectors[assetID]
+    }
+}
+
 private final class LeaseAdvancingSlimmingScanner: LibrarySlimmingScanPort,
     @unchecked Sendable
 {
+    var afterProgress: (() throws -> Void)?
     private let clock: MutableJobClock
     private let heartbeatAtMs: Int64
     private let finishAtMs: Int64
@@ -1145,11 +2274,12 @@ private final class LeaseAdvancingSlimmingScanner: LibrarySlimmingScanPort,
         clock.setNowMs(heartbeatAtMs)
         onProgress?(
             LibrarySlimmingScanProgress(
-                phase: .clustering,
+                phase: .loadingFeaturePrints,
                 completed: 1,
                 total: 2
             )
         )
+        try afterProgress?()
         clock.setNowMs(finishAtMs)
         return LibrarySlimmingScanResult(
             clusters: [],
@@ -1599,4 +2729,76 @@ private final class SimilarityPhotosFeatureImageStub: PhotosFeaturePrintImagePor
             return bytes
         }
     }
+}
+
+
+/// Test-only hook requests control after the real service has consumed a chunk.
+private final class ExplicitVideoAnalysisTestCompletion: FingerprintCompletionPort, @unchecked Sendable {
+    let base: FingerprintCompletionService
+    var onChunk: ((Int64, Int64) throws -> Void)?
+    init(base: FingerprintCompletionService) { self.base = base }
+    func validatePrerequisites(assetIDs: [UUID]) throws { try base.validatePrerequisites(assetIDs: assetIDs) }
+    func completeAsset(assetID: UUID) throws -> AssetContentFingerprint { try base.completeAsset(assetID: assetID) }
+    func completeFolderAsset(assetID: UUID) throws -> AssetContentFingerprint { try base.completeFolderAsset(assetID: assetID) }
+    func completePendingAssets(limit: Int) throws -> [AssetContentFingerprint] { try base.completePendingAssets(limit: limit) }
+    func completePendingFolderAssets(limit: Int) throws -> [AssetContentFingerprint] { try base.completePendingFolderAssets(limit: limit) }
+    func completeExplicitAnalysisAsset(assetID: UUID, checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void) throws {
+        var callbackError: Error?
+        try base.completeExplicitAnalysisAsset(assetID: assetID, checkCancellation: {
+            if let callbackError { throw callbackError }
+            try checkCancellation()
+        }, onByteProgress: { done, total in
+            onByteProgress(done, total)
+            do { try self.onChunk?(done, total) } catch { callbackError = error }
+        })
+    }
+}
+
+private final class SyntheticPhotosVideoDigestReader: PhotosOriginalVideoContentPort, @unchecked Sendable {
+    let bytes: Data
+    var cloudIDs = Set<String>()
+    var editedIDs = Set<String>()
+    var calls = 0
+    var onCompletedRead: (() throws -> Void)?
+    init(bytes: Data) { self.bytes = bytes }
+    func requestLocalOriginalVideoDigest(localIdentifier: String, checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void) throws -> PhotosOriginalVideoDigest {
+        calls += 1
+        try checkCancellation()
+        if cloudIDs.contains(localIdentifier) { throw PhotosLibraryError.cloudOnly }
+        let state = PhotosOriginalVideoStreamState()
+        for offset in stride(from: 0, to: bytes.count, by: 256 * 1024) {
+            try checkCancellation()
+            state.receive(bytes.subdata(in: offset..<min(offset + 256 * 1024, bytes.count)))
+            onByteProgress(state.snapshot().byteCount, 0)
+        }
+        state.complete(nil)
+        try onCompletedRead?()
+        let result = try state.finalDigest()
+        return PhotosOriginalVideoDigest(sha256: result.sha256, byteCount: result.byteCount,
+            resourceIdentity: "synthetic-original-\(localIdentifier)", hasAdjustments: editedIDs.contains(localIdentifier))
+    }
+}
+
+private final class SyntheticVideoAnalysisSource: PhotosVideoAnalysisSourcePort, @unchecked Sendable {
+    let url: URL
+    var resourceIdentity = "synthetic-original"
+    var failure: Error?
+    init(url: URL) { self.url = url }
+    func withLocalVideoAnalysisSource<T>(localIdentifier: String,
+        checkCancellation: () throws -> Void, perform: (PhotosLocalVideoAnalysisSource) throws -> T) throws -> T {
+        try checkCancellation()
+        if let failure { throw failure }
+        let before = resourceIdentity
+        let value = try perform(PhotosLocalVideoAnalysisSource(url: url, durationMs: 1_000,
+            mediaType: "public.mpeg-4", resourceIdentity: before))
+        try checkCancellation()
+        guard resourceIdentity == before else { throw FingerprintCompletionError.sourceChanged }
+        return value
+    }
+}
+
+private struct StoryFreezeImageStub: TimeStoryMediaLoading {
+    func loadStoryImage(assetID: UUID) async throws -> Data { Data([42]) }
 }

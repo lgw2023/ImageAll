@@ -126,6 +126,14 @@ struct ReviewQueuePage: Equatable, Sendable {
     let nextCursor: ReviewQueueCursor?
 }
 
+struct ReviewQueueTagFilter: Equatable, Sendable {
+    var decisions: [TagDecisionFilter] = []
+    var excludedTagIDs: [UUID] = []
+    var matchMode: TagMatchMode = .any
+
+    var isEmpty: Bool { decisions.isEmpty && excludedTagIDs.isEmpty }
+}
+
 struct AssetPendingSuggestion: Identifiable, Equatable, Sendable {
     let tagID: UUID
     let displayName: String
@@ -198,6 +206,7 @@ struct SuggestionEnqueueConfirmation: Identifiable, Equatable, Sendable {
     let method: SuggestionGenerationMethod
     let availableSources: [SuggestionEnqueueSourceOption]
     var selectedSourceIDs: Set<UUID>
+    var representation: PersonalizationRepresentation = .legacy
     let effectiveMinScore: Double
 
     init(
@@ -358,6 +367,7 @@ protocol PersonalizationReviewPort: Sendable {
     func cancelSuggestionJob(jobID: UUID) throws
     func runPendingSuggestionJobs(maxSteps: Int?) throws -> Bool
     func runPendingSuggestionJobsAsync(maxSteps: Int?) async throws -> Bool
+    func runNextSuggestionCohortAsync() async throws -> Bool
     func nextSuggestionRetryDelayNanoseconds() throws -> UInt64?
 
     func totalPendingSuggestionCount(
@@ -380,6 +390,14 @@ protocol PersonalizationReviewPort: Sendable {
         cursor: ReviewQueueCursor?,
         limit: Int
     ) throws -> ReviewQueuePage
+    func fetchReviewQueue(
+        mediaKind: MediaKind,
+        tagID: UUID,
+        sourceIDs: [UUID]?,
+        tagFilter: ReviewQueueTagFilter,
+        cursor: ReviewQueueCursor?,
+        limit: Int
+    ) throws -> ReviewQueuePage
     func personalSuggestionCandidates(
         mediaKind: MediaKind,
         afterAssetID: UUID?,
@@ -393,9 +411,21 @@ protocol PersonalizationReviewPort: Sendable {
         mode: PersonalizationReviewEnqueueMode,
         sourceIDs: [UUID]?
     ) throws -> UUID
+    func enqueueFullLibrarySuggestions(
+        mediaKind: MediaKind, tagID: UUID, mode: PersonalizationReviewEnqueueMode,
+        sourceIDs: [UUID]?, representation: PersonalizationRepresentation
+    ) throws -> UUID
 }
 
 extension PersonalizationReviewPort {
+    func enqueueFullLibrarySuggestions(
+        mediaKind: MediaKind, tagID: UUID, mode: PersonalizationReviewEnqueueMode,
+        sourceIDs: [UUID]?, representation: PersonalizationRepresentation
+    ) throws -> UUID {
+        guard representation == .legacy else { throw PersonalizationReviewError.persistenceFailure }
+        return try enqueueFullLibrarySuggestions(mediaKind: mediaKind, tagID: tagID, mode: mode, sourceIDs: sourceIDs)
+    }
+
     func reviewStateSnapshot(
         mediaKind: MediaKind,
         sourceIDs: [UUID]?
@@ -502,6 +532,24 @@ extension PersonalizationReviewPort {
             return ReviewQueuePage(items: [], nextCursor: nil)
         }
         return try fetchReviewQueue(
+            tagID: tagID,
+            sourceIDs: sourceIDs,
+            cursor: cursor,
+            limit: limit
+        )
+    }
+
+    func fetchReviewQueue(
+        mediaKind: MediaKind,
+        tagID: UUID,
+        sourceIDs: [UUID]?,
+        tagFilter: ReviewQueueTagFilter,
+        cursor: ReviewQueueCursor?,
+        limit: Int
+    ) throws -> ReviewQueuePage {
+        guard tagFilter.isEmpty else { throw PersonalizationReviewError.persistenceFailure }
+        return try fetchReviewQueue(
+            mediaKind: mediaKind,
             tagID: tagID,
             sourceIDs: sourceIDs,
             cursor: cursor,
@@ -692,6 +740,10 @@ extension PersonalizationReviewPort {
 
     func standardLibrarySuggestionJob() throws -> StandardLibrarySuggestionJobProjection? {
         nil
+    }
+
+    func runNextSuggestionCohortAsync() async throws -> Bool {
+        try await runPendingSuggestionJobsAsync(maxSteps: 1)
     }
 
     func runPendingSuggestionJobsAsync(maxSteps: Int?) async throws -> Bool {

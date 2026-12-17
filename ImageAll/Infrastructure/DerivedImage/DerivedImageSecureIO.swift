@@ -94,8 +94,18 @@ enum DerivedImageSecureIO {
     }
 
     static func readAllBytes(from fd: Int32) throws -> Data {
+        // Growing an initially empty Data repeatedly retains large allocation
+        // regions on macOS during burst reads. Reserve from the open handle,
+        // not a path lookup; still read to EOF so callers detect changed facts.
+        let facts = try fstatRegularFile(fd: fd)
+        guard let capacity = Int(exactly: facts.sizeBytes), capacity >= 0 else {
+            throw DerivedImageSecureIOError.ioFailure
+        }
         var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 65_536)
+        data.reserveCapacity(capacity)
+        // Small cache records need less scratch space than full media reads.
+        let bufferSize = min(max(capacity, 4_096), 65_536)
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
         while true {
             let readCount = buffer.withUnsafeMutableBytes { raw in
                 read(fd, raw.baseAddress, raw.count)
@@ -112,11 +122,7 @@ enum DerivedImageSecureIO {
     }
 
     static func fstatRegularFile(fd: Int32) throws -> (sizeBytes: Int64, modifiedAtNs: Int64) {
-        try verifyRegularFileFD(fd)
-        var status = stat()
-        guard fstat(fd, &status) == 0 else {
-            throw DerivedImageSecureIOError.ioFailure
-        }
+        let status = try regularFileStatus(fd)
         let modifiedAtNs = Int64(status.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(status.st_mtimespec.tv_nsec)
         return (Int64(status.st_size), modifiedAtNs)
     }
@@ -133,6 +139,10 @@ enum DerivedImageSecureIO {
     }
 
     static func verifyRegularFileFD(_ fd: Int32) throws {
+        _ = try regularFileStatus(fd)
+    }
+
+    private static func regularFileStatus(_ fd: Int32) throws -> stat {
         var status = stat()
         guard fstat(fd, &status) == 0 else {
             throw DerivedImageSecureIOError.ioFailure
@@ -140,6 +150,63 @@ enum DerivedImageSecureIO {
         let mode = status.st_mode & S_IFMT
         guard mode == S_IFREG else {
             throw DerivedImageSecureIOError.unsafePath
+        }
+        return status
+    }
+
+    /// Cache objects and staged output have a known length. Read into the
+    /// destination directly and reject growth without allocating for it.
+    static func readCacheBytes(from fd: Int32, expectedSize: Int64) throws -> Data? {
+        let status = try regularFileStatus(fd)
+        guard status.st_size == expectedSize, let size = Int(exactly: expectedSize), size >= 0 else { return nil }
+        var bytes = Data(count: size)
+        let complete = try bytes.withUnsafeMutableBytes { output in
+            try fill(output, from: fd)
+        }
+        guard complete, try isAtEnd(of: fd) else { return nil }
+        return bytes
+    }
+
+    static func fileMatchesBytes(_ fd: Int32, expected: Data) throws -> Bool {
+        guard try regularFileStatus(fd).st_size == expected.count else { return false }
+        return try expected.withUnsafeBytes { source in
+            guard let base = source.baseAddress, !source.isEmpty else { return try isAtEnd(of: fd) }
+            var buffer = [UInt8](repeating: 0, count: min(source.count, 65_536))
+            return try buffer.withUnsafeMutableBytes { scratch in
+                let chunk = scratch.baseAddress!
+                var offset = 0
+                while offset < source.count {
+                    let length = min(scratch.count, source.count - offset)
+                    let target = UnsafeMutableRawBufferPointer(start: chunk, count: length)
+                    guard try fill(target, from: fd), memcmp(chunk, base.advanced(by: offset), length) == 0
+                    else { return false }
+                    offset += length
+                }
+                return try isAtEnd(of: fd)
+            }
+        }
+    }
+
+    private static func fill(_ buffer: UnsafeMutableRawBufferPointer, from fd: Int32) throws -> Bool {
+        guard let base = buffer.baseAddress else { return buffer.isEmpty }
+        var offset = 0
+        while offset < buffer.count {
+            let count = read(fd, base.advanced(by: offset), buffer.count - offset)
+            if count < 0, errno == EINTR { continue }
+            guard count >= 0 else { throw DerivedImageSecureIOError.ioFailure }
+            guard count > 0 else { return false }
+            offset += count
+        }
+        return true
+    }
+
+    private static func isAtEnd(of fd: Int32) throws -> Bool {
+        var byte: UInt8 = 0
+        while true {
+            let count = read(fd, &byte, 1)
+            if count < 0, errno == EINTR { continue }
+            guard count >= 0 else { throw DerivedImageSecureIOError.ioFailure }
+            return count == 0
         }
     }
 
@@ -239,42 +306,25 @@ enum DerivedImageSecureIO {
     }
 
     static func ensureSubdirectory(parentFD: Int32, name: String) throws -> Int32 {
-        var status = stat()
-        if fstatat(parentFD, name, &status, AT_SYMLINK_NOFOLLOW) == 0 {
-            let mode = status.st_mode & S_IFMT
-            if mode == S_IFLNK {
-                throw DerivedImageSecureIOError.unsafePath
-            }
-            if mode == S_IFDIR {
-                return try openVerifiedSubdirectoryFD(parentFD: parentFD, name: name)
-            }
-            throw DerivedImageSecureIOError.unsafePath
-        }
-        guard errno == ENOENT else {
-            throw DerivedImageSecureIOError.ioFailure
-        }
+        if let fd = try openSubdirectoryIfPresent(parentFD: parentFD, name: name) { return fd }
         if mkdirat(parentFD, name, S_IRWXU) != 0, errno != EEXIST {
             throw DerivedImageSecureIOError.ioFailure
         }
-        return try openVerifiedSubdirectoryFD(parentFD: parentFD, name: name)
+        guard let fd = try openSubdirectoryIfPresent(parentFD: parentFD, name: name) else {
+            throw DerivedImageSecureIOError.ioFailure
+        }
+        return fd
     }
 
-    private static func openVerifiedSubdirectoryFD(parentFD: Int32, name: String) throws -> Int32 {
+    static func openSubdirectoryIfPresent(parentFD: Int32, name: String) throws -> Int32? {
+        // The kernel checks the entry type during the anchored open.
         let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
+            if errno == ENOENT { return nil }
             if errno == ELOOP || errno == ENOTDIR {
                 throw DerivedImageSecureIOError.unsafePath
             }
             throw DerivedImageSecureIOError.ioFailure
-        }
-        do {
-            try verifyDirectoryFD(fd)
-        } catch DerivedImageSecureIOError.unsafePath {
-            Darwin.close(fd)
-            throw DerivedImageSecureIOError.unsafePath
-        } catch {
-            Darwin.close(fd)
-            throw error
         }
         return fd
     }
@@ -591,18 +641,13 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
         )
     }
 
-    func readStaging(name: String) throws -> (bytes: Data, sizeBytes: Int64) {
-        let fd = openat(stagingFD, name, O_RDONLY | O_NOFOLLOW)
+    func stagingMatches(name: String, expected: Data) throws -> Bool {
+        let fd = openat(stagingFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw DerivedImageError.derivedCachePersistenceFailed
         }
         defer { Darwin.close(fd) }
-        let stats = try DerivedImageSecureIO.fstatRegularFile(fd: fd)
-        let bytes = try DerivedImageSecureIO.readAllBytes(from: fd)
-        guard Int64(bytes.count) == stats.sizeBytes else {
-            throw DerivedImageError.derivedCachePersistenceFailed
-        }
-        return (bytes, stats.sizeBytes)
+        return try DerivedImageSecureIO.fileMatchesBytes(fd, expected: expected)
     }
 
     func removeStaging(name: String) throws {
@@ -638,35 +683,9 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
         let shard = shardName(entryID: entryID)
         let objectName = objectFileName(entryID: entryID, format: format)
 
-        var shardStatus = stat()
-        switch fstatat(objectsFD, shard, &shardStatus, AT_SYMLINK_NOFOLLOW) {
-        case 0:
-            let shardMode = shardStatus.st_mode & S_IFMT
-            if shardMode == S_IFLNK {
-                throw DerivedImageSecureIOError.unsafePath
-            }
-            guard shardMode == S_IFDIR else {
-                throw DerivedImageSecureIOError.unsafePath
-            }
-        case -1:
-            if errno == ENOENT {
-                return nil
-            }
-            if errno == ELOOP || errno == ENOTDIR {
-                throw DerivedImageSecureIOError.unsafePath
-            }
-            throw DerivedImageSecureIOError.ioFailure
-        default:
-            throw DerivedImageSecureIOError.ioFailure
-        }
-
-        let shardFD = openat(objectsFD, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard shardFD >= 0 else {
-            if errno == ELOOP || errno == ENOTDIR {
-                throw DerivedImageSecureIOError.unsafePath
-            }
-            throw DerivedImageSecureIOError.ioFailure
-        }
+        guard let shardFD = try DerivedImageSecureIO.openSubdirectoryIfPresent(
+            parentFD: objectsFD, name: shard
+        ) else { return nil }
         defer { Darwin.close(shardFD) }
 
         var objectStatus = stat()
@@ -691,7 +710,7 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
             throw DerivedImageSecureIOError.ioFailure
         }
 
-        let fileFD = openat(shardFD, objectName, O_RDONLY | O_NOFOLLOW)
+        let fileFD = openat(shardFD, objectName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fileFD >= 0 else {
             if errno == ELOOP || errno == ENOTDIR {
                 throw DerivedImageSecureIOError.unsafePath
@@ -699,20 +718,17 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
             throw DerivedImageSecureIOError.ioFailure
         }
         defer { Darwin.close(fileFD) }
-        try DerivedImageSecureIO.verifyRegularFileFD(fileFD)
-        let stats = try DerivedImageSecureIO.fstatRegularFile(fd: fileFD)
-        guard stats.sizeBytes == expectedSize else { return nil }
-        return try DerivedImageSecureIO.readAllBytes(from: fileFD)
+        return try DerivedImageSecureIO.readCacheBytes(from: fileFD, expectedSize: expectedSize)
     }
 
     @discardableResult
-    func deleteObject(entryID: UUID, format: DerivedImageStorageFormat) throws -> Bool {
+    func deleteObject(entryID: UUID, format: DerivedImageStorageFormat) throws -> UInt64? {
         let shard = shardName(entryID: entryID)
         let objectName = objectFileName(entryID: entryID, format: format)
 
         var shardStatus = stat()
         guard fstatat(objectsFD, shard, &shardStatus, AT_SYMLINK_NOFOLLOW) == 0 else {
-            if errno == ENOENT { return false }
+            if errno == ENOENT { return nil }
             if errno == ELOOP || errno == ENOTDIR {
                 throw DerivedImageSecureIOError.unsafePath
             }
@@ -733,7 +749,7 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
 
         var objectStatus = stat()
         guard fstatat(shardFD, objectName, &objectStatus, AT_SYMLINK_NOFOLLOW) == 0 else {
-            if errno == ENOENT { return false }
+            if errno == ENOENT { return nil }
             if errno == ELOOP || errno == ENOTDIR {
                 throw DerivedImageSecureIOError.unsafePath
             }
@@ -744,26 +760,7 @@ final class DerivedImageAnchoredCacheSession: @unchecked Sendable {
         }
 
         try DerivedImageSecureIO.unlinkatEntry(directoryFD: shardFD, name: objectName)
-        return true
-    }
-
-    func objectByteSize(entryID: UUID, format: DerivedImageStorageFormat) throws -> UInt64? {
-        let shard = shardName(entryID: entryID)
-        let objectName = objectFileName(entryID: entryID, format: format)
-        let shardFD = openat(objectsFD, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard shardFD >= 0 else { return nil }
-        defer { Darwin.close(shardFD) }
-        var status = stat()
-        guard fstatat(shardFD, objectName, &status, AT_SYMLINK_NOFOLLOW) == 0 else {
-            if errno == ENOENT {
-                return nil
-            }
-            throw DerivedImageSecureIOError.ioFailure
-        }
-        let mode = status.st_mode & S_IFMT
-        guard mode == S_IFREG else { return nil }
-        guard status.st_size > 0 else { return 0 }
-        return UInt64(status.st_size)
+        return UInt64(max(0, objectStatus.st_size))
     }
 
     func sweepUnreferencedObjects(

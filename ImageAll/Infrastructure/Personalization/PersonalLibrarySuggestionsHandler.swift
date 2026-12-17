@@ -102,6 +102,30 @@ struct PersonalLibrarySuggestionsHandler: AsyncLeaseBoundJobHandler, Sendable {
             leaseDurationMs: context.leaseDurationMs
         )
     }
+
+    func executeQueuedCohort(
+        _ input: ClaimNextInput,
+        maximumCount: Int,
+        coordinator: JobExecutionCoordinator
+    ) async throws -> [JobRecordSnapshot]? {
+        guard maximumCount > 1, let cache = dependencies.embeddingCache else { return nil }
+        let leases = try dependencies.queue.claimCompatiblePrefix(input, maximumCount: maximumCount) { head, candidate in
+            guard let first = cohortPayload(head), let other = cohortPayload(candidate) else { return false }
+            return first.capability.target.mediaKind == other.capability.target.mediaKind
+                && first.sourceIDs == other.sourceIDs
+        }
+        if let lease = leases.first, leases.count == 1 {
+            return [try await coordinator.executeClaimedOnceAsync(lease, input: input).snapshot]
+        }
+        do {
+            return try await executeCohort(leases, cache: cache, leaseDurationMs: input.leaseDurationMs)
+        } catch {
+            // Leave interrupted jobs at their last committed checkpoints.
+            for lease in leases { try? dependencies.queue.returnCohortLease(lease) }
+            throw error
+        }
+    }
+
 }
 
 private extension PersonalLibrarySuggestionsHandler {
@@ -282,6 +306,282 @@ private extension PersonalLibrarySuggestionsHandler {
         }
     }
 
+    struct AppRuntimeWork: Sendable {
+        let lease: JobLeaseToken
+        let payload: PersonalLibrarySuggestionsPayload
+        let tagID: UUID
+        let minimumScore: Double
+        let maximumPendingCount: Int
+        let suggester: any AppPersonalTagLibrarySuggesting
+        let total: Int
+        var state: PersonalLibrarySuggestionsCheckpoint
+        var expiresAtMs: Int64
+
+        var mediaKind: MediaKind { payload.capability.target.mediaKind }
+
+        mutating func advance(to snapshot: JobRecordSnapshot) throws {
+            state = try PersonalLibrarySuggestionsCodec.checkpoint(from: snapshot.checkpoint)
+            if let expiresAt = snapshot.leaseExpiresAtMs { expiresAtMs = expiresAt }
+        }
+    }
+
+    struct AppRuntimeBatch: Sendable {
+        let assetIDs: [UUID]
+        let candidates: [PersonalSuggestionCandidate]
+
+        var ineligibleCount: Int { assetIDs.count - candidates.count }
+    }
+
+    struct EmbeddingKey: Hashable {
+        let assetID: UUID
+        let contentRevision: Int
+
+        init(_ candidate: PersonalSuggestionCandidate) {
+            assetID = candidate.assetID
+            contentRevision = candidate.contentRevision
+        }
+    }
+
+    func appRuntimeWork(
+        lease: JobLeaseToken,
+        payload: PersonalLibrarySuggestionsPayload,
+        state: PersonalLibrarySuggestionsCheckpoint,
+        total: Int
+    ) -> AppRuntimeWork? {
+        guard let minimumScore = payload.minimumScore,
+              let maximumPendingCount = payload.maximumPendingCount,
+              let tagID = payload.capability.tagIDs.first,
+              let suggester = dependencies.appSuggestersByBundleID[payload.capability.target.bundleID]
+        else { return nil }
+        return AppRuntimeWork(lease: lease, payload: payload, tagID: tagID, minimumScore: minimumScore,
+            maximumPendingCount: maximumPendingCount, suggester: suggester, total: total,
+            state: state, expiresAtMs: lease.leaseExpiresAtMs)
+    }
+
+    func validateAppCapability(
+        _ work: AppRuntimeWork,
+        review: GRDBPersonalizationReviewRepository
+    ) async throws {
+        guard try review.personalSuggestionCapabilityMatches(work.payload.capability),
+              try await work.suggester.capability(mediaKind: work.mediaKind, tagID: work.tagID)
+                == work.payload.capability
+        else { throw ModelFailure.mismatch }
+    }
+
+    func appAssetIDs(
+        _ work: AppRuntimeWork,
+        review: GRDBPersonalizationReviewRepository
+    ) throws -> [UUID] {
+        try review.frozenAssetBatch(
+            mediaKind: work.mediaKind,
+            sourceIDs: work.payload.sourceIDs,
+            catalogCutoffMs: work.payload.catalogCutoffMs,
+            afterAssetID: work.state.lastAssetID,
+            limit: AppPersonalTagLibrarySuggestionLimits.persistentBatchSize,
+            excludingDecisionsForTagID: work.tagID
+        )
+    }
+
+    func makeAppBatch(
+        _ assetIDs: [UUID],
+        work: AppRuntimeWork,
+        review: GRDBPersonalizationReviewRepository
+    ) throws -> AppRuntimeBatch {
+        let contexts = try review.frozenAssetProcessingContexts(
+            mediaKind: work.mediaKind, tagID: work.tagID, assetIDs: assetIDs
+        )
+        let candidates: [PersonalSuggestionCandidate] = assetIDs.compactMap { assetID in
+            guard let context = contexts[assetID],
+                  !context.hasDecision,
+                  context.recordUpdatedAtMs <= work.payload.catalogCutoffMs,
+                  context.locatorState == AssetLocatorState.current.rawValue,
+                  context.sourceState == SourceState.active.rawValue,
+                  context.availability == AssetAvailability.available.rawValue,
+                  context.contentRevision > 0
+            else { return nil }
+            return PersonalSuggestionCandidate(assetID: assetID, contentRevision: context.contentRevision)
+        }
+        return AppRuntimeBatch(assetIDs: assetIDs, candidates: candidates)
+    }
+
+    func loadAppEmbeddings(
+        _ candidates: [PersonalSuggestionCandidate],
+        cache: any AppSelectedAssetEmbeddingCaching
+    ) async throws -> [AppCoreMLEmbedding?] {
+        guard !candidates.isEmpty else { return [] }
+        let images = dependencies.images
+        let requests = candidates.map { candidate in
+            AppSelectedAssetEmbeddingRequest(assetID: candidate.assetID, contentRevision: candidate.contentRevision) {
+                try await images.loadPersonalSuggestionPreview(assetID: candidate.assetID)
+            }
+        }
+        let cached = try await cache.cacheSelectedAssets(requests)
+        guard cached.count == candidates.count else { throw AppPersonalTagLibrarySuggestionError.identityMismatch }
+        return cached.map { $0.map { AppCoreMLEmbedding(identity: $0.identity, values: $0.values) } }
+    }
+
+    func scoreAppBatch(
+        _ batch: AppRuntimeBatch,
+        embeddings: [AppCoreMLEmbedding?],
+        work: AppRuntimeWork
+    ) async throws -> AppPersonalTagLibrarySuggestionBatch {
+        if batch.candidates.isEmpty {
+            return AppPersonalTagLibrarySuggestionBatch(
+                tagID: work.tagID, capability: work.payload.capability, hits: [],
+                checkedCount: 0, aboveThresholdCount: 0, skippedCount: 0
+            )
+        }
+        let suggestions = try await work.suggester.suggest(
+            mediaKind: work.mediaKind,
+            tagID: work.tagID,
+            candidates: batch.candidates,
+            maximumPendingCount: work.maximumPendingCount,
+            minimumScore: work.minimumScore,
+            embeddingBatch: { requested in
+                guard requested == batch.candidates else {
+                    throw AppPersonalTagLibrarySuggestionError.identityMismatch
+                }
+                return embeddings
+            },
+            progress: nil
+        )
+        guard suggestions.capability == work.payload.capability else { throw ModelFailure.mismatch }
+        return suggestions
+    }
+
+    func publishAppBatch(
+        _ batch: AppRuntimeBatch,
+        suggestions: AppPersonalTagLibrarySuggestionBatch,
+        work: AppRuntimeWork,
+        leaseDurationMs: Int64,
+        review: GRDBPersonalizationReviewRepository
+    ) throws -> JobRecordSnapshot {
+        let previous = work.state
+        let skippedDelta = batch.ineligibleCount + suggestions.skippedCount
+        let createdAtMs = dependencies.clock.nowMs
+        if work.maximumPendingCount == PendingSuggestionGenerationPolicy.unlimitedCount {
+            let checkedCount = previous.checkedCount + batch.assetIDs.count
+            return try dependencies.queue.commitLeaseProtectedBatch(lease: work.lease) { db in
+                let inserted = try review.appendUnboundedPersonalTagLibrarySuggestions(
+                    tagID: work.tagID,
+                    hits: suggestions.hits,
+                    expectedCapability: work.payload.capability,
+                    resetExisting: previous.checkedCount == 0 && previous.lastAssetID == nil,
+                    createdAtMs: createdAtMs,
+                    on: db
+                )
+                let committed = PersonalLibrarySuggestionsCheckpoint(
+                    lastAssetID: batch.assetIDs.last,
+                    capability: work.payload.capability,
+                    checkedCount: checkedCount,
+                    suggestedCount: previous.suggestedCount + inserted,
+                    skippedCount: previous.skippedCount + skippedDelta,
+                    aboveThresholdCount: previous.aboveThresholdCount + suggestions.aboveThresholdCount,
+                    topHits: []
+                )
+                try dependencies.publishFailureInjector?()
+                return SafeBatchCommitInput(
+                    lease: work.lease,
+                    outcome: checkedCount >= work.total ? .completed : .continue,
+                    checkpoint: try PersonalLibrarySuggestionsCodec.jobCheckpoint(from: committed),
+                    progress: JobProgress(completed: checkedCount, total: work.total),
+                    leaseDurationMs: leaseDurationMs
+                )
+            }
+        }
+
+        let next = appCheckpoint(
+            from: previous,
+            lastAssetID: batch.assetIDs.last,
+            capability: work.payload.capability,
+            checkedDelta: batch.assetIDs.count,
+            aboveThresholdDelta: suggestions.aboveThresholdCount,
+            skippedDelta: skippedDelta,
+            newHits: suggestions.hits,
+            maximumPendingCount: work.maximumPendingCount
+        )
+        let shouldComplete = next.checkedCount >= work.total
+        return try dependencies.queue.commitLeaseProtectedBatch(lease: work.lease) { db in
+            var committed = next
+            if shouldComplete {
+                let inserted = try review.replacePersonalTagLibrarySuggestions(
+                    tagID: work.tagID,
+                    hits: next.topHits.map(\.suggestionHit),
+                    expectedCapability: work.payload.capability,
+                    maximumPendingCount: work.maximumPendingCount,
+                    createdAtMs: createdAtMs,
+                    on: db
+                )
+                committed = PersonalLibrarySuggestionsCheckpoint(
+                    lastAssetID: next.lastAssetID,
+                    capability: next.capability,
+                    checkedCount: next.checkedCount,
+                    suggestedCount: inserted,
+                    skippedCount: next.skippedCount,
+                    aboveThresholdCount: next.aboveThresholdCount,
+                    topHits: next.topHits
+                )
+            }
+            try dependencies.publishFailureInjector?()
+            return SafeBatchCommitInput(
+                lease: work.lease,
+                outcome: shouldComplete ? .completed : .continue,
+                checkpoint: try PersonalLibrarySuggestionsCodec.jobCheckpoint(from: committed),
+                progress: JobProgress(completed: committed.checkedCount, total: work.total),
+                leaseDurationMs: leaseDurationMs
+            )
+        }
+    }
+
+    func finishAppWork(
+        _ work: AppRuntimeWork,
+        leaseDurationMs: Int64,
+        review: GRDBPersonalizationReviewRepository
+    ) throws -> JobHandlerExecutionResult {
+        if work.maximumPendingCount == PendingSuggestionGenerationPolicy.unlimitedCount {
+            return try settleUnboundedAppRuntime(
+                lease: work.lease, payload: work.payload, state: work.state, total: work.total,
+                leaseDurationMs: leaseDurationMs, review: review
+            )
+        }
+        return try publishAppRuntimeAndSettle(
+            lease: work.lease, payload: work.payload, state: work.state, total: work.total,
+            maximumPendingCount: work.maximumPendingCount, leaseDurationMs: leaseDurationMs, review: review
+        )
+    }
+
+    func handleAppError(
+        _ error: Error,
+        work: AppRuntimeWork,
+        leaseDurationMs: Int64,
+        review: GRDBPersonalizationReviewRepository
+    ) throws -> JobHandlerExecutionResult {
+        switch error {
+        case is CancellationError:
+            throw CancellationError()
+        case AppPersonalTagLibrarySuggestionError.personalUnavailable,
+             AppPersonalTagLibrarySuggestionError.tagNotInPersonalModel,
+             ModelFailure.mismatch:
+            return try invalidateAndSettle(
+                lease: work.lease, code: .personalLibraryBundleMismatch, state: work.state,
+                total: work.total, leaseDurationMs: leaseDurationMs, mediaKind: work.mediaKind, review: review
+            )
+        case AppPersonalTagLibrarySuggestionError.modelUnavailable,
+             AppSelectedAssetEmbeddingCacheError.modelUnavailable:
+            return retryableFailure(
+                .personalLibraryServiceUnavailable,
+                checkpoint: try? PersonalLibrarySuggestionsCodec.jobCheckpoint(from: work.state),
+                progress: JobProgress(completed: work.state.checkedCount, total: work.total)
+            )
+        default:
+            return retryableFailure(
+                .personalLibraryInferenceFailure,
+                checkpoint: try? PersonalLibrarySuggestionsCodec.jobCheckpoint(from: work.state),
+                progress: JobProgress(completed: work.state.checkedCount, total: work.total)
+            )
+        }
+    }
+
     func executeAppRuntimeValidated(
         lease: JobLeaseToken,
         payload: PersonalLibrarySuggestionsPayload,
@@ -290,276 +590,216 @@ private extension PersonalLibrarySuggestionsHandler {
         leaseDurationMs: Int64,
         review: GRDBPersonalizationReviewRepository
     ) async throws -> JobHandlerExecutionResult {
-        guard let minimumScore = payload.minimumScore,
-              let maximumPendingCount = payload.maximumPendingCount,
-              let tagID = payload.capability.tagIDs.first,
-              let suggester = dependencies.appSuggestersByBundleID[
-                  payload.capability.target.bundleID
-              ],
-              let embeddingCache = dependencies.embeddingCache
+        guard var work = appRuntimeWork(lease: lease, payload: payload, state: initialCheckpoint, total: total),
+              let cache = dependencies.embeddingCache
         else {
             return retryableFailure(
                 .personalLibraryServiceUnavailable,
-                checkpoint: try? PersonalLibrarySuggestionsCodec.jobCheckpoint(
-                    from: initialCheckpoint
-                ),
+                checkpoint: try? PersonalLibrarySuggestionsCodec.jobCheckpoint(from: initialCheckpoint),
                 progress: JobProgress(completed: initialCheckpoint.checkedCount, total: total)
             )
         }
-
-        var state = initialCheckpoint
         do {
-            guard try review.personalSuggestionCapabilityMatches(payload.capability),
-                  try await suggester.capability(
-                      mediaKind: payload.capability.target.mediaKind,
-                      tagID: tagID
-                  ) == payload.capability
-            else {
-                throw ModelFailure.mismatch
-            }
-
+            try await validateAppCapability(work, review: review)
             while true {
                 try Task.checkCancellation()
-                let assetIDs = try review.frozenAssetBatch(
+                let assetIDs = try appAssetIDs(work, review: review)
+                if assetIDs.isEmpty {
+                    return try finishAppWork(work, leaseDurationMs: leaseDurationMs, review: review)
+                }
+                let batch = try makeAppBatch(assetIDs, work: work, review: review)
+                let values = try await loadAppEmbeddings(batch.candidates, cache: cache)
+                let suggestions = try await scoreAppBatch(batch, embeddings: values, work: work)
+                let snapshot = try publishAppBatch(
+                    batch, suggestions: suggestions, work: work, leaseDurationMs: leaseDurationMs, review: review
+                )
+                try work.advance(to: snapshot)
+                if snapshot.state != .running { return settledResult(snapshot: snapshot) }
+            }
+        } catch {
+            return try handleAppError(error, work: work, leaseDurationMs: leaseDurationMs, review: review)
+        }
+    }
+
+    func cohortPayload(_ job: JobRecordSnapshot) -> PersonalLibrarySuggestionsPayload? {
+        guard job.kind == kind,
+              supportedPayloadVersions.contains(job.payloadVersion),
+              job.checkpoint.map({ supportedCheckpointVersions.contains($0.version) }) ?? true,
+              let payload = try? PersonalLibrarySuggestionsCodec.decodePayload(job.payload),
+              payload.usesAppRuntime,
+              payload.maximumPendingCount == PendingSuggestionGenerationPolicy.unlimitedCount,
+              payload.capability.target.catalogScopeID == dependencies.catalogScopeID,
+              dependencies.appSuggestersByBundleID[payload.capability.target.bundleID] != nil
+        else { return nil }
+        return payload
+    }
+
+    func executeCohort(
+        _ leases: [JobLeaseToken],
+        cache: any AppSelectedAssetEmbeddingCaching,
+        leaseDurationMs: Int64
+    ) async throws -> [JobRecordSnapshot] {
+        let review = GRDBPersonalizationReviewRepository(database: dependencies.database)
+        var active: [AppRuntimeWork] = []
+        do {
+            for lease in leases {
+                let payload = try PersonalLibrarySuggestionsCodec.decodePayload(lease.payload)
+                let state = try PersonalLibrarySuggestionsCodec.checkpoint(from: lease.checkpoint)
+                let total = try review.frozenAssetTotal(
                     mediaKind: payload.capability.target.mediaKind,
                     sourceIDs: payload.sourceIDs,
                     catalogCutoffMs: payload.catalogCutoffMs,
-                    afterAssetID: state.lastAssetID,
-                    limit: AppPersonalTagLibrarySuggestionLimits.persistentBatchSize,
-                    excludingDecisionsForTagID: tagID
+                    excludingDecisionsForTagID: payload.capability.tagIDs.first
                 )
-                guard !assetIDs.isEmpty else {
-                    if maximumPendingCount == PendingSuggestionGenerationPolicy.unlimitedCount {
-                        return try settleUnboundedAppRuntime(
-                            lease: lease,
-                            payload: payload,
-                            state: state,
-                            total: total,
-                            leaseDurationMs: leaseDurationMs,
-                            review: review
-                        )
-                    }
-                    return try publishAppRuntimeAndSettle(
-                        lease: lease,
-                        payload: payload,
-                        state: state,
-                        total: total,
-                        maximumPendingCount: maximumPendingCount,
-                        leaseDurationMs: leaseDurationMs,
-                        review: review
-                    )
-                }
-
-                var candidates: [PersonalSuggestionCandidate] = []
-                candidates.reserveCapacity(assetIDs.count)
-                var ineligibleCount = 0
-                let contexts = try review.frozenAssetProcessingContexts(
-                    mediaKind: payload.capability.target.mediaKind,
-                    tagID: tagID,
-                    assetIDs: assetIDs
-                )
-                for assetID in assetIDs {
-                    guard let context = contexts[assetID],
-                    !context.hasDecision,
-                    context.recordUpdatedAtMs <= payload.catalogCutoffMs,
-                    context.locatorState == AssetLocatorState.current.rawValue,
-                    context.sourceState == SourceState.active.rawValue,
-                    context.availability == AssetAvailability.available.rawValue,
-                    context.contentRevision > 0
-                    else {
-                        ineligibleCount += 1
-                        continue
-                    }
-                    candidates.append(
-                        PersonalSuggestionCandidate(
-                            assetID: assetID,
-                            contentRevision: context.contentRevision
-                        )
-                    )
-                }
-
-                let suggestionBatch: AppPersonalTagLibrarySuggestionBatch
-                if candidates.isEmpty {
-                    suggestionBatch = AppPersonalTagLibrarySuggestionBatch(
-                        tagID: tagID,
-                        capability: payload.capability,
-                        hits: [],
-                        checkedCount: 0,
-                        aboveThresholdCount: 0,
-                        skippedCount: 0
-                    )
-                } else {
-                    let images = dependencies.images
-                    let requests = candidates.map { candidate in
-                        AppSelectedAssetEmbeddingRequest(
-                            assetID: candidate.assetID,
-                            contentRevision: candidate.contentRevision,
-                            imageData: {
-                                try await images.loadPersonalSuggestionPreview(
-                                    assetID: candidate.assetID
-                                )
-                            }
-                        )
-                    }
-                    let cached = try await embeddingCache.cacheSelectedAssets(requests)
-                    let embeddings = cached.map { value in
-                        value.map {
-                            AppCoreMLEmbedding(identity: $0.identity, values: $0.values)
-                        }
-                    }
-                    let frozenCandidates = candidates
-                    let frozenEmbeddings = embeddings
-                    suggestionBatch = try await suggester.suggest(
-                        mediaKind: payload.capability.target.mediaKind,
-                        tagID: tagID,
-                        candidates: candidates,
-                        maximumPendingCount: maximumPendingCount,
-                        minimumScore: minimumScore,
-                        embeddingBatch: { requested in
-                            guard requested == frozenCandidates else {
-                                throw AppPersonalTagLibrarySuggestionError.identityMismatch
-                            }
-                            return frozenEmbeddings
-                        },
-                        progress: nil
-                    )
-                    guard suggestionBatch.capability == payload.capability else {
-                        throw ModelFailure.mismatch
-                    }
-                }
-
-                if maximumPendingCount == PendingSuggestionGenerationPolicy.unlimitedCount {
-                    let previous = state
-                    let checkedCount = previous.checkedCount + assetIDs.count
-                    let aboveThresholdCount = previous.aboveThresholdCount
-                        + suggestionBatch.aboveThresholdCount
-                    let skippedCount = previous.skippedCount
-                        + ineligibleCount + suggestionBatch.skippedCount
-                    let shouldComplete = checkedCount >= total
-                    let createdAtMs = dependencies.clock.nowMs
-                    let snapshot = try dependencies.queue.commitLeaseProtectedBatch(
-                        lease: lease
-                    ) { db in
-                        let inserted = try review.appendUnboundedPersonalTagLibrarySuggestions(
-                            tagID: tagID,
-                            hits: suggestionBatch.hits,
-                            expectedCapability: payload.capability,
-                            resetExisting: previous.checkedCount == 0 && previous.lastAssetID == nil,
-                            createdAtMs: createdAtMs,
-                            on: db
-                        )
-                        let committed = PersonalLibrarySuggestionsCheckpoint(
-                            lastAssetID: assetIDs.last,
-                            capability: payload.capability,
-                            checkedCount: checkedCount,
-                            suggestedCount: previous.suggestedCount + inserted,
-                            skippedCount: skippedCount,
-                            aboveThresholdCount: aboveThresholdCount,
-                            topHits: []
-                        )
-                        try dependencies.publishFailureInjector?()
-                        return SafeBatchCommitInput(
-                            lease: lease,
-                            outcome: shouldComplete ? .completed : .continue,
-                            checkpoint: try PersonalLibrarySuggestionsCodec.jobCheckpoint(
-                                from: committed
-                            ),
-                            progress: JobProgress(completed: committed.checkedCount, total: total),
-                            leaseDurationMs: leaseDurationMs
-                        )
-                    }
-                    state = try PersonalLibrarySuggestionsCodec.checkpoint(
-                        from: snapshot.checkpoint
-                    )
-                    if snapshot.state != .running {
-                        return settledResult(snapshot: snapshot)
-                    }
-                    continue
-                }
-
-                let next = appCheckpoint(
-                    from: state,
-                    lastAssetID: assetIDs.last,
-                    capability: payload.capability,
-                    checkedDelta: assetIDs.count,
-                    aboveThresholdDelta: suggestionBatch.aboveThresholdCount,
-                    skippedDelta: ineligibleCount + suggestionBatch.skippedCount,
-                    newHits: suggestionBatch.hits,
-                    maximumPendingCount: maximumPendingCount
-                )
-                let createdAtMs = dependencies.clock.nowMs
-                let shouldComplete = next.checkedCount >= total
-                let snapshot = try dependencies.queue.commitLeaseProtectedBatch(
-                    lease: lease
-                ) { db in
-                    var committed = next
-                    if shouldComplete {
-                        let inserted = try review.replacePersonalTagLibrarySuggestions(
-                            tagID: tagID,
-                            hits: next.topHits.map(\.suggestionHit),
-                            expectedCapability: payload.capability,
-                            maximumPendingCount: maximumPendingCount,
-                            createdAtMs: createdAtMs,
-                            on: db
-                        )
-                        committed = PersonalLibrarySuggestionsCheckpoint(
-                            lastAssetID: next.lastAssetID,
-                            capability: next.capability,
-                            checkedCount: next.checkedCount,
-                            suggestedCount: inserted,
-                            skippedCount: next.skippedCount,
-                            aboveThresholdCount: next.aboveThresholdCount,
-                            topHits: next.topHits
-                        )
-                    }
-                    try dependencies.publishFailureInjector?()
-                    return SafeBatchCommitInput(
-                        lease: lease,
-                        outcome: shouldComplete ? .completed : .continue,
-                        checkpoint: try PersonalLibrarySuggestionsCodec.jobCheckpoint(
-                            from: committed
-                        ),
-                        progress: JobProgress(completed: committed.checkedCount, total: total),
-                        leaseDurationMs: leaseDurationMs
-                    )
-                }
-                state = try PersonalLibrarySuggestionsCodec.checkpoint(
-                    from: snapshot.checkpoint
-                )
-                if snapshot.state != .running {
-                    return settledResult(snapshot: snapshot)
-                }
+                guard state.checkedCount <= total,
+                      state.topHits.isEmpty,
+                      state.capability == nil || state.capability == payload.capability,
+                      let work = appRuntimeWork(lease: lease, payload: payload, state: state, total: total)
+                else { throw ModelFailure.mismatch }
+                try await validateAppCapability(work, review: review)
+                active.append(work)
             }
         } catch is CancellationError {
             throw CancellationError()
-        } catch AppPersonalTagLibrarySuggestionError.personalUnavailable,
-                AppPersonalTagLibrarySuggestionError.tagNotInPersonalModel,
-                ModelFailure.mismatch
-        {
-            return try invalidateAndSettle(
-                lease: lease,
-                code: .personalLibraryBundleMismatch,
-                state: state,
-                total: total,
-                leaseDurationMs: leaseDurationMs,
-                mediaKind: payload.capability.target.mediaKind,
-                review: review
-            )
-        } catch AppPersonalTagLibrarySuggestionError.modelUnavailable,
-                AppSelectedAssetEmbeddingCacheError.modelUnavailable
-        {
-            return retryableFailure(
-                .personalLibraryServiceUnavailable,
-                checkpoint: try? PersonalLibrarySuggestionsCodec.jobCheckpoint(from: state),
-                progress: JobProgress(completed: state.checkedCount, total: total)
-            )
         } catch {
-            return retryableFailure(
-                .personalLibraryInferenceFailure,
-                checkpoint: try? PersonalLibrarySuggestionsCodec.jobCheckpoint(from: state),
-                progress: JobProgress(completed: state.checkedCount, total: total)
-            )
+            return try await finishCohortIndividually(leases, leaseDurationMs: leaseDurationMs)
         }
+
+        var results: [JobRecordSnapshot] = []
+        let batchSize = AppPersonalTagLibrarySuggestionLimits.persistentBatchSize
+        while active.count > 1 {
+            try Task.checkCancellation()
+
+            let pages: [[UUID]]
+            let batches: [AppRuntimeBatch]
+            let values: [EmbeddingKey: AppCoreMLEmbedding]
+            do {
+                pages = try active.map { try appAssetIDs($0, review: review) }
+                // Every lease keeps its own cursor, cutoff and decisions. Use at
+                // most one batch of IDs from the union of their ordered prefixes.
+                let orderedIDs = Set(pages.joined()).map { ($0, $0.uuidString) }.sorted { $0.1 < $1.1 }
+                let frontier = Set(orderedIDs.prefix(batchSize).map { $0.0 })
+                batches = try zip(active, pages).map { work, page in
+                    try makeAppBatch(page.filter(frontier.contains), work: work, review: review)
+                }
+                var candidates: [PersonalSuggestionCandidate] = []
+                candidates.reserveCapacity(batchSize)
+                var seen = Set<EmbeddingKey>()
+                for candidate in batches.lazy.flatMap(\.candidates) {
+                    if seen.insert(EmbeddingKey(candidate)).inserted { candidates.append(candidate) }
+                }
+                guard candidates.count <= batchSize else {
+                    // A revision changed between reads for different leases.
+                    break
+                }
+                let embeddings = try await loadAppEmbeddings(candidates, cache: cache)
+                values = Dictionary(uniqueKeysWithValues: zip(candidates, embeddings).compactMap { candidate, embedding in
+                    embedding.map { (EmbeddingKey(candidate), $0) }
+                })
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Retry preparation individually so a single lease's error is
+                // classified and settled through its normal handler.
+                break
+            }
+
+            var next: [AppRuntimeWork] = []
+            for (index, work) in active.enumerated() {
+                try Task.checkCancellation()
+                let batch = batches[index]
+                let snapshot: JobRecordSnapshot
+                do {
+                    if pages[index].isEmpty {
+                        let execution = try finishAppWork(work, leaseDurationMs: leaseDurationMs, review: review)
+                        snapshot = try settleCohortExecution(execution, lease: work.lease, leaseDurationMs: leaseDurationMs)
+                    } else if batch.assetIDs.isEmpty {
+                        let held = try dependencies.queue.fetchJob(id: work.lease.jobID)
+                        guard held.state == .running,
+                              held.leaseOwner == work.lease.leaseOwner,
+                              held.attempts == work.lease.attempts
+                        else { continue }
+                        guard held.controlRequest != .none
+                                || dependencies.clock.nowMs >= work.expiresAtMs - leaseDurationMs / 2
+                        else {
+                            next.append(work)
+                            continue
+                        }
+                        snapshot = try dependencies.queue.submitSafeBatch(SafeBatchCommitInput(
+                            lease: work.lease,
+                            outcome: .continue,
+                            checkpoint: try PersonalLibrarySuggestionsCodec.jobCheckpoint(from: work.state),
+                            progress: JobProgress(completed: work.state.checkedCount, total: work.total),
+                            leaseDurationMs: leaseDurationMs
+                        ))
+                    } else {
+                        let embeddings = batch.candidates.map { values[EmbeddingKey($0)] }
+                        let suggestions = try await scoreAppBatch(batch, embeddings: embeddings, work: work)
+                        snapshot = try publishAppBatch(
+                            batch, suggestions: suggestions, work: work, leaseDurationMs: leaseDurationMs, review: review
+                        )
+                    }
+                } catch JobQueueError.expiredLease {
+                    try dependencies.queue.returnCohortLease(work.lease)
+                    continue
+                } catch JobQueueError.staleLease, JobQueueError.jobNotRunning {
+                    continue
+                } catch {
+                    let execution = try handleAppError(error, work: work, leaseDurationMs: leaseDurationMs, review: review)
+                    snapshot = try settleCohortExecution(execution, lease: work.lease, leaseDurationMs: leaseDurationMs)
+                }
+                if snapshot.state == .running {
+                    var continued = work
+                    try continued.advance(to: snapshot)
+                    next.append(continued)
+                } else {
+                    results.append(snapshot)
+                    if snapshot.state == .terminalFailed {
+                        for peer in next { try dependencies.queue.returnCohortLease(peer.lease) }
+                        for peer in active.dropFirst(index + 1) { try dependencies.queue.returnCohortLease(peer.lease) }
+                        return results
+                    }
+                }
+            }
+            active = next
+        }
+        results += try await finishCohortIndividually(active.map(\.lease), leaseDurationMs: leaseDurationMs)
+        return results
+    }
+
+    func settleCohortExecution(
+        _ execution: JobHandlerExecutionResult,
+        lease: JobLeaseToken,
+        leaseDurationMs: Int64
+    ) throws -> JobRecordSnapshot {
+        if execution.settledByHandler { return try dependencies.queue.fetchJob(id: lease.jobID) }
+        return try dependencies.queue.submitSafeBatch(SafeBatchCommitInput(
+            lease: lease, outcome: execution.outcome, checkpoint: execution.checkpoint,
+            progress: execution.progress, leaseDurationMs: leaseDurationMs
+        ))
+    }
+
+    func finishCohortIndividually(
+        _ leases: [JobLeaseToken],
+        leaseDurationMs: Int64
+    ) async throws -> [JobRecordSnapshot] {
+        var results: [JobRecordSnapshot] = []
+        for (index, lease) in leases.enumerated() {
+            let current = try dependencies.queue.fetchJob(id: lease.jobID)
+            let execution = try await executeAsync(
+                lease: lease, payloadVersion: lease.payloadVersion, payload: lease.payload,
+                checkpoint: current.checkpoint,
+                context: GRDBJobLeaseContextProvider(queue: dependencies.queue)
+                    .makeLeaseContext(leaseDurationMs: leaseDurationMs)
+            )
+            let snapshot = try settleCohortExecution(execution, lease: lease, leaseDurationMs: leaseDurationMs)
+            results.append(snapshot)
+            if snapshot.state == .terminalFailed {
+                for peer in leases.dropFirst(index + 1) { try dependencies.queue.returnCohortLease(peer) }
+                break
+            }
+        }
+        return results
     }
 
     func process(
@@ -951,6 +1191,7 @@ struct StandardLibrarySuggestionsHandlerDependencies: Sendable {
     let images: any StandardLibrarySuggestionImageLoading
     let client: any LocalModelSuggestionClient
     let clock: any JobClock
+    var requiredCapability: StandardModelSuggestionCapability?
     var publishFailureInjector: (@Sendable () throws -> Void)?
 }
 
@@ -1198,6 +1439,7 @@ private extension StandardLibrarySuggestionsHandler {
             return .skipped
         }
 
+        try await confirmProductionCapability(for: payload.target)
         let imageData: Data
         do {
             imageData = try await dependencies.images.loadStandardSuggestionPreview(assetID: assetID)
@@ -1213,12 +1455,25 @@ private extension StandardLibrarySuggestionsHandler {
                 requestID: UUID().uuidString.lowercased(),
                 target: .standard(payload.target)
             )
+            try await confirmProductionCapability(for: payload.target)
             return .predictions(
                 contentRevision: context.contentRevision,
                 suggestions: suggestions
             )
+        } catch let error as ModelFailure {
+            throw error
         } catch {
             throw classify(error)
+        }
+    }
+
+    private func confirmProductionCapability(for target: StandardModelSuggestionTarget) async throws {
+        guard let required = dependencies.requiredCapability else { return }
+        guard target == required.target else { throw ModelFailure.mismatch }
+        switch try await dependencies.client.standardCapability() {
+        case .unavailable: throw ModelFailure.serviceUnavailable
+        case let .available(current):
+            guard current == required else { throw ModelFailure.mismatch }
         }
     }
 

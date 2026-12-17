@@ -25,29 +25,50 @@ enum FeaturePrintLSH {
     /// Sign-of-dot-product bucket key. Planes whose dimension does not match `vector` are
     /// skipped defensively (should not happen once a source's planes are fixed).
     static func bucketKey(vector: [Float], planes: [[Float]]) -> UInt64 {
-        var key: UInt64 = 0
-        for (index, plane) in planes.enumerated() where index < 64 {
-            guard plane.count == vector.count else { continue }
-            var dot = 0.0
-            for i in 0..<vector.count {
-                dot += Double(vector[i]) * Double(plane[i])
+        vector.withUnsafeBufferPointer { values in
+            var key: UInt64 = 0
+            for (index, plane) in planes.prefix(64).enumerated() where plane.count == values.count {
+                let dot = plane.withUnsafeBufferPointer { weights -> Double in
+                    guard let a = values.baseAddress, let b = weights.baseAddress else { return 0 }
+                    var dot = 0.0
+                    var coordinate = 0
+                    while coordinate < values.count {
+                        dot += Double(a[coordinate]) * Double(b[coordinate])
+                        coordinate += 1
+                    }
+                    return dot
+                }
+                if dot >= 0 {
+                    key |= (1 << UInt64(index))
+                }
             }
-            if dot >= 0 {
-                key |= (1 << UInt64(index))
-            }
+            return key
         }
-        return key
     }
 
     /// All keys within Hamming distance `maxHamming` of `key` (inclusive of `key` itself).
-    static func neighborKeys(key: UInt64, bitCount: Int, maxHamming: Int = 1) -> [UInt64] {
+    static func neighborKeys(key: UInt64, bitCount: Int, maxHamming: Int = 1, orderByDistance: Bool = false) -> [UInt64] {
         let clampedBitCount = max(0, min(bitCount, 64))
         let clampedHamming = max(0, min(maxHamming, clampedBitCount))
-        var results: Set<UInt64> = [key]
-        guard clampedHamming >= 1, clampedBitCount > 0 else {
-            return Array(results).sorted()
+        guard clampedHamming > 0 else { return [key] }
+        if clampedHamming == 1 {
+            var nearest: [UInt64] = []
+            nearest.reserveCapacity(clampedBitCount + 1)
+            if orderByDistance { nearest.append(key) }
+            // Flipping a set bit lowers the key, with the largest bit first.
+            for index in (0..<clampedBitCount).reversed() {
+                let bit = UInt64(1) << index
+                if key & bit != 0 { nearest.append(key ^ bit) }
+            }
+            if !orderByDistance { nearest.append(key) }
+            for index in 0..<clampedBitCount {
+                let bit = UInt64(1) << index
+                if key & bit == 0 { nearest.append(key ^ bit) }
+            }
+            return nearest
         }
 
+        var results: Set<UInt64> = [key]
         func flipCombinations(start: Int, remaining: Int, chosen: [Int]) {
             if remaining == 0 {
                 var flipped = key
@@ -66,7 +87,14 @@ enum FeaturePrintLSH {
         for distance in 1...clampedHamming {
             flipCombinations(start: 0, remaining: distance, chosen: [])
         }
-        return Array(results).sorted()
+        if orderByDistance {
+            return results.sorted { left, right in
+                let lhs = (left ^ key).nonzeroBitCount
+                let rhs = (right ^ key).nonzeroBitCount
+                return lhs == rhs ? left < right : lhs < rhs
+            }
+        }
+        return results.sorted()
     }
 
     /// SplitMix64-based PRNG seeded from a SHA-256 digest of a caller-supplied string, so the

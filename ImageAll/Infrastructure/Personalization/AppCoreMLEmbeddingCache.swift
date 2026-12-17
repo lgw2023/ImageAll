@@ -44,6 +44,7 @@ final class AppCoreMLEmbeddingCache: @unchecked Sendable {
     nonisolated(unsafe) private static var capacityStates: [CapacityStateKey: CapacityState] = [:]
     private static let defaultMaximumCacheBytes = 256 * 1024 * 1024
     private static let recordSchemaRevision = 2
+    private static let lowercaseHexDigits = Array("0123456789abcdef".utf8)
 
     private let cachesDirectory: URL
     private let service: AppCoreMLEmbeddingService
@@ -230,9 +231,7 @@ final class AppCoreMLEmbeddingCache: @unchecked Sendable {
         guard record.schemaRevision == Self.recordSchemaRevision,
               record.address == address,
               record.vectorSHA256 == Self.sha256(record.vectorData),
-              let values = Self.values(record.vectorData),
-              values.count == identity.elementCount,
-              values.allSatisfy(\.isFinite)
+              let values = Self.values(record.vectorData, elementCount: identity.elementCount)
         else {
             return nil
         }
@@ -414,20 +413,33 @@ final class AppCoreMLEmbeddingCache: @unchecked Sendable {
         return data
     }
 
-    private static func values(_ data: Data) -> [Float]? {
-        guard data.count.isMultiple(of: MemoryLayout<UInt32>.size) else { return nil }
-        let bytes = [UInt8](data)
-        return stride(from: 0, to: bytes.count, by: 4).map { offset in
-            let bits = UInt32(bytes[offset])
-                | UInt32(bytes[offset + 1]) << 8
-                | UInt32(bytes[offset + 2]) << 16
-                | UInt32(bytes[offset + 3]) << 24
-            return Float(bitPattern: bits)
+    private static func values(_ data: Data, elementCount: Int) -> [Float]? {
+        let width = MemoryLayout<UInt32>.size
+        guard data.count.isMultiple(of: width), data.count / width == elementCount else {
+            return nil
+        }
+        return data.withUnsafeBytes { bytes in
+            var values: [Float] = []
+            values.reserveCapacity(elementCount)
+            for offset in stride(from: 0, to: bytes.count, by: width) {
+                let bits = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                let value = Float(bitPattern: bits)
+                guard value.isFinite else { return nil }
+                values.append(value)
+            }
+            return values
         }
     }
 
     private static func sha256(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: data)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(SHA256.Digest.byteCount * 2)
+        for byte in digest {
+            bytes.append(lowercaseHexDigits[Int(byte >> 4)])
+            bytes.append(lowercaseHexDigits[Int(byte & 0xF)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private struct Record: Codable {

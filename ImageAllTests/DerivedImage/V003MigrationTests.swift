@@ -523,50 +523,19 @@ final class V003MigrationTests: XCTestCase {
     // MARK: - 6. v001/v002 DDL unchanged
 
     func testV001AndV002DDLUnchangedAfterV003() throws {
-        let v002URL = try makeTempDatabaseURL()
-        let v002Pool = try openV002OnlyPool(at: v002URL)
-
-        let fullURL = try makeTempDatabaseURL()
-        let full = try CatalogDatabase.open(at: fullURL)
-        let laterTables = Set([
-            "catalog_scope", "feature", "tag_model_revision", "tag_model_sample", "tag_model",
-            "prediction", "personal_suggestion_model", "personal_suggestion_tag",
-            "personal_prediction", "ontology_pack", "ontology_concept", "ontology_edge",
-            "standard_model_revision", "standard_tag_binding",
-            "standard_prediction",
-            "training_run",
-            "suggestion_score_threshold_default",
-            "suggestion_score_threshold_override",
-            "tag_group",
-            "asset_similarity_fingerprint",
-            "recycle_entry",
-            "source_mutation_authorization",
-            "photos_original_cache_entry",
-            "library_slimming_scan_member",
-            "library_slimming_scan_result",
-            "source_similarity_index",
-            "source_similarity_bucket_member",
-            "asset_favorite_state",
-            "asset_location",
-            "library_slimming_cluster_review",
-            "place",
-            "tag_place_binding",
-            "tag_place_candidate",
-            "training_run_sample",
-        ])
-        for table in CatalogSchemaExpectations.businessTables
-            where table != "derived_image_cache_entry"
-                && table != "tag"
-                && table != "asset"
-                && !laterTables.contains(table)
-        {
-            let baselineSQL = try v002Pool.read { db in
-                try String.fetchOne(db, sql: "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", arguments: [table])
+        let url = try makeTempDatabaseURL()
+        let database = try DatabaseTestSupport.historicalDatabase(at: url, through: CatalogMigrationID.v002AddStage1CatalogQuerySupport)
+        func tableDefinitions() throws -> [String: String] {
+            try database.pool.read { db in
+                let rows = try DatabaseTestSupport.schemaObjects(db).filter { $0.type == "table" }
+                return Dictionary(uniqueKeysWithValues: try rows.map { ($0.name, try XCTUnwrap($0.sql)) })
             }
-            let currentSQL = try full.pool.read { db in
-                try String.fetchOne(db, sql: "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", arguments: [table])
-            }
-            XCTAssertEqual(currentSQL, baselineSQL, "\(table) must remain unchanged")
+        }
+        let before = try tableDefinitions()
+        try CatalogDatabase.makeMigrator().migrate(database.pool, upTo: CatalogMigrationID.v003AddDerivedImageCache)
+        let after = try tableDefinitions()
+        for (table, ddl) in before {
+            XCTAssertEqual(after[table], ddl, table)
         }
     }
 

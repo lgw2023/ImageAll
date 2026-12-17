@@ -149,8 +149,8 @@ final class FolderDirectoryEnumerationSession: @unchecked Sendable {
             at: rootURL,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants],
-            errorHandler: { _, _ in
-                self.hadDirectoryError = true
+            errorHandler: { [weak self] _, _ in
+                self?.hadDirectoryError = true
                 return true
             }
         )

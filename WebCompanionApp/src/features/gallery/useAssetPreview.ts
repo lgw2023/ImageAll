@@ -38,12 +38,17 @@ export function useAssetPreview(
       controller.signal,
     )
       .then((blob) => {
+        if (controller.signal.aborted) return;
         if (!blob.type.startsWith('image/')) throw new Error('Host 未返回可显示的图片预览');
         objectURL = URL.createObjectURL(blob);
         setResult({ key: requestKey, preview: { status: 'ready', url: objectURL, message: null } });
       })
       .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === 'AbortError') return;
+        if (
+          controller.signal.aborted ||
+          (error instanceof DOMException && error.name === 'AbortError')
+        )
+          return;
         setResult({
           key: requestKey,
           preview: requiresCloudPreview(error)

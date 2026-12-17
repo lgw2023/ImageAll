@@ -25,13 +25,32 @@ final class WorldMapSnapshotCache: @unchecked Sendable {
         let snapshot: WorldMapCatalogSnapshot
     }
 
+    fileprivate final class ReadVersion: @unchecked Sendable {
+        private weak var reader: Database?
+        private let version: Int64
+
+        init(reader: Database, version: Int64) {
+            self.reader = reader
+            self.version = version
+        }
+
+        func matches(reader: Database, version: Int64) -> Bool {
+            self.reader === reader && self.version == version
+        }
+    }
+
+    private struct Entry {
+        let snapshot: WorldMapCatalogSnapshot
+        let readVersion: ReadVersion?
+    }
+
     private static let schemaVersion = 1
     private static let maximumMemoryEntryCount = 12
     private static let maximumPersistentByteCount = 4 * 1_024 * 1_024
 
     private let lock = NSLock()
     private let fileURL: URL
-    private var snapshots: [WorldMapCatalogQuery: WorldMapCatalogSnapshot]
+    private var snapshots: [WorldMapCatalogQuery: Entry]
     private var recency: [WorldMapCatalogQuery]
 
     init(cachesDirectory: URL) {
@@ -40,7 +59,7 @@ final class WorldMapSnapshotCache: @unchecked Sendable {
             .appendingPathComponent("v1", isDirectory: true)
             .appendingPathComponent("global-snapshot.json", isDirectory: false)
         if let snapshot = Self.loadGlobalSnapshot(from: fileURL) {
-            snapshots = [.global: snapshot]
+            snapshots = [.global: Entry(snapshot: snapshot, readVersion: nil)]
             recency = [.global]
         } else {
             snapshots = [:]
@@ -50,19 +69,36 @@ final class WorldMapSnapshotCache: @unchecked Sendable {
 
     func snapshot(for query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot? {
         lock.withLock {
-            guard let snapshot = snapshots[query] else { return nil }
+            guard let entry = snapshots[query] else { return nil }
             touch(query)
-            return snapshot
+            return entry.snapshot
+        }
+    }
+
+    fileprivate func currentSnapshot(for query: WorldMapCatalogQuery, reader: Database, version: Int64) -> WorldMapCatalogSnapshot? {
+        lock.withLock {
+            guard let entry = snapshots[query], entry.readVersion?.matches(reader: reader, version: version) == true
+            else { return nil }
+            touch(query)
+            return entry.snapshot
         }
     }
 
     func store(_ snapshot: WorldMapCatalogSnapshot, for query: WorldMapCatalogQuery) {
+        store(snapshot, for: query, readVersion: nil)
+    }
+
+    fileprivate func store(_ snapshot: WorldMapCatalogSnapshot, for query: WorldMapCatalogQuery, readVersion: ReadVersion?) {
         guard Self.isValid(snapshot) else { return }
         lock.withLock {
-            snapshots[query] = snapshot
+            snapshots[query] = Entry(snapshot: snapshot, readVersion: readVersion)
             touch(query)
             trimMemoryEntriesIfNeeded()
         }
+        persistGlobalSnapshot(snapshot, for: query)
+    }
+
+    fileprivate func persistGlobalSnapshot(_ snapshot: WorldMapCatalogSnapshot, for query: WorldMapCatalogQuery) {
         guard query == .global else { return }
         Self.persist(snapshot, to: fileURL)
     }
@@ -202,43 +238,182 @@ final class WorldMapSnapshotCache: @unchecked Sendable {
     }
 }
 
+extension WorldMapMediaScope {
+    // Fixed domain values only; never interpolate external text into SQL.
+    var assetPredicateSQL: String {
+        switch self {
+        case .photos: "asset.media_kind = 'image'"
+        case .videos: "asset.media_kind = 'video'"
+        case .all: "asset.media_kind IN ('image', 'video')"
+        }
+    }
+}
+
 struct GRDBWorldMapCatalogRepository: Sendable {
     let database: CatalogDatabase
+    private let snapshotCache: WorldMapSnapshotCache?
+    private let totalsCache = CatalogReadSnapshotCache<MediaTotals>()
+    private static let sparseViewportLimit = 128
+    private static let viewportLatitudeLimit = 256
+    private static let denseViewportDivisor = 4
+
+    private struct MediaTotals: Sendable {
+        let scope: WorldMapMediaScope
+        let eligible: Int
+        let located: Int
+        let hasSmallAssetScan: Bool
+        let denseJoinThreshold: Int?
+
+        func snapshot(clusters: [WorldMapCatalogCluster]) -> WorldMapCatalogSnapshot {
+            WorldMapCatalogSnapshot(
+                clusters: clusters,
+                eligiblePhotoCount: eligible,
+                locatedPhotoCount: located,
+                unlocatedPhotoCount: max(0, eligible - located)
+            )
+        }
+    }
+
+    private enum ReadResult: Sendable {
+        case cached(WorldMapCatalogSnapshot)
+        case fetched(WorldMapCatalogSnapshot, WorldMapSnapshotCache.ReadVersion?)
+    }
+
+    init(database: CatalogDatabase, snapshotCache: WorldMapSnapshotCache? = nil) {
+        self.database = database
+        self.snapshotCache = snapshotCache
+    }
+
+    func cachedSnapshot(query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot? {
+        snapshotCache?.snapshot(for: query)
+    }
 
     func fetchSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot {
+        let result = try database.pool.read(snapshotReader(query: query))
+        return publish(result, for: query)
+    }
+
+    func loadSnapshot(query: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
+        try Task.checkCancellation()
+        let result = try await database.pool.read(snapshotReader(query: query))
+        try Task.checkCancellation()
+        return publish(result, for: query)
+    }
+
+    private func publish(_ result: ReadResult, for query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot {
+        switch result {
+        case let .cached(snapshot):
+            snapshotCache?.persistGlobalSnapshot(snapshot, for: query)
+            return snapshot
+        case let .fetched(snapshot, readVersion):
+            snapshotCache?.store(snapshot, for: query, readVersion: readVersion)
+            return snapshot
+        }
+    }
+
+    private func snapshotReader(
+        query: WorldMapCatalogQuery
+    ) throws -> @Sendable (Database) throws -> ReadResult {
         let normalized = try NormalizedWorldMapCatalogQuery(query)
-        return try database.pool.read { db in
-            let eligiblePhotoCount = try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                WHERE \(Self.eligiblePhotoWhereSQL)
-                """
-            ) ?? 0
-            let locatedPhotoCount = try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                JOIN asset_location AS location ON location.asset_id = asset.id
-                WHERE \(Self.eligiblePhotoWhereSQL)
-                  AND location.latitude IS NOT NULL
-                  AND location.longitude IS NOT NULL
-                """
-            ) ?? 0
+        let scope = query.effectiveMediaScope
+        let eligibility = Self.eligibleMediaWhereSQL(scope: scope)
+        return { db in
+            let version = try CatalogReadSnapshotCache<MediaTotals>.readVersion(on: db)
+            if let version, let snapshot = snapshotCache?.currentSnapshot(for: query, reader: db, version: version) {
+                return .cached(snapshot)
+            }
+            let readVersion = version.flatMap { version in
+                snapshotCache.map { _ in WorldMapSnapshotCache.ReadVersion(reader: db, version: version) }
+            }
+            let totals = try totalsCache.fetch(from: db, version: version, matching: { $0.scope == scope }) { reader in
+                let eligible = try Int.fetchOne(
+                    reader,
+                    sql: """
+                    SELECT COUNT(*)
+                    FROM asset
+                    WHERE \(eligibility)
+                    """
+                ) ?? 0
+                let located = try Int.fetchOne(
+                    reader,
+                    sql: """
+                    SELECT COUNT(*)
+                    FROM asset
+                    JOIN asset_location AS location ON location.asset_id = asset.id
+                    WHERE \(eligibility)
+                      AND location.latitude IS NOT NULL
+                      AND location.longitude IS NOT NULL
+                    """
+                ) ?? 0
+                let hasSmallAssetScan: Bool
+                if eligible <= Self.sparseViewportLimit, located > 0 {
+                    hasSmallAssetScan = try Bool.fetchOne(reader, sql: """
+                        SELECT NOT EXISTS (
+                            SELECT 1 FROM asset WHERE \(Self.availableMediaWhereSQL(scope: scope))
+                            LIMIT 1 OFFSET ?
+                        )
+                        """, arguments: [Self.sparseViewportLimit]) ?? false
+                } else {
+                    hasSmallAssetScan = false
+                }
+                // Without coordinate statistics SQLite already favors the asset
+                // index on dense queries. Probe for an alternative only when
+                // the active catalog could actually fill a dense viewport.
+                let quarterOfScope = eligible / Self.denseViewportDivisor
+                let denseJoinThreshold: Int?
+                if eligible >= 2_048, located >= quarterOfScope,
+                   try reader.tableExists("sqlite_stat1"),
+                   try Bool.fetchOne(reader, sql: """
+                       SELECT EXISTS (
+                           SELECT 1 FROM sqlite_stat1
+                           WHERE tbl = 'asset_location' AND idx = 'asset_location_coordinate_idx'
+                       )
+                       """) == true {
+                    // The asset loop also visits available assets that the
+                    // recycle filter rejects. Bound their number before
+                    // choosing the more expensive proof or ordering the join.
+                    let blockedEntries = try Int.fetchOne(reader, sql: """
+                        SELECT COUNT(*) FROM (\(Self.blockedAssetIDsSQL))
+                        """) ?? 0
+                    let threshold = (eligible + blockedEntries) / Self.denseViewportDivisor
+                    denseJoinThreshold = located >= threshold ? threshold : nil
+                } else {
+                    denseJoinThreshold = nil
+                }
+                return MediaTotals(scope: scope, eligible: eligible, located: located,
+                                   hasSmallAssetScan: hasSmallAssetScan, denseJoinThreshold: denseJoinThreshold)
+            }
+            guard totals.located > 0 else {
+                return .fetched(totals.snapshot(clusters: []), readVersion)
+            }
 
             var arguments = StatementArguments([
                 normalized.cellDegrees,
                 normalized.cellDegrees,
             ])
-            let spatialWhereSQL = Self.spatialWhereSQL(
-                bounds: normalized.bounds,
-                arguments: &arguments
-            )
+            let spatialWhereSQL = Self.spatialWhereSQL(bounds: normalized.bounds, arguments: &arguments)
+            var candidatesSQL = ""
+            var locationJoin = totals.hasSmallAssetScan ? "CROSS JOIN" : "JOIN"
+            if let bounds = normalized.bounds {
+                if totals.eligible >= 2_048 {
+                    switch try Self.viewportCoverage(bounds, totals: totals, db: db) {
+                    case .empty:
+                        return .fetched(totals.snapshot(clusters: []), readVersion)
+                    case let .sparse(sql, bindings):
+                        candidatesSQL = "AND asset.id IN (\(sql))"
+                        arguments += bindings
+                    case .dense:
+                        locationJoin = "CROSS JOIN"
+                    case .unrestricted:
+                        break
+                    }
+                } else if try !Self.viewportMayContainLocations(bounds, db: db) {
+                    return .fetched(totals.snapshot(clusters: []), readVersion)
+                }
+            }
             arguments += [normalized.maximumClusters]
 
-            let rows = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: """
                 WITH bucketed AS (
@@ -252,12 +427,13 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                         CAST((location.latitude + 90.0) / ? AS INTEGER)
                             AS latitude_bucket
                     FROM asset
-                    JOIN asset_location AS location ON location.asset_id = asset.id
+                    \(locationJoin) asset_location AS location ON location.asset_id = asset.id
                     LEFT JOIN place ON place.id = location.place_id
-                    WHERE \(Self.eligiblePhotoWhereSQL)
+                    WHERE \(eligibility)
                       AND location.latitude IS NOT NULL
                       AND location.longitude IS NOT NULL
                       \(spatialWhereSQL)
+                      \(candidatesSQL)
                 )
                 SELECT
                     longitude_bucket,
@@ -271,10 +447,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                     END) AS gps_count,
                     SUM(CASE WHEN source_kind = 'placeTag' THEN 1 ELSE 0 END)
                         AS tag_count,
-                    CASE
-                        WHEN COUNT(DISTINCT place_name) = 1 THEN MAX(place_name)
-                        ELSE NULL
-                    END AS place_name
+                    CASE WHEN MIN(place_name) = MAX(place_name) THEN MIN(place_name) END AS place_name
                 FROM bucketed
                 GROUP BY longitude_bucket, latitude_bucket
                 ORDER BY photo_count DESC, latitude_bucket, longitude_bucket
@@ -283,7 +456,8 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 arguments: arguments
             )
             let cellKey = Int((normalized.cellDegrees * 1_000_000).rounded())
-            let clusters = rows.map { row -> WorldMapCatalogCluster in
+            var clusters: [WorldMapCatalogCluster] = []
+            while let row = try rows.next() {
                 let longitude: Double = row["longitude"]
                 let latitude: Double = row["latitude"]
                 let longitudeBucket: Int = row["longitude_bucket"]
@@ -292,7 +466,7 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 let gpsCount: Int = row["gps_count"]
                 let tagCount: Int = row["tag_count"]
                 let placeName: String? = row["place_name"]
-                return WorldMapCatalogCluster(
+                clusters.append(WorldMapCatalogCluster(
                     id: "cell-\(cellKey)-\(longitudeBucket)-\(latitudeBucket)",
                     longitude: longitude,
                     latitude: latitude,
@@ -308,16 +482,12 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                         cellDegrees: normalized.cellDegrees,
                         longitudeBucket: longitudeBucket,
                         latitudeBucket: latitudeBucket,
-                        bounds: normalized.selectionBounds
+                        bounds: normalized.selectionBounds,
+                        mediaScope: query.mediaScope
                     )
-                )
+                ))
             }
-            return WorldMapCatalogSnapshot(
-                clusters: clusters,
-                eligiblePhotoCount: eligiblePhotoCount,
-                locatedPhotoCount: locatedPhotoCount,
-                unlocatedPhotoCount: max(0, eligiblePhotoCount - locatedPhotoCount)
-            )
+            return .fetched(totals.snapshot(clusters: clusters), readVersion)
         }
     }
 
@@ -328,6 +498,11 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         let normalizedBounds = try NormalizedWorldMapCatalogQuery(
             WorldMapCatalogQuery(bounds: query.bounds)
         ).bounds
+        let bucketLatitude = Self.coordinateRange(bucket: query.latitudeBucket, degrees: query.cellDegrees, offset: 90)
+        let south = max(bucketLatitude.lowerBound, normalizedBounds?.south ?? -90)
+        let north = min(bucketLatitude.upperBound, normalizedBounds?.north ?? 90)
+        guard south <= north else { return .empty }
+        let longitude = Self.coordinateRange(bucket: query.longitudeBucket, degrees: query.cellDegrees, offset: 180)
         return try database.pool.read { db in
             var bucketArguments: StatementArguments = [
                 query.cellDegrees,
@@ -339,35 +514,45 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 bounds: normalizedBounds,
                 arguments: &bucketArguments
             )
-            let totalPhotoCount = try Int.fetchOne(
-                db,
-                sql: """
-                SELECT COUNT(*)
-                FROM asset
-                JOIN asset_location AS location ON location.asset_id = asset.id
-                WHERE \(Self.eligiblePhotoWhereSQL)
+            let scope = query.effectiveMediaScope
+            let useCoordinateIndex = try Self.selectionCanUseCoordinateIndex(
+                latitude: south ... north, longitude: longitude, scope: scope, db: db
+            )
+            var coordinateSQL = ""
+            let sourceSQL: String
+            if useCoordinateIndex {
+                sourceSQL = """
+                    FROM asset_location AS location INDEXED BY asset_location_coordinate_idx
+                    CROSS JOIN asset ON asset.id = location.asset_id
+                    """
+                coordinateSQL = "AND location.latitude BETWEEN ? AND ? AND location.longitude BETWEEN ? AND ?"
+                bucketArguments += [south, north, longitude.lowerBound, longitude.upperBound]
+            } else {
+                sourceSQL = "FROM asset JOIN asset_location AS location ON location.asset_id = asset.id"
+            }
+            let selectionSQL = """
+                \(sourceSQL)
+                WHERE \(Self.eligibleMediaWhereSQL(scope: scope))
                   AND location.latitude IS NOT NULL
                   AND location.longitude IS NOT NULL
                   AND CAST((location.longitude + 180.0) / ? AS INTEGER) = ?
                   AND CAST((location.latitude + 90.0) / ? AS INTEGER) = ?
                   \(spatialWhereSQL)
-                """,
+                  \(coordinateSQL)
+                """
+            let totalPhotoCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) \(selectionSQL)",
                 arguments: bucketArguments
             ) ?? 0
+            guard totalPhotoCount > 0 else { return .empty }
             var assetArguments = bucketArguments
             assetArguments += [query.maximumAssets]
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT asset.id AS asset_id, asset.file_name AS file_name
-                FROM asset
-                JOIN asset_location AS location ON location.asset_id = asset.id
-                WHERE \(Self.eligiblePhotoWhereSQL)
-                  AND location.latitude IS NOT NULL
-                  AND location.longitude IS NOT NULL
-                  AND CAST((location.longitude + 180.0) / ? AS INTEGER) = ?
-                  AND CAST((location.latitude + 90.0) / ? AS INTEGER) = ?
-                  \(spatialWhereSQL)
+                SELECT asset.id AS asset_id, asset.file_name AS file_name, asset.media_kind, asset.content_revision
+                \(selectionSQL)
                 ORDER BY
                     COALESCE(
                         asset.media_created_at_ms,
@@ -387,7 +572,9 @@ struct GRDBWorldMapCatalogRepository: Sendable {
                 }
                 return WorldMapCatalogAsset(
                     assetID: assetID,
-                    fileName: row["file_name"]
+                    fileName: row["file_name"],
+                    mediaKind: MediaKind(rawValue: row["media_kind"]) ?? .image,
+                    contentRevision: row["content_revision"]
                 )
             }
             return WorldMapCatalogSelection(
@@ -397,21 +584,220 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         }
     }
 
+    private static func coordinateRange(bucket: Int, degrees: Double, offset: Double) -> ClosedRange<Double> {
+        // Widen the index bounds for floating-point rounding. The original CAST
+        // expressions still enforce the exact bucket at both edges.
+        let margin = 1e-9
+        let lower = Double(bucket) * degrees - offset - margin
+        let upper = Double(bucket + 1) * degrees - offset + margin
+        return lower ... upper
+    }
+
+    private static func viewportMayContainLocations(
+        _ bounds: NormalizedWorldMapCatalogQuery.Bounds,
+        db: Database
+    ) throws -> Bool {
+        let limit = 128
+        var arguments = StatementArguments()
+        let longitudeWhereSQL = Self.longitudeWhereSQL(bounds: bounds, arguments: &arguments)
+        // A full probe cannot rule out coordinates beyond its last row.
+        arguments += [limit, bounds.south, bounds.north, limit]
+        return try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT COALESCE(MAX(CASE WHEN 1 = 1 \(longitudeWhereSQL) THEN 1 ELSE 0 END), 0)
+                OR COUNT(*) >= ?
+            FROM (
+                SELECT longitude
+                FROM asset_location INDEXED BY asset_location_coordinate_idx
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+                LIMIT ?
+            ) AS location
+            """,
+            arguments: arguments
+        ) ?? true
+    }
+
+    private enum ViewportCoverage {
+        case empty
+        case sparse(sql: String, bindings: StatementArguments)
+        case dense
+        case unrestricted
+    }
+
+    // Seek directly to each distinct latitude. The NULL produced by the last
+    // seek certifies that no latitudes were omitted by the recursion limit.
+    private static let viewportLatitudePrefixSQL = """
+        WITH RECURSIVE latitude_prefix(latitude) AS (
+            SELECT (
+                SELECT latitude FROM asset_location INDEXED BY asset_location_coordinate_idx
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+                ORDER BY latitude LIMIT 1
+            )
+            UNION ALL
+            SELECT (
+                SELECT coordinate.latitude
+                FROM asset_location AS coordinate INDEXED BY asset_location_coordinate_idx
+                WHERE coordinate.latitude IS NOT NULL AND coordinate.longitude IS NOT NULL
+                  AND coordinate.latitude > latitude_prefix.latitude AND coordinate.latitude <= ?
+                ORDER BY coordinate.latitude LIMIT 1
+            )
+            FROM latitude_prefix
+            WHERE latitude_prefix.latitude IS NOT NULL
+            LIMIT \(viewportLatitudeLimit + 1)
+        )
+        """
+
+    private static let viewportLongitudeLookupSQL = """
+        FROM latitude_prefix
+        CROSS JOIN longitude_ranges
+        LEFT JOIN asset_location AS location INDEXED BY asset_location_coordinate_idx
+            ON location.latitude = latitude_prefix.latitude
+            AND location.latitude IS NOT NULL AND location.longitude IS NOT NULL
+            AND location.longitude BETWEEN longitude_ranges.west AND longitude_ranges.east
+        """
+
+    /// Empty and sparse results need a complete probe. A dense result only
+    /// needs enough confirmed coordinates to justify walking the asset scope.
+    private static func viewportCoverage(
+        _ bounds: NormalizedWorldMapCatalogQuery.Bounds,
+        totals: MediaTotals,
+        db: Database
+    ) throws -> ViewportCoverage {
+        let candidateLimit = sparseViewportLimit + 1
+        let longitudeRangesSQL: String
+        var prefixBindings: StatementArguments = [bounds.south, bounds.north, bounds.north]
+        if bounds.coversEveryLongitude {
+            longitudeRangesSQL = "(-180.0, 180.0)"
+        } else if bounds.crossesAntimeridian {
+            longitudeRangesSQL = "(?, 180.0), (-180.0, ?)"
+            prefixBindings += [bounds.west, bounds.east]
+        } else {
+            longitudeRangesSQL = "(?, ?)"
+            prefixBindings += [bounds.west, bounds.east]
+        }
+        let prefixSQL = """
+            \(viewportLatitudePrefixSQL), longitude_ranges(west, east) AS (VALUES \(longitudeRangesSQL))
+            """
+        let prefixMatchLimit = totals.denseJoinThreshold ?? candidateLimit
+        guard let prefix = try Row.fetchOne(db, sql: """
+            \(prefixSQL)
+            SELECT COUNT(asset_id) AS matches, COUNT(latitude) < COUNT(*) AS exhausted
+            FROM (
+                SELECT latitude_prefix.latitude, location.asset_id \(viewportLongitudeLookupSQL)
+                WHERE latitude_prefix.latitude IS NULL OR location.asset_id IS NOT NULL
+                LIMIT \(prefixMatchLimit)
+            )
+            """, arguments: prefixBindings) else { return .unrestricted }
+        let count: Int = prefix["matches"]
+        if let denseLimit = totals.denseJoinThreshold, count >= denseLimit { return .dense }
+        if prefix["exhausted"] as Bool {
+            if count == 0 { return .empty }
+            guard count < candidateLimit else { return .unrestricted }
+            return .sparse(sql: """
+                \(prefixSQL) SELECT location.asset_id \(viewportLongitudeLookupSQL)
+                WHERE location.asset_id IS NOT NULL
+                """, bindings: prefixBindings)
+        }
+
+        let latitudeLimit = min(totals.eligible, 200_000) + 1
+        // Spend the larger probe budget only after the prefix has already
+        // found a substantial sample. This still requires the full lower
+        // bound of matching coordinates before changing the join order.
+        let denseLimit = totals.denseJoinThreshold.flatMap { threshold in
+            count >= viewportLatitudeLimit / denseViewportDivisor && threshold <= latitudeLimit ? threshold : nil
+        }
+        if count >= candidateLimit, denseLimit == nil { return .unrestricted }
+
+        let coordinateIndexSQL = "FROM asset_location AS location INDEXED BY asset_location_coordinate_idx"
+        let latitudeScanSQL = """
+            \(coordinateIndexSQL)
+            WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+            """
+        var arguments: StatementArguments = [bounds.south, bounds.north, latitudeLimit]
+        let longitudeSQL = Self.longitudeWhereSQL(bounds: bounds, arguments: &arguments)
+        arguments += [denseLimit ?? candidateLimit]
+        guard let scannedMatches = try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM (
+                SELECT 1
+                FROM (SELECT longitude \(latitudeScanSQL) LIMIT ?) AS location
+                WHERE 1 = 1 \(longitudeSQL)
+                LIMIT ?
+            )
+            """, arguments: arguments) else { return .unrestricted }
+        if let denseLimit, scannedMatches >= denseLimit { return .dense }
+        if scannedMatches >= candidateLimit { return .unrestricted }
+
+        // An empty or small match set can still have unvisited coordinates.
+        let reachedLatitudeLimit = try Bool.fetchOne(db, sql: """
+            SELECT EXISTS (SELECT 1 \(latitudeScanSQL) LIMIT 1 OFFSET ?)
+            """, arguments: [bounds.south, bounds.north, latitudeLimit - 1]) ?? true
+        if reachedLatitudeLimit { return .unrestricted }
+        if scannedMatches == 0 { return .empty }
+        var bindings = StatementArguments()
+        let spatialSQL = spatialWhereSQL(bounds: bounds, arguments: &bindings)
+        return .sparse(sql: """
+            SELECT location.asset_id \(coordinateIndexSQL)
+            WHERE location.latitude IS NOT NULL AND location.longitude IS NOT NULL \(spatialSQL)
+            """, bindings: bindings)
+    }
+
+    private static func selectionCanUseCoordinateIndex(
+        latitude: ClosedRange<Double>,
+        longitude: ClosedRange<Double>,
+        scope: WorldMapMediaScope,
+        db: Database
+    ) throws -> Bool {
+        guard latitude.lowerBound > -90 || latitude.upperBound < 90
+            || longitude.lowerBound > -180 || longitude.upperBound < 180 else { return false }
+        // A small media scope is cheaper to read through the asset index.
+        // Only probe the coordinate index once the media scope is large enough.
+        let mediaProbeOffset = 2_047
+        let latitudeScanLimit = 16_384
+        let bucketLimit = 512
+        return try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM asset
+                WHERE asset.locator_state = 'current'
+                  AND asset.availability = 'available'
+                  AND \(scope.assetPredicateSQL)
+                LIMIT 1 OFFSET ?
+            ) THEN (
+                SELECT COUNT(*) < ? AND COALESCE(SUM(longitude BETWEEN ? AND ?), 0) < ?
+                FROM (
+                    SELECT longitude
+                    FROM asset_location INDEXED BY asset_location_coordinate_idx
+                    WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN ? AND ?
+                    LIMIT ?
+                )
+            ) ELSE 0 END
+            """,
+            arguments: [mediaProbeOffset, latitudeScanLimit, longitude.lowerBound, longitude.upperBound,
+                        bucketLimit, latitude.lowerBound, latitude.upperBound, latitudeScanLimit]
+        ) ?? false
+    }
+
     private static func spatialWhereSQL(
         bounds: NormalizedWorldMapCatalogQuery.Bounds?,
         arguments: inout StatementArguments
     ) -> String {
         guard let bounds else { return "" }
-        var sql = " AND location.latitude BETWEEN ? AND ?"
         arguments += [bounds.south, bounds.north]
-        guard !bounds.coversEveryLongitude else { return sql }
-        if bounds.crossesAntimeridian {
-            sql += " AND (location.longitude >= ? OR location.longitude <= ?)"
-        } else {
-            sql += " AND location.longitude BETWEEN ? AND ?"
-        }
+        return " AND location.latitude BETWEEN ? AND ?" + longitudeWhereSQL(bounds: bounds, arguments: &arguments)
+    }
+
+    private static func longitudeWhereSQL(
+        bounds: NormalizedWorldMapCatalogQuery.Bounds,
+        arguments: inout StatementArguments
+    ) -> String {
+        guard !bounds.coversEveryLongitude else { return "" }
         arguments += [bounds.west, bounds.east]
-        return sql
+        if bounds.crossesAntimeridian {
+            return " AND (location.longitude >= ? OR location.longitude <= ?)"
+        }
+        return " AND location.longitude BETWEEN ? AND ?"
     }
 
     private static func validate(_ query: WorldMapCatalogSelectionQuery) throws {
@@ -428,25 +814,33 @@ struct GRDBWorldMapCatalogRepository: Sendable {
         }
     }
 
-    private static let eligiblePhotoWhereSQL = """
-    asset.locator_state = 'current'
-    AND asset.availability = 'available'
-    AND asset.media_kind = 'image'
-    AND asset.id NOT IN (
+    private static func availableMediaWhereSQL(scope: WorldMapMediaScope) -> String {
+        """
+        asset.locator_state = 'current'
+        AND asset.availability = 'available'
+        AND \(scope.assetPredicateSQL)
+        """
+    }
+
+    private static let blockedAssetIDsSQL = """
         SELECT recycle.asset_id
         FROM recycle_entry AS recycle
         WHERE recycle.asset_id IS NOT NULL
-          AND recycle.state IN (
-              'pending', 'recycled', 'restoring', 'purging', 'purged'
-          )
-    )
-    """
+          AND recycle.state IN ('pending', 'recycled', 'restoring', 'purging', 'purged')
+        """
+
+    private static func eligibleMediaWhereSQL(scope: WorldMapMediaScope) -> String {
+        """
+        \(availableMediaWhereSQL(scope: scope))
+        AND asset.id NOT IN (\(blockedAssetIDsSQL))
+        """
+    }
 }
 
 struct GRDBWorldMapLocationBackfillRepository: Sendable {
     let database: CatalogDatabase
 
-    func fetchSnapshots() throws -> [WorldMapLocationBackfillSnapshot] {
+    func fetchSnapshots(mediaScope: WorldMapMediaScope = .photos) throws -> [WorldMapLocationBackfillSnapshot] {
         try database.pool.read { db in
             try Row.fetchAll(
                 db,
@@ -457,7 +851,11 @@ struct GRDBWorldMapLocationBackfillRepository: Sendable {
                     source.display_name,
                     source.state,
                     COUNT(asset.id) AS total_photo_count,
-                    COUNT(location.asset_id) AS inspected_photo_count,
+                    COALESCE(SUM(CASE WHEN location.asset_id IS NOT NULL AND (
+                        source.kind != 'folder' OR asset.media_kind != 'video'
+                        OR location.latitude IS NOT NULL
+                        OR asset.video_metadata_version >= \(AVFoundationFolderVideoMetadataReader.policyVersion)
+                    ) THEN 1 ELSE 0 END), 0) AS inspected_photo_count,
                     COALESCE(SUM(CASE
                         WHEN location.latitude IS NOT NULL
                          AND location.longitude IS NOT NULL THEN 1
@@ -468,7 +866,7 @@ struct GRDBWorldMapLocationBackfillRepository: Sendable {
                   ON asset.source_id = source.id
                  AND asset.locator_state = 'current'
                  AND asset.availability = 'available'
-                 AND asset.media_kind = 'image'
+                 AND \(mediaScope.assetPredicateSQL)
                  AND NOT EXISTS (
                     SELECT 1
                     FROM recycle_entry AS recycle
@@ -580,8 +978,8 @@ struct WorldMapLocationBackfillControl {
     let enqueueFolder: (UUID) throws -> Void
     let requestPhotosFullRepair: (UUID) throws -> Void
 
-    func start(sourceID: UUID) throws {
-        guard let snapshot = try repository.fetchSnapshots().first(where: {
+    func start(sourceID: UUID, mediaScope: WorldMapMediaScope = .photos) throws {
+        guard let snapshot = try repository.fetchSnapshots(mediaScope: mediaScope).first(where: {
             $0.sourceID == sourceID
         }), snapshot.sourceState == .active
         else {
@@ -1843,8 +2241,8 @@ struct AppleWorldMapPlaceSearcher: WorldMapApplePlaceSearching {
     }
 }
 
-private struct NormalizedWorldMapCatalogQuery {
-    struct Bounds {
+private struct NormalizedWorldMapCatalogQuery: Sendable {
+    struct Bounds: Sendable {
         let west: Double
         let south: Double
         let east: Double
@@ -2137,7 +2535,7 @@ struct ProductionLibraryWorkspaceService:
     let portableExportDestinationPicker: any PortableExportDestinationPicking
     let portableExportSourceIsolation: PortableExportSourceIsolationValidator
     let portableExporter: PortableCatalogExporter
-    let worldMapSnapshotCache: WorldMapSnapshotCache
+    let worldMapCatalog: GRDBWorldMapCatalogRepository
     let appVersion: String
     let clock: any JobClock
 
@@ -2286,23 +2684,23 @@ struct ProductionLibraryWorkspaceService:
     func cachedWorldMapSnapshot(
         query request: WorldMapCatalogQuery
     ) -> WorldMapCatalogSnapshot? {
-        worldMapSnapshotCache.snapshot(for: request)
+        worldMapCatalog.cachedSnapshot(query: request)
     }
 
     func fetchWorldMapSnapshot(
         query request: WorldMapCatalogQuery
     ) throws -> WorldMapCatalogSnapshot {
-        let snapshot = try GRDBWorldMapCatalogRepository(database: query.database)
-            .fetchSnapshot(query: request)
-        worldMapSnapshotCache.store(snapshot, for: request)
-        return snapshot
+        try worldMapCatalog.fetchSnapshot(query: request)
+    }
+
+    func loadWorldMapSnapshot(query request: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
+        try await worldMapCatalog.loadSnapshot(query: request)
     }
 
     func fetchWorldMapSelection(
         query request: WorldMapCatalogSelectionQuery
     ) throws -> WorldMapCatalogSelection {
-        try GRDBWorldMapCatalogRepository(database: query.database)
-            .fetchSelection(query: request)
+        try worldMapCatalog.fetchSelection(query: request)
     }
 
     func fetchWorldMapLocationBackfillSnapshots() throws
@@ -2310,6 +2708,14 @@ struct ProductionLibraryWorkspaceService:
     {
         try GRDBWorldMapLocationBackfillRepository(database: query.database)
             .fetchSnapshots()
+    }
+
+    func fetchWorldMapLocationBackfillSnapshots(mediaScope: WorldMapMediaScope) throws -> [WorldMapLocationBackfillSnapshot] {
+        try GRDBWorldMapLocationBackfillRepository(database: query.database).fetchSnapshots(mediaScope: mediaScope)
+    }
+
+    func startWorldMapLocationBackfill(sourceID: UUID, mediaScope: WorldMapMediaScope) throws {
+        try worldMapLocationBackfillControl.start(sourceID: sourceID, mediaScope: mediaScope)
     }
 
     func startWorldMapLocationBackfill(sourceID: UUID) throws {
@@ -2438,12 +2844,8 @@ struct ProductionLibraryWorkspaceService:
         }
         photosSourceMonitor.refreshRegistration()
 
-        let folderSources = try sourceRepository.fetchAllFolderSources()
-        for source in folderSources where source.state == .authorizationRequired {
-            _ = try? authorization.attemptRestoreFolderAuthorization(sourceID: source.id)
-        }
-        // Restore security-scoped sessions for reads without enqueueing a
-        // full-library reconcile for every newly activated folder source.
+        // The monitor also restores offline/authorizationRequired folders with
+        // their existing read-only bookmarks, without full-library reconciles.
         try folderSourceMonitor.synchronize(enqueueInitialReconciles: false)
     }
 
@@ -2511,7 +2913,7 @@ struct ProductionLibraryWorkspaceService:
 
     func enqueueReconcile(sourceIDs: [UUID]) throws {
         let requested = Set(sourceIDs)
-        for source in try sourceRepository.fetchAllFolderSources()
+        for source in try sourceRepository.fetchAllFolderSources(includeManagedPhoneSources: false)
             where source.state == .active && requested.contains(source.id)
         {
             let command = try FolderReconcileJobFactory.makeEnqueueCommand(
@@ -2519,7 +2921,9 @@ struct ProductionLibraryWorkspaceService:
                 sourceID: source.id,
                 notBeforeMs: clock.nowMs
             )
-            _ = try queue.enqueueOrReuseActive(command)
+            try folderSourceMonitor.requestFullReconcile(sourceID: source.id) {
+                _ = try queue.enqueueOrReuseActive(command)
+            }
         }
         for source in try photosConnection.fetchSources()
             where source.kind == .photos && source.state == .active && requested.contains(source.id)
@@ -2530,6 +2934,10 @@ struct ProductionLibraryWorkspaceService:
 
     func hasPendingCatalogReconcileJobs() throws -> Bool {
         try queue.hasBlockingReconcileWork(nowMs: clock.nowMs)
+    }
+
+    func nextCatalogReconcileRetryAtMs() throws -> Int64? {
+        try queue.nextCatalogReconcileRetryAtMs()
     }
 
     func sourceIsReconcileClean(sourceID: UUID) throws -> Bool {
@@ -2576,6 +2984,7 @@ struct ProductionLibraryWorkspaceService:
 
     func runPendingReconcileJobs(sourceIDs: Set<UUID>?) throws {
         defer { try? folderSourceMonitor.synchronize() }
+        try queue.settleRetryableJobs()
         let claim = ClaimNextInput(
             owner: "imageall-reconcile-\(UUID().uuidString.lowercased())",
             leaseDurationMs: FolderReconcileJobFactory.leaseDurationMs,
@@ -2592,6 +3001,7 @@ struct ProductionLibraryWorkspaceService:
     }
 
     func runPendingPhotosReconcileJobs(sourceIDs: Set<UUID>?) throws {
+        try queue.settleRetryableJobs()
         let claim = ClaimNextInput(
             owner: "imageall-photos-reconcile-\(UUID().uuidString.lowercased())",
             leaseDurationMs: 60_000,
@@ -2599,9 +3009,11 @@ struct ProductionLibraryWorkspaceService:
             allowedSourceIDs: sourceIDs
         )
         while let result = try executionCoordinator.claimAndExecuteOnce(claim) {
+            let expectedUnavailableSettlement = result.snapshot.state == .terminalFailed
+                && result.snapshot.lastErrorCode == .photosSourceUnavailable
             guard result.snapshot.state == .completed
                     || result.snapshot.state == .cancelled
-            else {
+                    || expectedUnavailableSettlement else {
                 throw ProductionLibraryWorkspaceError.reconcileFailed
             }
         }
@@ -2634,9 +3046,21 @@ struct ProductionLibraryWorkspaceService:
                 filter: filter,
                 sort: sort,
                 cursor: cursor,
-                limit: 100
+                limit: GRDBAssetCatalogQueryRepository.nativePageSize
             )
         )
+    }
+
+    func fetchAssetWindow(
+        filter: AssetPageFilter,
+        sort: AssetPageSort,
+        minimumItemCount: Int
+    ) throws -> AssetPageResult {
+        try query.fetchNativeAssetWindow(filter: filter, sort: sort, minimumItemCount: minimumItemCount)
+    }
+
+    func fetchLibrarySlimmingAssetIDs(filter: AssetPageFilter, sort _: AssetPageSort) throws -> [UUID] {
+        try query.fetchAssetIDs(matching: filter)
     }
 
     func fetchFavoriteStates(assetIDs: [UUID]) throws -> [UUID: MediaFavoriteState] {
@@ -2961,6 +3385,24 @@ struct ProductionLibraryWorkspaceService:
         try await assetImages.load(assetID: assetID, variant: .grid)
     }
 
+    func loadThumbnailPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await assetImages.loadPayload(assetID: assetID, variant: .grid, contentRevision: contentRevision)
+    }
+
+    func loadOriginalAspectThumbnailPayloadIfCached(
+        assetID: UUID,
+        contentRevision: Int?
+    ) async throws -> LibraryImagePayload? {
+        try await assetImages.loadOriginalAspectThumbnailPayloadIfCached(
+            assetID: assetID,
+            contentRevision: contentRevision
+        )
+    }
+
+    func loadPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        try await assetImages.loadPayload(assetID: assetID, variant: .preview, contentRevision: contentRevision)
+    }
+
     func loadThumbnailIfCached(assetID: UUID) async throws -> Data? {
         try await assetImages.loadThumbnailIfCached(assetID: assetID)
     }
@@ -3066,6 +3508,18 @@ struct ProductionLibraryWorkspaceService:
         try tags.installStandardOntologyPackage(package, timestampMs: clock.nowMs)
     }
 
+    func recordVideoTechnicalMetadata(
+        assetID: UUID, expectedRevision: Int, metadata: VideoTechnicalMetadata
+    ) throws -> Bool {
+        try query.recordPhotoKitVideoTechnicalMetadata(
+            assetID: assetID, expectedRevision: expectedRevision, metadata: metadata, timestampMs: clock.nowMs
+        )
+    }
+
+    func fetchSlimmingMemberSourceNames(assetIDs: [UUID]) throws -> [UUID: String] {
+        try query.fetchSlimmingMemberSourceNames(assetIDs: assetIDs)
+    }
+
     func fetchInspectorDetail(assetID: UUID) throws -> AssetInspectorDetail {
         try query.fetchInspectorDetail(assetID: assetID)
     }
@@ -3092,6 +3546,8 @@ struct ProductionLibraryWorkspaceService:
     }
 
     func restoreTagMutation(_ snapshot: TagMutationPriorStateSnapshot) throws {
+        // A UI or remote undo must always carry the original write revisions.
+        guard snapshot.isVersioned else { throw CatalogQueryError.tagUndoConflict }
         try tags.restorePriorStates(snapshot, timestampMs: clock.nowMs)
     }
 
@@ -3240,14 +3696,16 @@ struct LibraryAssetAbsolutePathResolver: LibraryAssetAbsolutePathResolving {
     }
 }
 
-private struct LibraryOriginalAssetLocator: Sendable {
+private struct LibraryOriginalAssetLocator: Sendable, Equatable {
     let sourceID: UUID
     let sourceKind: SourceKind
+    let sourceState: SourceState
     let locatorKind: AssetLocatorKind
     let mediaKind: MediaKind
     let relativePath: String?
     let photosLocalIdentifier: String?
     let availability: AssetAvailability
+    let contentRevision: Int
 }
 
 @MainActor
@@ -3328,7 +3786,28 @@ struct AppKitLibraryOriginalAssetOpener: LibraryOriginalAssetOpening {
 struct AppKitLibraryVideoPlaybackProvider: LibraryVideoPlaybackProviding {
     let database: CatalogDatabase
     let folderAuthorization: FolderAuthorizationCoordinator
-    let photosLibrary: PhotoKitPhotosLibraryAdapter
+    let photosLibrary: any PhotosVideoResourcePort
+
+    func downloadCloudVideoForPlayback(
+        assetID: UUID, expectedRevision: Int, grant: PhotosCloudDownloadGrant,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> LibraryVideoPlaybackResource {
+        let before = try fetchLibraryOriginalAssetLocator(database: database, assetID: assetID)
+        guard before.sourceKind == .photos, before.sourceState == .active, before.locatorKind == .photos,
+              before.mediaKind == .video, before.availability == .available,
+              before.contentRevision == expectedRevision,
+              let identifier = before.photosLocalIdentifier else {
+            throw LibraryOriginalAssetOpenError.unavailable
+        }
+        let url = try await photosLibrary.requestCloudOriginalVideoURL(
+            localIdentifier: identifier, grant: grant, onProgress: onProgress
+        )
+        try Task.checkCancellation()
+        let after = try fetchLibraryOriginalAssetLocator(database: database, assetID: assetID)
+        guard before == after, url.isFileURL else { throw LibraryOriginalAssetOpenError.unavailable }
+        // PhotoKit owns this original. Do not copy it or delete it on release.
+        return LibraryVideoPlaybackResource(url: url)
+    }
 
     func prepareVideoPlayback(assetID: UUID) async throws -> LibraryVideoPlaybackResource {
         let locator = try fetchLibraryOriginalAssetLocator(
@@ -3381,11 +3860,13 @@ private func fetchLibraryOriginalAssetLocator(
             SELECT
                 asset.source_id,
                 source.kind AS source_kind,
+                source.state AS source_state,
                 asset.locator_kind,
                 asset.media_kind,
                 asset.relative_path,
                 asset.photos_local_identifier,
-                asset.availability
+                asset.availability,
+                asset.content_revision
             FROM asset
             INNER JOIN source ON source.id = asset.source_id
             WHERE asset.id = ? AND asset.locator_state = 'current'
@@ -3394,6 +3875,7 @@ private func fetchLibraryOriginalAssetLocator(
         ),
             let sourceID = UUID(uuidString: row["source_id"]),
             let sourceKind = SourceKind(rawValue: row["source_kind"]),
+            let sourceState = SourceState(rawValue: row["source_state"]),
             let locatorKind = AssetLocatorKind(rawValue: row["locator_kind"]),
             let mediaKind = MediaKind(rawValue: row["media_kind"]),
             let availability = AssetAvailability(rawValue: row["availability"])
@@ -3403,11 +3885,13 @@ private func fetchLibraryOriginalAssetLocator(
         return LibraryOriginalAssetLocator(
             sourceID: sourceID,
             sourceKind: sourceKind,
+            sourceState: sourceState,
             locatorKind: locatorKind,
             mediaKind: mediaKind,
             relativePath: row["relative_path"],
             photosLocalIdentifier: row["photos_local_identifier"],
-            availability: availability
+            availability: availability,
+            contentRevision: row["content_revision"]
         )
     }
 }
@@ -3423,5 +3907,63 @@ private extension Array {
             index = end
         }
         return result
+    }
+}
+
+
+extension ProductionLibraryWorkspaceService {
+    private var folderImport: FolderSourceMediaImportService {
+        .init(sourceRepository: sourceRepository, bookmarkPort: FoundationSecurityScopedBookmarkAdapter())
+    }
+
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        try folderImport.importMedia(sourceID: sourceID, inputs: inputs)
+    }
+
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
+        try folderImport.interruptedImports(sourceID: sourceID)
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws {
+        try folderImport.cleanInterruptedImport(sourceID: sourceID, batchID: batchID)
+    }
+
+}
+
+struct FolderSourceMediaImportService {
+    let sourceRepository: GRDBFolderSourceAuthorizationRepository
+    let bookmarkPort: any SecurityScopedBookmarkPort
+
+    private var journalDirectory: URL {
+        URL(fileURLWithPath: sourceRepository.database.pool.path).deletingLastPathComponent()
+            .appendingPathComponent("FolderImportReceipts", isDirectory: true)
+    }
+
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
+        try withRoot(sourceID: sourceID) { root, journal in try journal.interrupted(root: root) }
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws {
+        try withRoot(sourceID: sourceID) { root, journal in try journal.clean(root: root, id: batchID) }
+    }
+
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult {
+        try withRoot(sourceID: sourceID) { root, journal in
+            try FolderMediaImporter.run(inputs: inputs, root: root, journal: journal)
+        }
+    }
+
+    private func withRoot<T>(sourceID: UUID, perform: (URL, FolderImportJournal) throws -> T) throws -> T {
+        guard case let .folder(source) = try sourceRepository.lookupSource(id: sourceID),
+              source.state == .active, !(try sourceRepository.isManagedPhoneSource(sourceID)) else {
+            throw FolderMediaImportError.invalidInput
+        }
+        let access = FolderMutationAccessService(database: sourceRepository.database, bookmarkPort: bookmarkPort)
+        return try access.withReadableSourceRoot(sourceID: sourceID) { readable in
+            try access.withWritableSourceRoot(sourceID: sourceID) { writable in
+                guard readable.standardizedFileURL.resolvingSymlinksInPath() == writable.standardizedFileURL.resolvingSymlinksInPath() else { throw FolderMediaImportError.changed }
+                return try perform(writable, FolderImportJournal(directory: journalDirectory, sourceID: sourceID))
+            }
+        }
     }
 }

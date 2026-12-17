@@ -1,15 +1,49 @@
+import AppKit
 import CoreServices
 import Foundation
 import GRDB
 
 /// Read-only file resource facts used by media classification and move probing.
+struct FolderFileResourceSnapshot: Equatable, Sendable {
+    let sizeBytes: Int64?
+    let modifiedAtNs: Int64?
+    let resourceID: Data?
+}
+
 protocol FolderFileResourceReading: Sendable {
+    func snapshot(for url: URL) -> FolderFileResourceSnapshot
     func fileSizeBytes(for url: URL) -> Int64?
     func modifiedAtNs(for url: URL) -> Int64?
     func resourceIdentifier(for url: URL) -> Data?
 }
 
+extension FolderFileResourceReading {
+    func snapshot(for url: URL) -> FolderFileResourceSnapshot {
+        FolderFileResourceSnapshot(
+            sizeBytes: fileSizeBytes(for: url),
+            modifiedAtNs: modifiedAtNs(for: url),
+            resourceID: resourceIdentifier(for: url)
+        )
+    }
+}
+
 struct FoundationFolderFileResourceReader: FolderFileResourceReading, Sendable {
+    func snapshot(for url: URL) -> FolderFileResourceSnapshot {
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey]) {
+            return FolderFileResourceSnapshot(
+                sizeBytes: values.fileSize.map(Int64.init),
+                modifiedAtNs: values.contentModificationDate.map(Self.nanoseconds),
+                resourceID: Self.identifierData(values.fileResourceIdentifier)
+            )
+        }
+        // Some providers fail a combined request even if individual facts are readable.
+        return FolderFileResourceSnapshot(
+            sizeBytes: fileSizeBytes(for: url),
+            modifiedAtNs: modifiedAtNs(for: url),
+            resourceID: resourceIdentifier(for: url)
+        )
+    }
+
     func fileSizeBytes(for url: URL) -> Int64? {
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
               let size = values.fileSize
@@ -25,14 +59,19 @@ struct FoundationFolderFileResourceReader: FolderFileResourceReading, Sendable {
         else {
             return nil
         }
-        return Int64(date.timeIntervalSince1970 * 1_000_000_000)
+        return Self.nanoseconds(date)
     }
 
     func resourceIdentifier(for url: URL) -> Data? {
         let values = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey])
-        guard let object = values?.fileResourceIdentifier else {
-            return nil
-        }
+        return Self.identifierData(values?.fileResourceIdentifier)
+    }
+
+    private static func nanoseconds(_ date: Date) -> Int64 {
+        Int64(date.timeIntervalSince1970 * 1_000_000_000)
+    }
+
+    private static func identifierData(_ object: Any?) -> Data? {
         if let data = object as? Data {
             return data
         }
@@ -59,6 +98,13 @@ struct FoundationEnumerationResourceReader: FolderEnumerationResourceReading, Se
     }
 }
 
+struct FolderSourceDirtyRevision {
+    let generation: Int
+    let previousEpoch: Int
+    let dirtyEpoch: Int
+    let insertedJobID: UUID?
+}
+
 struct FolderSourceDirtyTrigger: Sendable {
     let database: CatalogDatabase
     let clock: any JobClock
@@ -76,19 +122,28 @@ struct FolderSourceDirtyTrigger: Sendable {
 
     @discardableResult
     func recordEventBatch(sourceID: UUID, eventCount: Int) throws -> Bool {
+        try recordRevision(sourceID: sourceID, eventCount: eventCount) != nil
+    }
+
+    func recordRevision(sourceID: UUID, eventCount: Int) throws -> FolderSourceDirtyRevision? {
         let delta = max(1, eventCount)
         return try database.pool.write { db in
             let sourceIDString = sourceID.uuidString.lowercased()
-            try db.execute(
+            guard let row = try Row.fetchOne(
+                db,
                 sql: """
                 UPDATE source SET dirty_epoch = dirty_epoch + ?, updated_at_ms = ?
                 WHERE id = ? AND kind = 'folder' AND state = 'active'
+                      AND id NOT IN (SELECT source_id FROM phone_library_source)
+                RETURNING scan_generation, dirty_epoch
                 """,
                 arguments: [delta, clock.nowMs, sourceIDString]
+            ) else { return nil }
+            let dirtyEpoch: Int = row["dirty_epoch"]
+            return FolderSourceDirtyRevision(
+                generation: row["scan_generation"], previousEpoch: dirtyEpoch - delta, dirtyEpoch: dirtyEpoch,
+                insertedJobID: try enqueueIfNeeded(sourceID: sourceID, db: db)
             )
-            guard db.changesCount == 1 else { return false }
-            try enqueueIfNeeded(sourceID: sourceID, db: db)
-            return true
         }
     }
 
@@ -101,6 +156,7 @@ struct FolderSourceDirtyTrigger: Sendable {
                 SELECT EXISTS(
                     SELECT 1 FROM source
                     WHERE id = ? AND kind = 'folder' AND state = 'active'
+                      AND id NOT IN (SELECT source_id FROM phone_library_source)
                 )
                 """,
                 arguments: [sourceID.uuidString.lowercased()]
@@ -109,12 +165,12 @@ struct FolderSourceDirtyTrigger: Sendable {
             if try SourceReconcileFreshnessSQL.isSourceReconcileClean(sourceID: sourceID, db: db) {
                 return false
             }
-            try enqueueIfNeeded(sourceID: sourceID, db: db)
+            _ = try enqueueIfNeeded(sourceID: sourceID, db: db)
             return true
         }
     }
 
-    private func enqueueIfNeeded(sourceID: UUID, db: Database) throws {
+    private func enqueueIfNeeded(sourceID: UUID, db: Database) throws -> UUID? {
         let coalescingKey = FolderReconcileJobFactory.coalescingKey(sourceID: sourceID)
         let activeJobExists = try Bool.fetchOne(
             db,
@@ -127,13 +183,14 @@ struct FolderSourceDirtyTrigger: Sendable {
             """,
             arguments: [coalescingKey]
         ) ?? false
-        guard !activeJobExists else { return }
+        guard !activeJobExists else { return nil }
         let command = try FolderReconcileJobFactory.makeEnqueueCommand(
             jobID: idGenerator(),
             sourceID: sourceID,
             notBeforeMs: clock.nowMs
         )
         try JobInsertInTransaction.insertPendingJob(db, command: command, nowMs: clock.nowMs)
+        return command.id
     }
 }
 
@@ -155,6 +212,13 @@ struct FolderFileSystemEventFlags: OptionSet, Sendable {
 struct FolderFileSystemEventBatch: Sendable {
     let eventCount: Int
     let flags: FolderFileSystemEventFlags
+    let exactFilePaths: [String]?
+
+    init(eventCount: Int, flags: FolderFileSystemEventFlags, exactFilePaths: [String]? = nil) {
+        self.eventCount = eventCount
+        self.flags = flags
+        self.exactFilePaths = exactFilePaths
+    }
 }
 
 protocol FolderFileSystemEventStream: AnyObject, Sendable {
@@ -180,6 +244,19 @@ struct FoundationFolderFileSystemEventStreamFactory: FolderFileSystemEventStream
         self.latency = latency
     }
 
+    static func allowsExactFileHint(_ rawFlags: FSEventStreamEventFlags) -> Bool {
+        let file = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+        let changes = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
+        )
+        // Coalesced file writes can carry inode or extended attribute changes.
+        // Rename, link, directory and stream-loss events still require traversal.
+        let allowed = file | changes | FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemXattrMod
+        )
+        return rawFlags & file != 0 && rawFlags & changes != 0 && rawFlags & ~allowed == 0
+    }
+
     func start(
         rootURL: URL,
         onEventBatch: @escaping @Sendable (FolderFileSystemEventBatch) -> Void
@@ -201,13 +278,14 @@ private final class FolderFileSystemEventCallbackBox: @unchecked Sendable {
 }
 
 private let folderFileSystemEventCallback: FSEventStreamCallback = {
-    _, info, eventCount, _, rawFlags, _ in
+    _, info, eventCount, eventPaths, rawFlags, _ in
     guard let info else { return }
     let callback = Unmanaged<FolderFileSystemEventCallbackBox>
         .fromOpaque(info)
         .takeUnretainedValue()
         .callback
-    let flags = UnsafeBufferPointer(start: rawFlags, count: eventCount).reduce(
+    let eventFlags = UnsafeBufferPointer(start: rawFlags, count: eventCount)
+    let flags = eventFlags.reduce(
         into: FolderFileSystemEventFlags()
     ) { aggregate, rawFlag in
         if rawFlag & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
@@ -229,7 +307,17 @@ private let folderFileSystemEventCallback: FSEventStreamCallback = {
             aggregate.insert(.unmounted)
         }
     }
-    callback(FolderFileSystemEventBatch(eventCount: eventCount, flags: flags))
+    let exactFilePaths: [String]?
+    if (1...FolderIncrementalReconcileTracker.pathLimit).contains(eventCount),
+       flags.isEmpty, eventFlags.allSatisfy(FoundationFolderFileSystemEventStreamFactory.allowsExactFileHint) {
+        let paths = UnsafeBufferPointer(
+            start: eventPaths.assumingMemoryBound(to: Optional<UnsafePointer<CChar>>.self), count: eventCount
+        )
+        exactFilePaths = paths.compactMap { $0.flatMap { String(validatingUTF8: $0) } }
+    } else {
+        exactFilePaths = nil
+    }
+    callback(FolderFileSystemEventBatch(eventCount: eventCount, flags: flags, exactFilePaths: exactFilePaths))
 }
 
 private final class FoundationFolderFileSystemEventStream: FolderFileSystemEventStream, @unchecked Sendable {
@@ -307,15 +395,18 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
     }
 
     private final class Session {
+        let id: UUID
         let stream: any FolderFileSystemEventStream
         let rootURL: URL
         let bookmarkPort: any SecurityScopedBookmarkPort
 
         init(
+            id: UUID,
             stream: any FolderFileSystemEventStream,
             rootURL: URL,
             bookmarkPort: any SecurityScopedBookmarkPort
         ) {
+            self.id = id
             self.stream = stream
             self.rootURL = rootURL
             self.bookmarkPort = bookmarkPort
@@ -332,8 +423,15 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
     private let rootValidator: FolderRootValidator
     private let dirtyTrigger: FolderSourceDirtyTrigger
     private let streamFactory: any FolderFileSystemEventStreamFactory
+    private let incrementalTracker: FolderIncrementalReconcileTracker?
     private let clock: any JobClock
     private let lock = NSLock()
+    private let operationLock = NSRecursiveLock()
+    private let volumeNotificationCenter: NotificationCenter?
+    private let recoveryQueue = DispatchQueue(label: "com.imageall.folder-source-recovery", qos: .utility)
+    private var mountObserver: (any NSObjectProtocol)?
+    private var unmountObserver: (any NSObjectProtocol)?
+    private var monitoringGeneration: UUID?
     private var sessions: [UUID: Session] = [:]
     private var onChange: (@Sendable () -> Void)?
 
@@ -343,7 +441,9 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
         rootValidator: FolderRootValidator,
         dirtyTrigger: FolderSourceDirtyTrigger,
         streamFactory: any FolderFileSystemEventStreamFactory,
-        clock: any JobClock = SystemJobClock()
+        clock: any JobClock = SystemJobClock(),
+        volumeNotificationCenter: NotificationCenter? = nil,
+        incrementalTracker: FolderIncrementalReconcileTracker? = nil
     ) {
         self.repository = repository
         self.bookmarkPort = bookmarkPort
@@ -351,6 +451,8 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
         self.dirtyTrigger = dirtyTrigger
         self.streamFactory = streamFactory
         self.clock = clock
+        self.volumeNotificationCenter = volumeNotificationCenter
+        self.incrementalTracker = incrementalTracker
     }
 
     deinit {
@@ -361,31 +463,95 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
         onChange: @escaping @Sendable () -> Void,
         enqueueInitialReconciles: Bool = true
     ) throws {
+        operationLock.lock()
+        defer { operationLock.unlock() }
         lock.withLock { self.onChange = onChange }
+        if mountObserver == nil, let volumeNotificationCenter {
+            let generation = UUID()
+            monitoringGeneration = generation
+            mountObserver = volumeNotificationCenter.addObserver(
+                forName: NSWorkspace.didMountNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.incrementalTracker?.invalidateAll()
+                self?.recoveryQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.operationLock.withLock {
+                        guard self.monitoringGeneration == generation else { return }
+                        try? self.synchronize(enqueueInitialReconciles: false)
+                    }
+                }
+            }
+            unmountObserver = volumeNotificationCenter.addObserver(
+                forName: NSWorkspace.didUnmountNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.incrementalTracker?.invalidateAll()
+            }
+        }
         try synchronize(enqueueInitialReconciles: enqueueInitialReconciles)
     }
 
     func synchronize(enqueueInitialReconciles: Bool = true) throws {
-        let activeSources = try repository.fetchAllFolderSources().filter { $0.state == .active }
-        let activeIDs = Set(activeSources.map(\.id))
-        let removedSessions = lock.withLock { () -> [Session] in
-            let removed = sessions.compactMap { activeIDs.contains($0.key) ? nil : $0.value }
+        operationLock.lock()
+        defer { operationLock.unlock() }
+        var sources: [StoredFolderSourceRecord] = []
+        for (source, isManagedPhoneSource) in try repository.fetchFolderMonitoringSources()
+            where source.state != .disabled
+        {
+            if isManagedPhoneSource {
+                // Restore only root access on volume events. Never watch/enumerate archive contents.
+                let state: SourceState
+                do {
+                    let resolved = try bookmarkPort.resolveBookmark(source.bookmark)
+                    guard bookmarkPort.startAccessing(resolved.url) else { throw StartFailure(sourceState: .authorizationRequired) }
+                    defer { bookmarkPort.stopAccessing(resolved.url) }
+                    guard case .valid = rootValidator.validateRoot(at: resolved.url) else { throw StartFailure(sourceState: .unavailable) }
+                    if resolved.isStale {
+                        try repository.replaceStaleBookmark(sourceID: source.id,
+                            bookmark: bookmarkPort.createReadOnlyBookmark(for: resolved.url), nowMs: clock.nowMs)
+                    }
+                    state = .active
+                } catch { state = (error as? StartFailure)?.sourceState ?? .unavailable }
+                if try repository.updateObservedAccessState(sourceID: source.id, state: state, nowMs: clock.nowMs) { notifyChange() }
+            } else { sources.append(source) }
+        }
+        let activeIDs = Set(sources.filter { $0.state == .active }.map(\.id))
+        let removedSessions = lock.withLock {
+            let removed = sessions.filter { !activeIDs.contains($0.key) }
             sessions = sessions.filter { activeIDs.contains($0.key) }
             return removed
         }
-        removedSessions.forEach { $0.stop() }
+        for (sourceID, session) in removedSessions {
+            incrementalTracker?.start(sourceID: sourceID, session: nil)
+            session.stop()
+        }
 
-        for source in activeSources {
+        for source in sources {
             let alreadyWatching = lock.withLock { sessions[source.id] != nil }
             guard !alreadyWatching else { continue }
             do {
                 let session = try makeSession(for: source)
-                lock.withLock { sessions[source.id] = session }
+                let restored: Bool
+                do {
+                    if source.state == .active {
+                        restored = false
+                    } else {
+                        restored = try repository.updateObservedAccessState(
+                            sourceID: source.id, state: .active, nowMs: clock.nowMs
+                        )
+                    }
+                } catch {
+                    session.stop()
+                    throw error
+                }
                 guard isActiveFolderSource(source.id) else {
-                    let removed = lock.withLock { sessions.removeValue(forKey: source.id) }
-                    removed?.stop()
+                    session.stop()
                     continue
                 }
+                lock.withLock { sessions[source.id] = session }
+                if let incrementalTracker, let root = FolderIncrementalRoot(session.rootURL) {
+                    incrementalTracker.start(sourceID: source.id, session: .init(id: session.id, root: root))
+                }
+                if restored { notifyChange() }
                 // Soft auth restore may activate many large folders at once. Keep
                 // security-scoped sessions alive for reads, but skip the initial
                 // reconcile storm that freezes sidebar navigation.
@@ -395,24 +561,46 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
                 }
             } catch {
                 let sourceState = (error as? StartFailure)?.sourceState ?? .unavailable
-                try? repository.updateSourceState(
+                let changed = try? repository.updateObservedAccessState(
                     sourceID: source.id,
                     state: sourceState,
                     nowMs: clock.nowMs
                 )
-                notifyChange()
+                if changed == true { notifyChange() }
             }
         }
     }
 
     func stop() {
-        let stoppedSessions = lock.withLock { () -> [Session] in
-            let stopped = Array(sessions.values)
+        operationLock.lock()
+        defer { operationLock.unlock() }
+        monitoringGeneration = nil
+        if let mountObserver {
+            volumeNotificationCenter?.removeObserver(mountObserver)
+            self.mountObserver = nil
+        }
+        if let unmountObserver {
+            volumeNotificationCenter?.removeObserver(unmountObserver)
+            self.unmountObserver = nil
+        }
+        let stoppedSessions = lock.withLock {
+            let stopped = sessions
             sessions.removeAll()
             onChange = nil
             return stopped
         }
-        stoppedSessions.forEach { $0.stop() }
+        for (sourceID, session) in stoppedSessions {
+            incrementalTracker?.start(sourceID: sourceID, session: nil)
+            session.stop()
+        }
+    }
+
+    func requestFullReconcile(sourceID: UUID, enqueue: () throws -> Void) rethrows {
+        if let incrementalTracker {
+            try incrementalTracker.requestFull(sourceID: sourceID, enqueue: enqueue)
+        } else {
+            try enqueue()
+        }
     }
 
     private func makeSession(for source: StoredFolderSourceRecord) throws -> Session {
@@ -441,19 +629,24 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
                     nowMs: clock.nowMs
                 )
             }
+            let sessionID = UUID()
             let stream = try streamFactory.start(rootURL: resolved.url) { [weak self] batch in
-                self?.handle(batch: batch, sourceID: source.id)
+                self?.handle(batch: batch, sourceID: source.id, sessionID: sessionID)
             }
-            return Session(stream: stream, rootURL: resolved.url, bookmarkPort: bookmarkPort)
+            return Session(id: sessionID, stream: stream, rootURL: resolved.url, bookmarkPort: bookmarkPort)
         } catch {
             bookmarkPort.stopAccessing(resolved.url)
             throw error
         }
     }
 
-    private func handle(batch: FolderFileSystemEventBatch, sourceID: UUID) {
+    private func handle(batch: FolderFileSystemEventBatch, sourceID: UUID, sessionID: UUID) {
+        operationLock.lock()
+        defer { operationLock.unlock() }
+        guard lock.withLock({ sessions[sourceID]?.id == sessionID }) else { return }
         if batch.flags.indicatesRootUnavailable {
-            try? repository.updateSourceState(
+            incrementalTracker?.start(sourceID: sourceID, session: nil)
+            try? repository.updateObservedAccessState(
                 sourceID: sourceID,
                 state: .unavailable,
                 nowMs: clock.nowMs
@@ -464,12 +657,15 @@ final class FolderSourceMonitoringCoordinator: @unchecked Sendable {
             return
         }
 
-        if (try? dirtyTrigger.recordEventBatch(
-            sourceID: sourceID,
-            eventCount: batch.eventCount
-        )) == true {
-            notifyChange()
+        let changed: Bool?
+        if let incrementalTracker {
+            changed = try? incrementalTracker.recordEvents(sourceID: sourceID, sessionID: sessionID, batch: batch) {
+                try dirtyTrigger.recordRevision(sourceID: sourceID, eventCount: batch.eventCount)
+            }
+        } else {
+            changed = try? dirtyTrigger.recordEventBatch(sourceID: sourceID, eventCount: batch.eventCount)
         }
+        if changed == true { notifyChange() }
     }
 
     private func notifyChange() {

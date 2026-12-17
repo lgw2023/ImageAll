@@ -123,12 +123,3 @@ struct DerivedImageOpenedFingerprint: Equatable, Sendable {
     let modifiedAtNs: Int64
     let resourceID: Data?
 }
-
-struct DerivedImageEncodedArtifact: Equatable, Sendable {
-    let bytes: Data
-    let byteSize: Int64
-    let sha256: Data
-    let storageFormat: DerivedImageStorageFormat
-    let pixelWidth: Int
-    let pixelHeight: Int
-}

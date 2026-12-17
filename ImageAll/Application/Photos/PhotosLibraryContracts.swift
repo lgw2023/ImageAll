@@ -122,10 +122,18 @@ enum PhotosLibraryUnavailabilityReason: Equatable, Sendable {
 }
 
 protocol PhotosLibraryAvailabilityObserverPort: Sendable {
+    /// Returns the current PhotoKit availability before observation starts.
+    /// PhotoKit only reports transitions to observers, so an app launched while
+    /// the system library is already unavailable must preflight this state.
+    func currentUnavailabilityReason() -> PhotosLibraryUnavailabilityReason?
     func startObservingAvailability(
         _ onUnavailable: @escaping @Sendable (PhotosLibraryUnavailabilityReason) -> Void
     )
     func stopObservingAvailability()
+}
+
+extension PhotosLibraryAvailabilityObserverPort {
+    func currentUnavailabilityReason() -> PhotosLibraryUnavailabilityReason? { nil }
 }
 
 protocol PhotosCloudPreviewPort: Sendable {
@@ -247,4 +255,51 @@ extension PhotosLibraryMutationPort {
         }
         return facts
     }
+}
+
+/// Local browsing never grants network access. Only an explicit foreground action
+/// may obtain the original video through the separate grant-bearing operation.
+protocol PhotosVideoResourcePort: Sendable {
+    func requestOriginalVideoURL(localIdentifier: String) async throws -> URL
+    func requestCloudOriginalVideoURL(
+        localIdentifier: String, grant: PhotosCloudDownloadGrant,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL
+}
+
+enum PhotosVideoResourceError: Error, Equatable, Sendable {
+    case unsupportedAssetRepresentation
+    case insufficientSpace
+}
+
+/// The complete encoded PHAssetResourceType.video resource, never a playback URL
+/// or fullSizeVideo (edited rendition). Implementations must forbid networking.
+struct PhotosOriginalVideoDigest: Sendable, Equatable {
+    let sha256: Data
+    let byteCount: Int64
+    let resourceIdentity: String
+    let hasAdjustments: Bool
+}
+
+protocol PhotosOriginalVideoContentPort: Sendable {
+    func requestLocalOriginalVideoDigest(
+        localIdentifier: String,
+        checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void
+    ) throws -> PhotosOriginalVideoDigest
+}
+
+struct PhotosLocalVideoAnalysisSource: Sendable {
+    let url: URL
+    let durationMs: Int64
+    let mediaType: String
+    let resourceIdentity: String
+}
+
+/// Executes while the adapter retains and validates a local original resource.
+/// No cloud grant is accepted; a cloud-only resource must fail without download.
+protocol PhotosVideoAnalysisSourcePort: Sendable {
+    func withLocalVideoAnalysisSource<T>(localIdentifier: String,
+        checkCancellation: () throws -> Void,
+        perform: (PhotosLocalVideoAnalysisSource) throws -> T) throws -> T
 }

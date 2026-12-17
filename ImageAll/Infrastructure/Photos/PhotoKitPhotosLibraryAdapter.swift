@@ -1,15 +1,21 @@
 import AppKit
 import AVFoundation
+import CryptoKit
 import Foundation
+import OSLog
 import Photos
 
 final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, PhotosChangeHistoryPort,
     PhotosChangeObserverPort, PhotosLibraryAvailabilityObserverPort, PhotosCloudPreviewPort,
-    PhotosOriginalContentPort, PhotosFeaturePrintImagePort,
+    PhotosOriginalContentPort, PhotosOriginalVideoContentPort, PhotosFeaturePrintImagePort, PhotosVideoResourcePort, PhotosVideoAnalysisSourcePort,
     PHPhotoLibraryChangeObserver,
     PHPhotoLibraryAvailabilityObserver,
     @unchecked Sendable
 {
+    private static let logger = Logger(
+        subsystem: "com.gwlee.ImageAll",
+        category: "PhotosLibraryAccess"
+    )
     private let imageManager = PHCachingImageManager()
     private let interactiveIOGate: InteractiveIOPriorityGate?
     private let observerLock = NSLock()
@@ -179,15 +185,14 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
         let changes: PHPersistentChangeFetchResult
         do {
             changes = try PHPhotoLibrary.shared().fetchPersistentChanges(since: decodedToken)
-        } catch let error as PhotosLibraryError {
-            throw error
         } catch {
-            throw PhotosLibraryError.changeTokenInvalid
+            throw Self.mapPersistentChangeError(error)
         }
 
-        do {
-            for change in changes {
-                func processChange() throws {
+        for change in changes {
+            let batch: PhotosPersistentChangeBatch
+            do {
+                batch = try {
                     let details = try change.changeDetails(for: .asset)
                     let changedIdentifiers = details.insertedLocalIdentifiers
                         .union(details.updatedLocalIdentifiers)
@@ -196,25 +201,65 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
                     // metadata resolution (empty resources, unsupported UTI, transient cloud
                     // eviction) must not be treated as deletions — full generation remains
                     // the sole unseen → missing convergence path.
-                    try onBatch(Self.makePersistentChangeBatch(
+                    return Self.makePersistentChangeBatch(
                         upsertedAssets: upsertedAssets,
                         deletedLocalIdentifiers: details.deletedLocalIdentifiers,
                         changeToken: try self.archiveChangeToken(change.changeToken)
-                    ))
+                    )
+                }()
+            } catch {
+                throw Self.mapPersistentChangeError(error)
+            }
+
+            // Keep caller failures outside the PhotoKit mapping boundary. A
+            // catalog transaction failure is a local persistence failure, not
+            // evidence that the Photos history token is invalid.
+            if let interactiveIOGate {
+                try interactiveIOGate.withBackgroundWork {
+                    try onBatch(batch)
                 }
-                if let interactiveIOGate {
-                    try interactiveIOGate.withBackgroundWork {
-                        try processChange()
-                    }
-                } else {
-                    try processChange()
+            } else {
+                try onBatch(batch)
+            }
+        }
+    }
+
+    static func mapPersistentChangeError(_ error: Error) -> PhotosLibraryError {
+        if let photosLibraryError = error as? PhotosLibraryError {
+            return photosLibraryError
+        }
+
+        var pending = [error as NSError]
+        var visited = Set<ObjectIdentifier>()
+        while let current = pending.popLast() {
+            guard visited.insert(ObjectIdentifier(current)).inserted else { continue }
+            if current.domain == PHPhotosErrorDomain {
+                switch current.code {
+                case PHPhotosError.Code.persistentChangeTokenExpired.rawValue,
+                     PHPhotosError.Code.persistentChangeDetailsUnavailable.rawValue:
+                    return .changeTokenInvalid
+                case PHPhotosError.Code.accessRestricted.rawValue:
+                    return .authorizationRestricted
+                case PHPhotosError.Code.accessUserDenied.rawValue:
+                    return .authorizationDenied
+                default:
+                    break
                 }
             }
-        } catch let error as PhotosLibraryError {
-            throw error
-        } catch {
-            throw PhotosLibraryError.changeTokenInvalid
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                pending.append(underlying)
+            }
         }
+
+        let error = error as NSError
+        logger.error(
+            "Persistent Photos history backend unavailable: domain=\(error.domain, privacy: .public) code=\(error.code)"
+        )
+        // Persistent-history fetches do not write ImageAll data. Any remaining
+        // PhotoKit/XPC/Core Data backend error means the current system library
+        // cannot be read now; it must not be reported as an ImageAll save error
+        // or trigger an unnecessary full replay.
+        return .libraryUnavailable
     }
 
     static func makePersistentChangeBatch(
@@ -272,14 +317,23 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
         }
     }
 
+    func currentUnavailabilityReason() -> PhotosLibraryUnavailabilityReason? {
+        Self.mapUnavailabilityReason(PHPhotoLibrary.shared().unavailabilityReason)
+    }
+
     func photoLibraryDidBecomeUnavailable(_ photoLibrary: PHPhotoLibrary) {
-        let error = photoLibrary.unavailabilityReason as NSError?
-        let reason: PhotosLibraryUnavailabilityReason =
-            error?.code == PHPhotosError.Code.switchingSystemPhotoLibrary.rawValue
-                ? .systemLibrarySwitch
-                : .other
+        let reason = Self.mapUnavailabilityReason(photoLibrary.unavailabilityReason) ?? .other
         let callback = observerLock.withLock { onLibraryUnavailable }
         callback?(reason)
+    }
+
+    private static func mapUnavailabilityReason(
+        _ reason: (any Error)?
+    ) -> PhotosLibraryUnavailabilityReason? {
+        guard let error = reason as NSError? else { return nil }
+        return error.code == PHPhotosError.Code.switchingSystemPhotoLibrary.rawValue
+            ? .systemLibrarySwitch
+            : .other
     }
 
     func stopObservingAvailability() {
@@ -387,6 +441,20 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
     }
 
     func requestOriginalVideoURL(localIdentifier: String) async throws -> URL {
+        try await requestVideoURL(localIdentifier: localIdentifier,
+                                  options: Self.makeLocalOnlyOriginalVideoRequestOptions())
+    }
+
+    func requestCloudOriginalVideoURL(
+        localIdentifier: String, grant: PhotosCloudDownloadGrant,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        try await requestVideoURL(localIdentifier: localIdentifier,
+                                  options: Self.makeCloudOriginalVideoRequestOptions(
+                                    grant: grant, onProgress: onProgress))
+    }
+
+    private func requestVideoURL(localIdentifier: String, options: PHVideoRequestOptions) async throws -> URL {
         guard authorizationState() == .authorized else {
             throw PhotosLibraryError.authorizationDenied
         }
@@ -395,28 +463,35 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
             throw PhotosLibraryError.libraryUnavailable
         }
 
+        let allowsNetwork = options.isNetworkAccessAllowed
         let cancellation = PhotoKitImageRequestCancellation(manager: imageManager)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let completion = OneShotContinuation(continuation)
                 let requestID = imageManager.requestAVAsset(
                     forVideo: asset,
-                    options: Self.makeLocalOnlyOriginalVideoRequestOptions()
+                    options: options
                 ) { avAsset, _, info in
-                    if let url = (avAsset as? AVURLAsset)?.url {
-                        completion.resume(returning: url)
+                    if (info?[PHImageCancelledKey] as? Bool) == true {
+                        completion.resume(throwing: CancellationError())
                         return
                     }
-                    if (info?[PHImageResultIsInCloudKey] as? Bool) == true {
+                    if !allowsNetwork, avAsset == nil,
+                       (info?[PHImageResultIsInCloudKey] as? Bool) == true {
                         completion.resume(throwing: PhotosLibraryError.cloudOnly)
                         return
                     }
                     if let error = info?[PHImageErrorKey] as? Error {
-                        completion.resume(throwing: error)
+                        completion.resume(throwing: Self.mapVideoRequestError(error))
                         return
                     }
-                    if (info?[PHImageCancelledKey] as? Bool) == true {
-                        completion.resume(throwing: CancellationError())
+                    if let avAsset {
+                        do { completion.resume(returning: try Self.localOriginalVideoURL(avAsset)) }
+                        catch { completion.resume(throwing: error) }
+                        return
+                    }
+                    if (info?[PHImageResultIsInCloudKey] as? Bool) == true {
+                        completion.resume(throwing: PhotosLibraryError.cloudOnly)
                         return
                     }
                     completion.resume(throwing: PhotosLibraryError.libraryUnavailable)
@@ -428,6 +503,22 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
         } onCancel: {
             cancellation.cancel()
         }
+    }
+
+    static func localOriginalVideoURL(_ asset: AVAsset) throws -> URL {
+        guard let url = (asset as? AVURLAsset)?.url, url.isFileURL else {
+            throw PhotosVideoResourceError.unsupportedAssetRepresentation
+        }
+        return url
+    }
+
+    static func mapVideoRequestError(_ error: Error) -> Error {
+        let nsError = error as NSError
+        if (nsError.domain == PHPhotosErrorDomain && nsError.code == PHPhotosError.Code.notEnoughSpace.rawValue)
+            || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError) {
+            return PhotosVideoResourceError.insufficientSpace
+        }
+        return error
     }
 
     static func makeOriginalContentEditingInputRequestOptions() -> PHContentEditingInputRequestOptions {
@@ -496,6 +587,148 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
         options.isSynchronous = true
         options.isNetworkAccessAllowed = true
         return options
+    }
+
+    func withLocalVideoAnalysisSource<T>(localIdentifier: String,
+        checkCancellation: () throws -> Void,
+        perform: (PhotosLocalVideoAnalysisSource) throws -> T) throws -> T {
+        try checkCancellation()
+        guard authorizationState() == .authorized else { throw PhotosLibraryError.authorizationDenied }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject,
+              asset.mediaType == .video, asset.duration.isFinite, asset.duration > 0,
+              asset.duration < 1_000_000_000 else { throw PhotosLibraryError.libraryUnavailable }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let index = Self.originalVideoResourceIndex(types: resources.map { $0.type.rawValue }) else {
+            throw PhotosVideoResourceError.unsupportedAssetRepresentation
+        }
+        let identity = try Self.originalVideoIdentity(asset: asset, resources: resources)
+        let state = PhotosVideoAnalysisRequestState()
+        let request = imageManager.requestAVAsset(forVideo: asset,
+            options: Self.makeLocalOnlyOriginalVideoRequestOptions()) { result, _, info in
+                if (info?[PHImageCancelledKey] as? Bool) == true {
+                    state.complete(.failure(CancellationError()))
+                } else if result == nil, (info?[PHImageResultIsInCloudKey] as? Bool) == true {
+                    state.complete(.failure(PhotosLibraryError.cloudOnly))
+                } else if let error = info?[PHImageErrorKey] as? Error {
+                    let ns = error as NSError
+                    if ns.domain == PHPhotosErrorDomain && ns.code == PHPhotosError.Code.networkAccessRequired.rawValue {
+                        state.complete(.failure(PhotosLibraryError.cloudOnly))
+                    } else { state.complete(.failure(Self.mapVideoRequestError(error))) }
+                } else if let result { state.complete(.success(result)) }
+                else { state.complete(.failure(PhotosLibraryError.libraryUnavailable)) }
+            }
+        defer { imageManager.cancelImageRequest(request) }
+        do {
+            let avAsset = try state.wait(checkCancellation: checkCancellation)
+            let url = try Self.localOriginalVideoURL(avAsset)
+            let source = PhotosLocalVideoAnalysisSource(url: url,
+                durationMs: Int64((asset.duration * 1_000).rounded()),
+                mediaType: resources[index].uniformTypeIdentifier, resourceIdentity: identity)
+            return try withExtendedLifetime(avAsset) {
+                try checkCancellation()
+                let value = try perform(source)
+                try checkCancellation()
+                guard authorizationState() == .authorized else { throw PhotosLibraryError.authorizationDenied }
+                guard let current = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject,
+                      current.mediaType == .video,
+                      try Self.originalVideoIdentity(asset: current,
+                        resources: PHAssetResource.assetResources(for: current)) == identity else {
+                    throw FingerprintCompletionError.sourceChanged
+                }
+                return value
+            }
+        } catch {
+            state.complete(.failure(error))
+            throw error
+        }
+    }
+
+    func requestLocalOriginalVideoDigest(
+        localIdentifier: String, checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void
+    ) throws -> PhotosOriginalVideoDigest {
+        try checkCancellation()
+        guard authorizationState() == .authorized else { throw PhotosLibraryError.authorizationDenied }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject,
+              asset.mediaType == .video else { throw PhotosLibraryError.libraryUnavailable }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let index = Self.originalVideoResourceIndex(types: resources.map { $0.type.rawValue }) else {
+            throw FingerprintCompletionError.ineligible
+        }
+        let identity = try Self.originalVideoIdentity(asset: asset, resources: resources)
+        let hasAdjustments = resources.contains {
+            $0.type == .adjustmentData || $0.type == .fullSizeVideo || $0.type == .adjustmentBaseVideo
+        }
+        let state = PhotosOriginalVideoStreamState()
+        let manager = PHAssetResourceManager.default()
+        let request = manager.requestData(for: resources[index],
+            options: Self.makeLocalOnlyVideoResourceRequestOptions(),
+            dataReceivedHandler: { state.receive($0) }, completionHandler: { state.complete($0) })
+        do {
+            var lastBytes: Int64 = -1
+            var lastActivity = Date()
+            while true {
+                try checkCancellation()
+                let snapshot = state.snapshot()
+                if snapshot.byteCount != lastBytes {
+                    lastBytes = snapshot.byteCount
+                    lastActivity = Date()
+                    onByteProgress(snapshot.byteCount, 0) // PhotoKit has no public resource length.
+                }
+                if snapshot.finished { break }
+                guard Date().timeIntervalSince(lastActivity) < 300 else {
+                    throw PhotosLibraryError.libraryUnavailable
+                }
+                _ = state.completion.wait(timeout: .now() + 0.1)
+            }
+            let result = try state.finalDigest()
+            try checkCancellation()
+            guard let current = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject,
+                  current.mediaType == .video,
+                  try Self.originalVideoIdentity(asset: current,
+                    resources: PHAssetResource.assetResources(for: current)) == identity else {
+                throw FingerprintCompletionError.sourceChanged
+            }
+            onByteProgress(result.byteCount, result.byteCount)
+            return PhotosOriginalVideoDigest(sha256: result.sha256, byteCount: result.byteCount,
+                resourceIdentity: identity, hasAdjustments: hasAdjustments)
+        } catch {
+            state.cancel()
+            manager.cancelDataRequest(request)
+            let nsError = error as NSError
+            if nsError.domain == PHPhotosErrorDomain,
+               nsError.code == PHPhotosError.Code.networkAccessRequired.rawValue {
+                throw PhotosLibraryError.cloudOnly
+            }
+            throw error
+        }
+    }
+
+    /// A fullSizeVideo or a paired-video resource cannot stand in for .video.
+    static func originalVideoResourceIndex(types: [Int]) -> Int? {
+        let matches = types.indices.filter { types[$0] == PHAssetResourceType.video.rawValue }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private static func originalVideoIdentity(asset: PHAsset, resources: [PHAssetResource]) throws -> String {
+        struct Identity: Encodable {
+            let localIdentifier: String
+            let modified: Double?
+            let created: Double?
+            let duration: Double
+            let width: Int
+            let height: Int
+            let resources: [[String]]
+        }
+        let value = Identity(localIdentifier: asset.localIdentifier,
+            modified: asset.modificationDate?.timeIntervalSince1970,
+            created: asset.creationDate?.timeIntervalSince1970, duration: asset.duration,
+            width: asset.pixelWidth, height: asset.pixelHeight,
+            resources: resources.map { [String($0.type.rawValue), $0.uniformTypeIdentifier, $0.originalFilename] }
+                .sorted { $0.lexicographicallyPrecedes($1) })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return Data(SHA256.hash(data: try encoder.encode(value))).base64EncodedString()
     }
 
     func requestOriginalImageData(localIdentifier: String) throws -> Data {
@@ -650,6 +883,19 @@ final class PhotoKitPhotosLibraryAdapter: NSObject, PhotosLibraryAccessPort, Pho
         options.version = .original
         options.deliveryMode = .highQualityFormat
         options.isNetworkAccessAllowed = false
+        return options
+    }
+
+    static func makeCloudOriginalVideoRequestOptions(
+        grant _: PhotosCloudDownloadGrant,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) -> PHVideoRequestOptions {
+        let options = makeLocalOnlyOriginalVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.progressHandler = { progress, _, _, _ in
+            guard progress.isFinite else { return }
+            onProgress(min(max(progress, 0), 1))
+        }
         return options
     }
 
@@ -838,5 +1084,79 @@ final class PhotoKitImageRequestCancellation: @unchecked Sendable {
             cancelRequest(requestID)
         }
         current.1?()
+    }
+}
+
+/// Hashes callbacks immediately; it never retains resource chunks or accumulates a movie.
+/// PhotoKit controls callback chunk size; app-owned hash state is constant-size.
+final class PhotosOriginalVideoStreamState: @unchecked Sendable {
+    let completion = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var hasher = SHA256()
+    private var byteCount: Int64 = 0
+    private var finished = false
+    private var failure: Error?
+
+    func receive(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        guard !finished else { return }
+        let count = byteCount.addingReportingOverflow(Int64(data.count))
+        guard !count.overflow else {
+            failure = FingerprintCompletionError.sourceChanged
+            finished = true
+            completion.signal()
+            return
+        }
+        hasher.update(data: data)
+        byteCount = count.partialValue
+    }
+
+    func complete(_ error: Error?) {
+        lock.lock(); defer { lock.unlock() }
+        guard !finished else { return }
+        failure = error
+        finished = true
+        completion.signal()
+    }
+
+    func cancel() { complete(CancellationError()) }
+
+    func snapshot() -> (byteCount: Int64, finished: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (byteCount, finished)
+    }
+
+    func finalDigest() throws -> (sha256: Data, byteCount: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        if let failure { throw failure }
+        guard finished, byteCount > 0 else { throw FingerprintCompletionError.sourceUnavailable }
+        return (Data(hasher.finalize()), byteCount)
+    }
+}
+
+/// Callback completion is one-shot. Waiting never requires the main actor and
+/// cancellation is polled while PhotoKit is preparing the local resource.
+final class PhotosVideoAnalysisRequestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private let signal = DispatchSemaphore(value: 0)
+    private var result: Result<AVAsset, Error>?
+
+    func complete(_ value: Result<AVAsset, Error>) {
+        lock.lock()
+        if result == nil { result = value; signal.signal() }
+        lock.unlock()
+    }
+
+    func wait(timeout: TimeInterval = 300, checkCancellation: () throws -> Void) throws -> AVAsset {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while true {
+            try checkCancellation()
+            lock.lock()
+            let snapshot = result
+            lock.unlock()
+            if let snapshot { return try snapshot.get() }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw PhotosLibraryError.libraryUnavailable }
+            _ = signal.wait(timeout: .now() + 0.1)
+        }
     }
 }

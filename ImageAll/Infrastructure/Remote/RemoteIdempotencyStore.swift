@@ -6,8 +6,9 @@ import os
 /// mutation payload returns the original response instead of re-applying it; replaying it
 /// with a *different* payload is a conflict (HTTP 409 at the routing layer).
 ///
-/// Persisted as JSON under Application Support so idempotency survives Mac Host restarts —
-/// a companion device that retries a mutation after the Mac relaunches must not double-apply it.
+/// Persisted as JSON under Application Support. Only callers using
+/// `performWithDurableReceipt` reserve the operation before running it. The legacy
+/// APIs preserve their existing best-effort receipt behavior.
 actor RemoteIdempotencyStore {
     /// Identifies what request produced a response, so replays can be distinguished from
     /// operationID collisions across different mutations.
@@ -40,9 +41,16 @@ actor RemoteIdempotencyStore {
         case conflict
     }
 
+    enum DurableReceiptError: Error, Equatable {
+        case unavailable
+        case outcomeUnknown
+    }
+
     private struct StoredRecord: Codable {
         let operationID: UUID
         let key: MutationKey
+        // An empty payload is a durable reservation without a confirmed result.
+        // Old readers still read the ledger but cannot decode this as a response.
         let responseData: Data
         let createdAtMs: Int64
     }
@@ -62,11 +70,69 @@ actor RemoteIdempotencyStore {
 
     private let logger = Logger(subsystem: "com.gwlee.ImageAll", category: "RemoteIdempotencyStore")
     private let storageURL: URL
-    private var records: [RecordKey: StoredRecord] = [:]
+    private let ledgerReadable: Bool
+    private var records: [RecordKey: StoredRecord]
 
     init(storageURL: URL) {
         self.storageURL = storageURL
-        self.records = Self.loadRecords(from: storageURL, logger: logger)
+        do {
+            self.records = try Self.loadRecords(from: storageURL)
+            self.ledgerReadable = true
+        } catch {
+            self.records = [:]
+            self.ledgerReadable = false
+            logger.error("Remote idempotency ledger could not be read; refusing to replace it")
+        }
+    }
+
+    /// Confirm the operation ID on disk before invoking an async command. A retry
+    /// during suspension sees the reservation; so does a new Host instance after
+    /// an interrupted command or failed response write. Neither retries the action.
+    /// This does not make the command and JSON receipt a single transaction.
+    func performWithDurableReceipt<Response: Codable & Sendable>(
+        operationID: UUID,
+        key: MutationKey,
+        mutate: @Sendable () async throws -> Response
+    ) async throws -> (response: Response, replayed: Bool) {
+        do {
+            if let response: Response = try replay(operationID: operationID, key: key) {
+                return (response, true)
+            }
+        } catch is DecodingError {
+            throw DurableReceiptError.outcomeUnknown
+        }
+
+        let recordKey = RecordKey(operationID: operationID, kind: key.kind)
+        let createdAtMs = Self.nowMs()
+        var prepared = records
+        prepared[recordKey] = StoredRecord(
+            operationID: operationID, key: key, responseData: Data(), createdAtMs: createdAtMs
+        )
+        do {
+            try persist(prepared)
+        } catch {
+            logger.error("Remote idempotency reservation could not be saved")
+            throw DurableReceiptError.unavailable
+        }
+        records = prepared
+
+        do {
+            let response = try await mutate()
+            // Other operation IDs can complete while this command is suspended.
+            var committed = records
+            committed[recordKey] = StoredRecord(
+                operationID: operationID, key: key,
+                responseData: try JSONEncoder().encode(response), createdAtMs: createdAtMs
+            )
+            try persist(committed)
+            records = committed
+            return (response, false)
+        } catch {
+            // Throwing does not prove the command had no effect. Keep the saved
+            // reservation and ask the caller to reconcile rather than replay.
+            logger.error("Remote operation result could not be confirmed")
+            throw DurableReceiptError.outcomeUnknown
+        }
     }
 
     /// Executes `mutate` unless `operationID` already has a recorded response for an equal
@@ -77,14 +143,10 @@ actor RemoteIdempotencyStore {
         key: MutationKey,
         mutate: @Sendable () throws -> Response
     ) throws -> (response: Response, replayed: Bool) {
-        let recordKey = RecordKey(operationID: operationID, kind: key.kind)
-        if let existing = records[recordKey] {
-            guard existing.key == key else {
-                throw IdempotencyError.conflict
-            }
-            let decoded = try JSONDecoder().decode(Response.self, from: existing.responseData)
-            return (decoded, true)
+        if let response: Response = try replay(operationID: operationID, key: key) {
+            return (response, true)
         }
+        let recordKey = RecordKey(operationID: operationID, kind: key.kind)
         let response = try mutate()
         let data = try JSONEncoder().encode(response)
         records[recordKey] = StoredRecord(
@@ -105,11 +167,13 @@ actor RemoteIdempotencyStore {
         key: MutationKey,
         as _: Response.Type = Response.self
     ) throws -> Response? {
+        guard ledgerReadable else { throw DurableReceiptError.unavailable }
         let recordKey = RecordKey(operationID: operationID, kind: key.kind)
         guard let existing = records[recordKey] else { return nil }
         guard existing.key == key else {
             throw IdempotencyError.conflict
         }
+        guard !existing.responseData.isEmpty else { throw DurableReceiptError.outcomeUnknown }
         return try JSONDecoder().decode(Response.self, from: existing.responseData)
     }
 
@@ -120,11 +184,13 @@ actor RemoteIdempotencyStore {
         key: MutationKey,
         response: Response
     ) throws {
+        guard ledgerReadable else { throw DurableReceiptError.unavailable }
         let recordKey = RecordKey(operationID: operationID, kind: key.kind)
         if let existing = records[recordKey] {
             guard existing.key == key else {
                 throw IdempotencyError.conflict
             }
+            guard !existing.responseData.isEmpty else { throw DurableReceiptError.outcomeUnknown }
             return
         }
         let data = try JSONEncoder().encode(response)
@@ -137,35 +203,43 @@ actor RemoteIdempotencyStore {
         save()
     }
 
-    /// Test/inspection hook: number of recorded operations.
-    func recordedOperationCount() -> Int { records.count }
+    /// Test/inspection hook: number of confirmed receipts, not reservations.
+    func recordedOperationCount() -> Int { records.values.filter { !$0.responseData.isEmpty }.count }
 
-    private static func loadRecords(
-        from storageURL: URL,
-        logger: Logger
-    ) -> [RecordKey: StoredRecord] {
-        guard let data = try? Data(contentsOf: storageURL) else { return [:] }
-        guard let state = try? JSONDecoder().decode(PersistedState.self, from: data) else {
-            logger.error("Remote idempotency state at \(storageURL.path, privacy: .public) is corrupt; starting empty")
+    private static func loadRecords(from storageURL: URL) throws -> [RecordKey: StoredRecord] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: storageURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return [:]
         }
-        return Dictionary(
-            uniqueKeysWithValues: state.records.map { (RecordKey(operationID: $0.operationID, kind: $0.key.kind), $0) }
-        )
+        let state = try JSONDecoder().decode(PersistedState.self, from: data)
+        var decoded: [RecordKey: StoredRecord] = [:]
+        for record in state.records {
+            let key = RecordKey(operationID: record.operationID, kind: record.key.kind)
+            guard decoded.updateValue(record, forKey: key) == nil else {
+                throw DurableReceiptError.unavailable
+            }
+        }
+        return decoded
     }
 
     private func save() {
-        let state = PersistedState(records: Array(records.values))
         do {
-            try FileManager.default.createDirectory(
-                at: storageURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: storageURL, options: .atomic)
+            try persist(records)
         } catch {
-            logger.error("Remote idempotency state save failed: \(String(describing: error), privacy: .public)")
+            logger.error("Remote idempotency state save failed")
         }
+    }
+
+    private func persist(_ records: [RecordKey: StoredRecord]) throws {
+        let state = PersistedState(records: Array(records.values))
+        try FileManager.default.createDirectory(
+            at: storageURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let data = try JSONEncoder().encode(state)
+        try data.write(to: storageURL, options: .atomic)
     }
 
     private static func nowMs() -> Int64 {

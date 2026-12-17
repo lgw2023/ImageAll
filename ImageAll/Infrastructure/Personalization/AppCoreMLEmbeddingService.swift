@@ -259,7 +259,7 @@ final class AppCoreMLEmbeddingService: @unchecked Sendable {
         return result
     }
 
-    private static func sha256(of file: URL) throws -> String {
+    static func sha256(of file: URL) throws -> String {
         guard
             let values = try? file.resourceValues(
                 forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
@@ -280,7 +280,7 @@ final class AppCoreMLEmbeddingService: @unchecked Sendable {
         return hasher.finalize().hexString
     }
 
-    private static func directorySHA256(_ directory: URL) throws -> String {
+    static func directorySHA256(_ directory: URL) throws -> String {
         let rootValues = try directory.resourceValues(
             forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
         )

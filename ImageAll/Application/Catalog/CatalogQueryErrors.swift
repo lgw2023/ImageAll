@@ -9,6 +9,7 @@ enum CatalogQueryError: Error, Equatable, Sendable {
     case emptySelection
     case selectionTooLarge
     case archivedTag
+    case tagUndoConflict
     case duplicateTag
     case invalidTagName
     case persistenceFailure

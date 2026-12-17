@@ -6,11 +6,6 @@ struct CatalogDatabaseRestoreSuccess: Equatable, Sendable {
     let preRestoreBackupItemURL: URL
 }
 
-struct CatalogDatabaseRestoreRollbackResult: Equatable, Sendable {
-    let restoredDatabaseURL: URL
-    let quarantineBackupItemURL: URL
-}
-
 struct CatalogDatabaseRestoreCoordinator: Sendable {
     func restoreSnapshot(
         snapshotDirectoryURL: URL,
@@ -97,7 +92,9 @@ struct CatalogDatabaseRestoreCoordinator: Sendable {
 
             let preRestoreBackupItemURL = liveDatabaseDirectoryURL.appendingPathComponent(preRestoreBackupName)
             do {
-                try verifyRetainedBackupItem(at: preRestoreBackupItemURL, fileManager: fileManager)
+                try verifyReplacementPath(resultingURL, matches: liveDatabaseURL)
+                try verifyRegularFile(at: resultingURL, fileManager: fileManager)
+                try verifyRegularFile(at: preRestoreBackupItemURL, fileManager: fileManager)
             } catch {
                 throw CatalogSnapshotError.manualInterventionRequired
             }
@@ -108,25 +105,15 @@ struct CatalogDatabaseRestoreCoordinator: Sendable {
             } catch let error as CatalogSnapshotError where error == .closeFailed {
                 throw CatalogSnapshotError.manualInterventionRequired
             } catch {
-                do {
-                    _ = try performRollbackAfterPostReplaceFailure(
-                        liveDatabaseURL: resultingURL,
-                        preRestoreBackupItemURL: preRestoreBackupItemURL,
-                        operationIDString: operationIDString,
-                        fileManager: fileManager,
-                        fileReplacer: fileReplacer
-                    )
-                    throw CatalogSnapshotError.postReplaceValidationFailedWithSuccessfulRollback
-                } catch let rollbackError as CatalogSnapshotError
-                    where rollbackError == .manualInterventionRequired {
-                    throw rollbackError
-                } catch let rollbackError as CatalogSnapshotError
-                    where rollbackError == .rollbackReplacementFailed {
-                    throw CatalogSnapshotError.manualInterventionRequired
-                } catch let rollbackError as CatalogSnapshotError
-                    where rollbackError == .postReplaceValidationFailedWithSuccessfulRollback {
-                    throw rollbackError
-                }
+                try performRollbackAfterPostReplaceFailure(
+                    liveDatabaseURL: liveDatabaseURL,
+                    preRestoreBackupItemURL: preRestoreBackupItemURL,
+                    workDirectoryURL: workDirectoryURL,
+                    operationIDString: operationIDString,
+                    fileManager: fileManager,
+                    fileReplacer: fileReplacer
+                )
+                throw CatalogSnapshotError.postReplaceValidationFailedWithSuccessfulRollback
             }
 
             if fileManager.fileExists(atPath: workDirectoryURL.path) {
@@ -145,7 +132,7 @@ struct CatalogDatabaseRestoreCoordinator: Sendable {
         }
     }
 
-    private func verifyRetainedBackupItem(at url: URL, fileManager: FileManager) throws {
+    private func verifyRegularFile(at url: URL, fileManager: FileManager) throws {
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             throw CatalogSnapshotError.manualInterventionRequired
@@ -161,60 +148,66 @@ struct CatalogDatabaseRestoreCoordinator: Sendable {
         }
     }
 
-    private func verifyQuarantineBackupItem(at url: URL, fileManager: FileManager) throws {
-        try verifyRetainedBackupItem(at: url, fileManager: fileManager)
+    private func verifyReplacementPath(_ result: URL, matches expected: URL) throws {
+        guard result.isFileURL,
+              result.standardizedFileURL.resolvingSymlinksInPath().path ==
+                expected.standardizedFileURL.resolvingSymlinksInPath().path else {
+            throw CatalogSnapshotError.manualInterventionRequired
+        }
     }
 
     private func performRollbackAfterPostReplaceFailure(
         liveDatabaseURL: URL,
         preRestoreBackupItemURL: URL,
+        workDirectoryURL: URL,
         operationIDString: String,
         fileManager: FileManager,
         fileReplacer: any CatalogDatabaseFileReplacing
-    ) throws -> CatalogDatabaseRestoreRollbackResult {
+    ) throws {
         let liveDatabaseDirectoryURL = liveDatabaseURL.deletingLastPathComponent()
-
-        do {
-            try CatalogDatabaseSidecarHelpers.removeSidecarsIfPresent(at: liveDatabaseURL, fileManager: fileManager)
-        } catch {
-            throw CatalogSnapshotError.manualInterventionRequired
-        }
-
         let quarantineBackupName = "ImageAll.sqlite.quarantine-\(operationIDString)"
+        let quarantineBackupItemURL = liveDatabaseDirectoryURL.appendingPathComponent(quarantineBackupName)
+        let rollbackCopyURL = workDirectoryURL.appendingPathComponent("rollback-ImageAll.sqlite")
 
-        let restoredURL: URL
         do {
-            restoredURL = try fileReplacer.replaceItem(
+            // Replacing a file can consume its source. Use a separate working copy so that
+            // failure at any point still leaves the retained original available for recovery.
+            // Unexpected sidecars could contain uncheckpointed pages. Preserve them rather
+            // than discarding them to make replacement possible.
+            try CatalogDatabaseSidecarHelpers.requireNoSidecars(at: liveDatabaseURL, fileManager: fileManager)
+            try verifyRegularFile(at: preRestoreBackupItemURL, fileManager: fileManager)
+            try CatalogDatabaseSidecarHelpers.requireNoSidecars(at: preRestoreBackupItemURL, fileManager: fileManager)
+            let expectedChecksum = try CatalogSnapshotHashing.sha256Hex(of: preRestoreBackupItemURL)
+            try fileManager.copyItem(at: preRestoreBackupItemURL, to: rollbackCopyURL)
+
+            let restoredURL = try fileReplacer.replaceItem(
                 at: liveDatabaseURL,
-                withItemAt: preRestoreBackupItemURL,
+                withItemAt: rollbackCopyURL,
                 backupItemName: quarantineBackupName,
                 options: [.withoutDeletingBackupItem]
             )
-        } catch {
-            throw CatalogSnapshotError.rollbackReplacementFailed
-        }
 
-        let quarantineBackupItemURL = liveDatabaseDirectoryURL.appendingPathComponent(quarantineBackupName)
-
-        do {
-            try verifyQuarantineBackupItem(at: quarantineBackupItemURL, fileManager: fileManager)
+            try verifyReplacementPath(restoredURL, matches: liveDatabaseURL)
+            try verifyRegularFile(at: restoredURL, fileManager: fileManager)
+            try verifyRegularFile(at: quarantineBackupItemURL, fileManager: fileManager)
             try CatalogDatabaseSidecarHelpers.requireNoSidecars(at: restoredURL, fileManager: fileManager)
             try CatalogDatabaseSidecarHelpers.requireNoSidecars(at: quarantineBackupItemURL, fileManager: fileManager)
-        } catch {
-            throw CatalogSnapshotError.manualInterventionRequired
-        }
-
-        do {
+            guard try CatalogSnapshotHashing.sha256Hex(of: restoredURL) == expectedChecksum else {
+                throw CatalogSnapshotError.integrityCheckFailed
+            }
+            // Do not migrate or open the database for writing: an old schema is valid here.
+            // A successful return requires a readable, nonempty SQLite catalogue and closed queue.
             try CatalogDatabase.withReadonlyQueue(at: restoredURL) { db in
+                guard let pageCount = try Int.fetchOne(db, sql: "PRAGMA page_count"),
+                      pageCount > 0 else {
+                    throw CatalogSnapshotError.integrityCheckFailed
+                }
                 try CatalogDatabase.performQuickCheck(on: db)
             }
+            try CatalogDatabaseSidecarHelpers.requireNoSidecars(at: restoredURL, fileManager: fileManager)
         } catch {
-            // Best-effort post-rollback verification; rollback success must not be downgraded.
+            // Do not retry replacement or remove the retained original, quarantine, or work folder.
+            throw CatalogSnapshotError.manualInterventionRequired
         }
-
-        return CatalogDatabaseRestoreRollbackResult(
-            restoredDatabaseURL: restoredURL,
-            quarantineBackupItemURL: quarantineBackupItemURL
-        )
     }
 }

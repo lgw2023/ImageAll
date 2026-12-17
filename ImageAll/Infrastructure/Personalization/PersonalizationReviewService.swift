@@ -11,6 +11,18 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
     let personalLibrarySuggestionsEnabled: Bool
     let standardLibrarySuggestionsEnabled: Bool
     let personalModelRebuildEnabled: Bool
+    private let reviewSnapshotCache = CatalogReadSnapshotCache<CachedReviewSnapshot>()
+
+    private struct ReviewSnapshotScope: Equatable, Sendable {
+        let mediaKind: MediaKind
+        let sourceIDs: [UUID]?
+        let locale: Locale
+    }
+
+    private struct CachedReviewSnapshot: Sendable {
+        let scope: ReviewSnapshotScope
+        let snapshot: PersonalizationReviewStateSnapshot
+    }
 
     init(
         database: CatalogDatabase,
@@ -72,7 +84,8 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
         mediaKind: MediaKind,
         sourceIDs: [UUID]?
     ) throws -> PersonalizationReviewStateSnapshot {
-        try database.pool.read { db in
+        let scope = ReviewSnapshotScope(mediaKind: mediaKind, sourceIDs: sourceIDs, locale: .current)
+        return try reviewSnapshotCache.fetch(from: database.pool, matching: { $0.scope == scope }) { db in
             let inputs = try review.overviewInputs(
                 mediaKind: mediaKind,
                 sourceIDs: sourceIDs,
@@ -87,7 +100,7 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
                 mediaKind: mediaKind,
                 on: db
             )
-            return PersonalizationReviewStateSnapshot(
+            let snapshot = PersonalizationReviewStateSnapshot(
                 totalPendingSuggestionCount: overviews.reduce(0) {
                     $0 + $1.pendingSuggestionCount
                 },
@@ -95,7 +108,8 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
                 personalLibrarySuggestionJob: personalJob.map(personalLibraryProjection),
                 standardLibrarySuggestionJob: standardJob.map(standardLibraryProjection)
             )
-        }
+            return CachedReviewSnapshot(scope: scope, snapshot: snapshot)
+        }.snapshot
     }
 
     private func makeTagOverviews(
@@ -237,6 +251,24 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
         )
     }
 
+    func fetchReviewQueue(
+        mediaKind: MediaKind,
+        tagID: UUID,
+        sourceIDs: [UUID]?,
+        tagFilter: ReviewQueueTagFilter,
+        cursor: ReviewQueueCursor?,
+        limit: Int
+    ) throws -> ReviewQueuePage {
+        try review.fetchReviewQueuePage(
+            mediaKind: mediaKind,
+            tagID: tagID,
+            sourceIDs: sourceIDs,
+            tagFilter: tagFilter,
+            cursor: cursor,
+            limit: limit
+        )
+    }
+
     func pendingSuggestionsForAsset(assetID: UUID) throws -> [AssetPendingSuggestion] {
         try review.pendingSuggestionsForAsset(assetID: assetID)
     }
@@ -347,6 +379,15 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
         mode: PersonalizationReviewEnqueueMode,
         sourceIDs: [UUID]?
     ) throws -> UUID {
+        try enqueueFullLibrarySuggestions(mediaKind: mediaKind, tagID: tagID, mode: mode,
+            sourceIDs: sourceIDs, representation: .legacy)
+    }
+
+    func enqueueFullLibrarySuggestions(
+        mediaKind: MediaKind, tagID: UUID, mode: PersonalizationReviewEnqueueMode,
+        sourceIDs: [UUID]?, representation: PersonalizationRepresentation
+    ) throws -> UUID {
+        guard representation.supports(mediaKind) else { throw PersonalizationReviewError.persistenceFailure }
         let samples = try review.fetchFrozenSampleIdentities(
             mediaKind: mediaKind,
             tagID: tagID
@@ -380,6 +421,7 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
             jobID: jobID,
             tagID: tagID,
             mediaKind: mediaKind,
+            representation: representation,
             sourceIDs: resolvedSourceIDs,
             catalogCutoffMs: nowMs,
             modelRevision: modelRevision,
@@ -437,6 +479,9 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
                 "mediaKind": mediaKind.rawValue,
                 "action": mode == .generate ? "generate" : "update",
                 "provider": "vision.featurePrint",
+                "representation": representation.rawValue,
+                "preprocessingRevision": representation.preprocessingRevision,
+                "representationIdentity": representation == .legacy ? "videoPoster.v1-or-image" : VideoMultiFrameFeatureSet.identity,
                 "modelRevision": modelRevision,
                 "minimumPositiveCount": 2,
                 "minimumNegativeCount": 2,
@@ -761,6 +806,14 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
     }
 
     func runPendingSuggestionJobsAsync(maxSteps: Int? = nil) async throws -> Bool {
+        try await runSuggestionJobs(maxSteps: maxSteps, singleDispatch: false)
+    }
+
+    func runNextSuggestionCohortAsync() async throws -> Bool {
+        try await runSuggestionJobs(maxSteps: 1, singleDispatch: true)
+    }
+
+    private func runSuggestionJobs(maxSteps: Int?, singleDispatch: Bool) async throws -> Bool {
         try queue.settleRetryableJobs()
         try synchronizeTerminalFeatureTrainingRuns()
         if try queue.hasBlockingReconcileWork(nowMs: clock.nowMs) {
@@ -786,6 +839,22 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
         while true {
             if let maxSteps, steps >= maxSteps { break }
             if try queue.hasBlockingReconcileWork(nowMs: clock.nowMs) { break }
+            let maximumCohortSize = 6
+            let cohortLimit = singleDispatch ? maximumCohortSize : min(maximumCohortSize, maxSteps.map { $0 - steps } ?? maximumCohortSize)
+            if cohortLimit > 1,
+               let handler = executionCoordinator.registry.handler(forKind: PersonalLibrarySuggestionsJobFactory.kind)
+                    as? PersonalLibrarySuggestionsHandler,
+               let cohort = try await handler.executeQueuedCohort(
+                   claim, maximumCount: cohortLimit, coordinator: executionCoordinator
+               )
+            {
+                guard !cohort.isEmpty else { break }
+                for snapshot in cohort { try synchronizeFeatureTrainingRun(with: snapshot) }
+                steps += cohort.count
+                didWork = true
+                if cohort.contains(where: { $0.state == .terminalFailed }) { break }
+                continue
+            }
             guard let result = try await executionCoordinator.claimAndExecuteOnceAsync(claim) else { break }
             try synchronizeFeatureTrainingRun(with: result.snapshot)
             didWork = true
@@ -941,11 +1010,10 @@ struct PersonalizationReviewService: PersonalizationReviewPort, Sendable {
         samples: (accepted: Int, rejected: Int),
         job: JobRecordSnapshot?
     ) -> SuggestionTaskPresentation {
-        if samples.accepted < 2 || samples.rejected < 2 {
-            return .notReady
-        }
+        // A tag can start with accepted samples alone. Negative requirements belong
+        // only to featureKnn; an existing job must retain its actual state.
         guard let job else {
-            return .ready
+            return samples.accepted >= 2 ? .ready : .notReady
         }
         switch job.state {
         case .pending:

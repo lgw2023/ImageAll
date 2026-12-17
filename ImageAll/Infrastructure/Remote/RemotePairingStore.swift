@@ -58,6 +58,7 @@ actor RemotePairingStore {
         var deviceName: String
         let publicKeyFingerprint: String
         var refreshTokenHash: String
+        var refreshPredecessorHash: String? = nil
         let pairedAtMs: Int64
         var lastSeenAtMs: Int64?
     }
@@ -77,6 +78,7 @@ actor RemotePairingStore {
     private var hostContext: HostContext
     private var devices: [UUID: PairedDeviceRecord] = [:]
     private var activeOffer: RemotePairingOffer?
+    private var sourceRecovery: (deviceID: UUID, offer: RemotePairingOffer)?
     private var accessTokens: [String: AccessTokenRecord] = [:]
 
     init(
@@ -94,9 +96,27 @@ actor RemotePairingStore {
 
     @discardableResult
     func issueOffer(ttl: TimeInterval = RemotePairingStore.defaultOfferLifetime) -> RemotePairingOffer {
+        let offer = makeOffer(ttl: ttl)
+        activeOffer = offer
+        return offer
+    }
+
+    /// Sent directly to one physical USB peer, never returned by currentOffer().
+    func issueSourceRecovery(deviceID: UUID) throws -> RemotePairingOffer {
+        guard hostContext.usesTLS, devices[deviceID] != nil else { throw PairingError.unknownDevice }
+        let offer = makeOffer(ttl: Self.defaultOfferLifetime, restoresUSBSource: true)
+        sourceRecovery = (deviceID, offer)
+        return offer
+    }
+
+    func cancelSourceRecovery(token: String) {
+        if sourceRecovery?.offer.pairingToken == token { sourceRecovery = nil }
+    }
+
+    private func makeOffer(ttl: TimeInterval, restoresUSBSource: Bool? = nil) -> RemotePairingOffer {
         let token = Self.randomURLSafeToken()
         let expiresAt = Date().addingTimeInterval(ttl)
-        let offer = RemotePairingOffer(
+        return RemotePairingOffer(
             hostID: hostContext.hostID,
             hostDisplayName: hostContext.hostDisplayName,
             listenPort: hostContext.listenPort,
@@ -105,10 +125,9 @@ actor RemotePairingStore {
             pairingToken: token,
             expiresAtMs: Self.milliseconds(expiresAt),
             protocolVersion: hostContext.protocolVersion,
-            publicBaseURL: hostContext.publicBaseURL
+            publicBaseURL: hostContext.publicBaseURL,
+            restoresUSBSource: restoresUSBSource
         )
-        activeOffer = offer
-        return offer
     }
 
     /// The currently active offer, or `nil` if none was issued or it has expired.
@@ -130,29 +149,38 @@ actor RemotePairingStore {
     /// Consumes the active offer (single-use) and mints a new paired device with session
     /// tokens. Throws `PairingError` on missing/expired/mismatched token.
     func completePairing(_ request: RemotePairingCompleteRequest) throws -> RemoteSessionTokens {
-        guard let offer = currentOffer() else {
-            throw PairingError.noActiveOffer
-        }
-        guard offer.pairingToken == request.pairingToken else {
-            throw PairingError.invalidToken
-        }
-        // Single-use: consume regardless of downstream outcome once the token has matched.
-        activeOffer = nil
-
-        let deviceID = UUID()
         let now = Date()
-        let (accessToken, accessExpiresAt) = issueAccessToken(deviceID: deviceID, now: now)
+        let deviceID: UUID
+        let pairedAtMs: Int64
+        if let requested = request.restoringDeviceID {
+            guard let grant = sourceRecovery, grant.offer.expiresAtMs > Self.milliseconds(now),
+                  grant.offer.pairingToken == request.pairingToken, grant.deviceID == requested,
+                  let original = devices[requested] else { throw PairingError.invalidToken }
+            deviceID = original.deviceID
+            pairedAtMs = original.pairedAtMs
+        } else {
+            guard let offer = currentOffer() else { throw PairingError.noActiveOffer }
+            guard offer.pairingToken == request.pairingToken else { throw PairingError.invalidToken }
+            deviceID = UUID()
+            pairedAtMs = Self.milliseconds(now)
+        }
         let refreshToken = Self.randomURLSafeToken(byteCount: 48)
-        let record = PairedDeviceRecord(
-            deviceID: deviceID,
-            deviceName: request.deviceName,
+        var updated = devices
+        updated[deviceID] = PairedDeviceRecord(
+            deviceID: deviceID, deviceName: request.deviceName,
             publicKeyFingerprint: request.devicePublicKeySPKI_SHA256,
             refreshTokenHash: Self.sha256Hex(refreshToken),
-            pairedAtMs: Self.milliseconds(now),
-            lastSeenAtMs: Self.milliseconds(now)
+            pairedAtMs: pairedAtMs, lastSeenAtMs: Self.milliseconds(now)
         )
-        devices[deviceID] = record
-        save()
+        try persist(updated)
+        devices = updated
+        if request.restoringDeviceID != nil {
+            sourceRecovery = nil
+            accessTokens = accessTokens.filter { $0.value.deviceID != deviceID }
+        } else {
+            activeOffer = nil
+        }
+        let (accessToken, accessExpiresAt) = issueAccessToken(deviceID: deviceID, now: now)
 
         return RemoteSessionTokens(
             deviceID: deviceID,
@@ -174,23 +202,36 @@ actor RemotePairingStore {
         guard var record = devices[request.deviceID] else {
             throw PairingError.unknownDevice
         }
-        guard record.refreshTokenHash == Self.sha256Hex(request.refreshToken) else {
+        if let replacement = request.replacementRefreshToken,
+           (!RemoteTokenRefreshRequest.isValidReplacementRefreshToken(replacement) || replacement == request.refreshToken) {
             throw PairingError.invalidRefreshToken
         }
+        let predecessor = Self.sha256Hex(request.refreshToken)
+        let refreshToken = request.replacementRefreshToken ?? Self.randomURLSafeToken(byteCount: 48)
+        let successor = Self.sha256Hex(refreshToken)
         let now = Date()
+        if record.refreshTokenHash == predecessor {
+            record.refreshTokenHash = successor
+            record.refreshPredecessorHash = request.replacementRefreshToken == nil ? nil : predecessor
+            record.lastSeenAtMs = Self.milliseconds(now)
+            var updated = devices
+            updated[record.deviceID] = record
+            try persist(updated)
+            devices = updated
+        } else {
+            // A replay must prove possession of the committed successor as well as its predecessor.
+            guard request.replacementRefreshToken != nil, record.refreshTokenHash == successor,
+                  record.refreshPredecessorHash == predecessor else { throw PairingError.invalidRefreshToken }
+            touchLastSeen(deviceID: record.deviceID)
+        }
         let (accessToken, accessExpiresAt) = issueAccessToken(deviceID: record.deviceID, now: now)
-        let newRefreshToken = Self.randomURLSafeToken(byteCount: 48)
-        record.refreshTokenHash = Self.sha256Hex(newRefreshToken)
-        record.lastSeenAtMs = Self.milliseconds(now)
-        devices[record.deviceID] = record
-        save()
 
         return RemoteSessionTokens(
             deviceID: record.deviceID,
             hostID: hostContext.hostID,
             accessToken: accessToken,
             accessExpiresAtMs: Self.milliseconds(accessExpiresAt),
-            refreshToken: newRefreshToken,
+            refreshToken: refreshToken,
             certificateFingerprintSHA256: hostContext.certificateFingerprintSHA256,
             usesTLS: hostContext.usesTLS,
             listenPort: hostContext.listenPort,
@@ -213,10 +254,23 @@ actor RemotePairingStore {
             }
     }
 
-    func revoke(deviceID: UUID) {
-        guard devices.removeValue(forKey: deviceID) != nil else { return }
+    enum RevocationResult: Equatable, Sendable {
+        case revoked
+        case alreadyAbsent
+    }
+
+    @discardableResult
+    func revoke(deviceID: UUID) throws -> RevocationResult {
+        var updated = devices
+        guard updated.removeValue(forKey: deviceID) != nil else { return .alreadyAbsent }
+
+        // The on-disk refresh credential is authoritative after restart. A failed
+        // replacement must not look like a completed revocation to either caller.
+        try persist(updated)
+        devices = updated
         accessTokens = accessTokens.filter { $0.value.deviceID != deviceID }
-        save()
+        if sourceRecovery?.deviceID == deviceID { sourceRecovery = nil }
+        return .revoked
     }
 
     // MARK: - Access token validation
@@ -275,18 +329,10 @@ actor RemotePairingStore {
         return Dictionary(uniqueKeysWithValues: state.devices.map { ($0.deviceID, $0) })
     }
 
-    private func save() {
-        let state = PersistedState(devices: Array(devices.values))
-        do {
-            try FileManager.default.createDirectory(
-                at: storageURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: storageURL, options: .atomic)
-        } catch {
-            logger.error("Remote pairing state save failed: \(String(describing: error), privacy: .public)")
-        }
+    private func persist(_ records: [UUID: PairedDeviceRecord]) throws {
+        try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let state = PersistedState(devices: Array(records.values))
+        try JSONEncoder().encode(state).write(to: storageURL, options: .atomic)
     }
 
     private static func milliseconds(_ date: Date) -> Int64 {

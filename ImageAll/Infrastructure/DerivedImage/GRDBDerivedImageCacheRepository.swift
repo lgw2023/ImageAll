@@ -133,6 +133,7 @@ struct GRDBDerivedImageCacheRepository: Sendable {
                     a.content_revision,
                     a.relative_path,
                     a.file_name,
+                    EXISTS(SELECT 1 FROM phone_library_asset p WHERE p.asset_id = a.id) AS is_phone_archive,
                     a.media_kind,
                     a.media_type,
                     a.duration_ms,
@@ -280,27 +281,35 @@ struct GRDBDerivedImageCacheRepository: Sendable {
 
     func registeredUsage() throws -> DerivedImageCacheUsage {
         try database.pool.read { db in
-            let cursor = try Int64.fetchCursor(
+            // Sum each 16-bit remainder separately from the upper bits so
+            // valid UInt64 totals can exceed SQLite's signed SUM range.
+            guard let usage = try Row.fetchOne(
                 db,
-                sql: "SELECT byte_size FROM derived_image_cache_entry ORDER BY id"
-            )
-            var entryCount = 0
-            var registeredBytes: UInt64 = 0
-            while let byteSize = try cursor.next() {
-                guard byteSize >= 0,
-                      entryCount < Int.max,
-                      let next = DerivedImageQuotaPolicy.adding(
-                          registeredBytes,
-                          UInt64(byteSize)
-                      )
-                else {
-                    throw DerivedImageError.derivedCachePersistenceFailed
-                }
-                entryCount += 1
-                registeredBytes = next
+                sql: """
+                SELECT COUNT(*) AS entry_count,
+                       COALESCE(MIN(byte_size), 0) AS minimum_size,
+                       COALESCE(SUM(byte_size >> 16), 0) AS upper_sum,
+                       COALESCE(SUM(byte_size & 65535), 0) AS remainder_sum
+                FROM derived_image_cache_entry
+                """
+            ) else {
+                throw DerivedImageError.derivedCachePersistenceFailed
             }
+            let minimumSize: Int64 = usage["minimum_size"]
+            let upperSum: Int64 = usage["upper_sum"]
+            let remainderSum: Int64 = usage["remainder_sum"]
+            guard minimumSize >= 0, upperSum >= 0, remainderSum >= 0,
+                  UInt64(upperSum) <= UInt64.max >> 16,
+                  let registeredBytes = DerivedImageQuotaPolicy.adding(
+                      UInt64(upperSum) << 16,
+                      UInt64(remainderSum)
+                  )
+            else {
+                throw DerivedImageError.derivedCachePersistenceFailed
+            }
+
             return DerivedImageCacheUsage(
-                entryCount: entryCount,
+                entryCount: usage["entry_count"],
                 registeredBytes: registeredBytes
             )
         }
@@ -365,22 +374,33 @@ struct GRDBDerivedImageCacheRepository: Sendable {
         try lruEntries()
     }
 
+    struct RemovalTarget: Sendable {
+        let id: UUID
+        let storageFormat: DerivedImageStorageFormat
+    }
+
     func invalidateAllEntries() throws -> (
-        entries: [DerivedImageCacheEntryRow],
+        entries: [RemovalTarget],
         registeredBytes: UInt64
     ) {
         try database.pool.write { db in
-            let entries = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
-                sql: "SELECT * FROM derived_image_cache_entry ORDER BY id"
-            ).map(mapEntry)
-            let registeredBytes = try entries.reduce(UInt64(0)) { total, entry in
-                guard entry.byteSize >= 0,
-                      let next = DerivedImageQuotaPolicy.adding(total, UInt64(entry.byteSize))
+                sql: "SELECT id, storage_format, byte_size FROM derived_image_cache_entry ORDER BY id"
+            )
+            var entries: [RemovalTarget] = []
+            var registeredBytes: UInt64 = 0
+            while let row = try rows.next() {
+                let byteSize: Int64 = row["byte_size"]
+                guard byteSize >= 0,
+                      let next = DerivedImageQuotaPolicy.adding(registeredBytes, UInt64(byteSize)),
+                      let id = UUID(uuidString: row["id"]),
+                      let storageFormat = DerivedImageStorageFormat(rawValue: row["storage_format"])
                 else {
                     throw DerivedImageError.derivedCachePersistenceFailed
                 }
-                return next
+                registeredBytes = next
+                entries.append(RemovalTarget(id: id, storageFormat: storageFormat))
             }
             try db.execute(sql: "DELETE FROM derived_image_cache_entry")
             return (entries, registeredBytes)
@@ -406,6 +426,7 @@ struct GRDBDerivedImageCacheRepository: Sendable {
                 """,
                 arguments: [accessedAtMs, id.uuidString.lowercased()]
             )
+            database.galleryOverviewWriterVersion.recordBookkeepingChanges(on: db)
             if faultInjector.shouldFault(at: .lruTouch) {
                 throw DerivedImageError.derivedCachePersistenceFailed
             }
@@ -561,16 +582,14 @@ struct GRDBDerivedImageCacheRepository: Sendable {
         )
     }
 
-    private func fetchGenerationContext(db: Database, assetID: UUID) throws -> DerivedImageAssetGenerationContext? {
-        guard let row = try Row.fetchOne(
-            db,
-            sql: """
+    private static let generationContextSelect = """
             SELECT
                 a.id AS asset_id,
                 a.source_id,
                 a.content_revision,
                 a.relative_path,
                 a.file_name,
+                    EXISTS(SELECT 1 FROM phone_library_asset p WHERE p.asset_id = a.id) AS is_phone_archive,
                 a.media_kind,
                 a.media_type,
                 a.duration_ms,
@@ -585,13 +604,32 @@ struct GRDBDerivedImageCacheRepository: Sendable {
             FROM asset a
             JOIN source s ON s.id = a.source_id
             LEFT JOIN file_fingerprint f ON f.asset_id = a.id
-            WHERE a.id = ?
-            """,
+            """
+
+    private func fetchGenerationContext(db: Database, assetID: UUID) throws -> DerivedImageAssetGenerationContext? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: Self.generationContextSelect + " WHERE a.id = ?",
             arguments: [assetID.uuidString.lowercased()]
         ) else {
             return nil
         }
         return mapGenerationContext(row)
+    }
+
+    func fetchGenerationContexts(_ db: Database, assetKeys: [String]) throws -> [DerivedImageAssetGenerationContext] {
+        guard !assetKeys.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: assetKeys.count).joined(separator: ",")
+        let cursor = try Row.fetchCursor(
+            db,
+            sql: Self.generationContextSelect + " WHERE a.id IN (\(placeholders))",
+            arguments: StatementArguments(assetKeys)
+        )
+        var contexts: [DerivedImageAssetGenerationContext] = []
+        while let row = try cursor.next() {
+            if let context = mapGenerationContext(row) { contexts.append(context) }
+        }
+        return contexts
     }
 
     private func fetchRecycledFileThumbnailGenerationContext(
@@ -702,7 +740,9 @@ struct GRDBDerivedImageCacheRepository: Sendable {
             sourceID: UUID(uuidString: row["source_id"])!,
             contentRevision: row["content_revision"],
             relativePath: relativePath,
-            fileName: fileName,
+            // Imported display names are provenance, not archive storage names.
+            // Only manifest-bound assets may resolve the physical leaf this way.
+            fileName: (row["is_phone_archive"] as Bool) ? (RelativePathRules.fileName(from: relativePath) ?? fileName) : fileName,
             mediaKind: MediaKind(rawValue: row["media_kind"]) ?? .image,
             mediaType: row["media_type"],
             durationMs: row["duration_ms"],

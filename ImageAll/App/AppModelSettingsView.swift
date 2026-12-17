@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum AppModelSettingsMutationError: Error, Equatable, Sendable {
@@ -18,6 +19,9 @@ final class AppModelSettingsModel: ObservableObject {
     private var suggestionThresholds: (any SuggestionThresholdPort)?
     private var didStart = false
     private var operationID = 0
+    private var isShowingSuggestionOverrides = false
+    private var referenceLoadID: UUID?
+    private var referenceLoad: Task<[UUID: [SuggestionScoreThresholdMethod: SuggestionThresholdReference]], Never>?
 
     init(coordinator: AppModelActivationCoordinator) {
         self.coordinator = coordinator
@@ -34,30 +38,55 @@ final class AppModelSettingsModel: ObservableObject {
     func refreshSuggestionThresholds() {
         guard let suggestionThresholds else {
             suggestionDefaults = .factory
-            suggestionOverrides = []
-            suggestionReferences = [:]
+            clearSuggestionOverridePresentation()
             return
         }
         suggestionDefaults = (try? suggestionThresholds.defaults()) ?? .factory
+        guard isShowingSuggestionOverrides else { return }
+
+        referenceLoad?.cancel()
+        let loadID = UUID()
+        referenceLoadID = loadID
         let rows = (try? suggestionThresholds.listTagOverrides()) ?? []
         suggestionOverrides = rows
-        var referencesByTag:
-            [UUID: [SuggestionScoreThresholdMethod: SuggestionThresholdReference]] = [:]
-        for row in rows {
-            var references: [SuggestionScoreThresholdMethod: SuggestionThresholdReference] = [:]
-            for method in SuggestionScoreThresholdMethod.allCases {
-                if let reference = try? suggestionThresholds.referenceSuggestion(
-                    tagID: row.tagID,
-                    method: method
-                ) {
-                    references[method] = reference
+        suggestionReferences = [:]
+        let load = Task.detached(priority: .utility) {
+            var result: [UUID: [SuggestionScoreThresholdMethod: SuggestionThresholdReference]] = [:]
+            for row in rows {
+                for method in SuggestionScoreThresholdMethod.allCases {
+                    guard !Task.isCancelled else { return result }
+                    if let reference = try? suggestionThresholds.referenceSuggestion(tagID: row.tagID, method: method) {
+                        result[row.tagID, default: [:]][method] = reference
+                    }
                 }
             }
-            if !references.isEmpty {
-                referencesByTag[row.tagID] = references
-            }
+            return result
         }
-        suggestionReferences = referencesByTag
+        referenceLoad = load
+        Task { [weak self] in
+            let references = await load.value
+            guard let self, self.referenceLoadID == loadID else { return }
+            self.referenceLoad = nil
+            self.suggestionReferences = references
+        }
+    }
+
+    func openSuggestionOverrides() {
+        isShowingSuggestionOverrides = true
+        refreshSuggestionThresholds()
+    }
+
+    func closeSuggestionOverrides() {
+        isShowingSuggestionOverrides = false
+        clearSuggestionOverridePresentation()
+    }
+
+    private func clearSuggestionOverridePresentation() {
+        referenceLoadID = nil
+        referenceLoad?.cancel()
+        referenceLoad = nil
+        suggestionOverrides = []
+        suggestionReferences = [:]
     }
 
     func setSuggestionDefault(method: SuggestionScoreThresholdMethod, minScore: Double) {
@@ -282,15 +311,113 @@ final class PhotosOriginalStorageSettingsModel: ObservableObject {
     }
 }
 
+@MainActor
+final class OpenMontageSettingsModel: ObservableObject {
+    @Published private(set) var configuredRootURL: URL?
+    @Published private(set) var capability = OpenMontageExecutorCapability(
+        state: .unconfigured,
+        protocolVersion: nil,
+        executorVersion: nil,
+        schemaSHA256: nil,
+        heartbeatAtMs: nil,
+        detail: "尚未选择任务目录。"
+    )
+    @Published private(set) var isChecking = false
+    @Published var message: String?
+
+    private let store: UserDefaultsOpenMontageTaskRootStore
+    private let inspector: OpenMontageTaskDirectoryInspector
+
+    init(store: UserDefaultsOpenMontageTaskRootStore = UserDefaultsOpenMontageTaskRootStore()) {
+        self.store = store
+        inspector = OpenMontageTaskDirectoryInspector(rootProvider: store)
+        configuredRootURL = store.configuredRootURL
+    }
+
+    @discardableResult
+    func chooseTaskRoot() -> Result<URL, Error>? {
+        let panel = NSOpenPanel()
+        panel.title = "选择 OpenMontage 任务目录"
+        panel.message = "ImageAll 只会在这个目录中发布任务、读取状态和取得已验证成片。"
+        panel.prompt = "授权任务目录"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            try store.saveTaskRoot(url)
+            configuredRootURL = store.configuredRootURL
+            message = "任务目录已授权：\(url.path)"
+            Task { await refresh() }
+            return .success(url)
+        } catch {
+            message = error.localizedDescription
+            return .failure(error)
+        }
+    }
+
+    func refresh() async {
+        guard !isChecking else { return }
+        isChecking = true
+        configuredRootURL = store.configuredRootURL
+        capability = await inspector.capability()
+        isChecking = false
+    }
+
+    var statusTitle: String {
+        switch capability.state {
+        case .unconfigured: "未配置"
+        case .authorizationRequired: "目录授权失效"
+        case .offline: "未连接"
+        case .incompatible: "版本不兼容"
+        case .dependenciesUnavailable: "本地依赖未就绪"
+        case .ready: "已连接"
+        }
+    }
+
+    var statusSymbol: String {
+        switch capability.state {
+        case .ready: "checkmark.circle.fill"
+        case .unconfigured: "folder.badge.questionmark"
+        case .authorizationRequired: "lock.trianglebadge.exclamationmark"
+        case .offline: "bolt.slash"
+        case .incompatible: "arrow.triangle.2.circlepath"
+        case .dependenciesUnavailable: "wrench.and.screwdriver"
+        }
+    }
+}
+
+struct StandardSceneSettingsSection: View {
+    @AppStorage(AppSceneSuggestionClient.preferenceKey, store: AppSceneSuggestionClient.preferences) private var sceneSuggestionsEnabled = false
+
+    var body: some View {
+        Section("标准场景标签") {
+            Toggle("启用户外和水域建议", isOn: $sceneSuggestionsEnabled)
+                .accessibilityIdentifier("standardScenePackageToggle")
+            Text("在照片检查器中生成建议，再到审核队列确认或拒绝。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+enum AppModelSettingsSection: Hashable {
+    case general
+    case devicesAndImport
+    case openMontage
+}
+
 struct AppModelSettingsView: View {
     @ObservedObject var model: AppModelSettingsModel
     @ObservedObject var idlePrewarmSettings: IdleThumbnailPrewarmSettingsModel
     @ObservedObject var toolbarDisplayModeSettings: ToolbarDisplayModeSettingsModel
     @ObservedObject var photosOriginalStorageSettings: PhotosOriginalStorageSettingsModel
+    @Binding var selectedSection: AppModelSettingsSection
     @State private var showingOverrides = false
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedSection) {
             Form {
                 Section("界面") {
                     Picker(
@@ -331,6 +458,7 @@ struct AppModelSettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                StandardSceneSettingsSection()
                 Section("性能") {
                     Toggle(
                         "空闲时后台预热缓存",
@@ -393,17 +521,17 @@ struct AppModelSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        thresholdStepper(title: "特征向量默认门槛", value: model.suggestionDefaults.featureKnn) {
+                        thresholdStepper(title: "正反对比默认门槛", value: model.suggestionDefaults.featureKnn) {
                             model.setSuggestionDefault(method: .featureKnn, minScore: $0)
                         }
-                        thresholdStepper(title: "个人模型默认门槛", value: model.suggestionDefaults.personalCentroid) {
+                        thresholdStepper(title: "样本匹配模型默认门槛", value: model.suggestionDefaults.personalCentroid) {
                             model.setSuggestionDefault(method: .personalCentroid, minScore: $0)
                         }
-                        thresholdStepper(title: "超级个人模型默认门槛", value: model.suggestionDefaults.personalAdamW) {
+                        thresholdStepper(title: "学习识别模型默认门槛", value: model.suggestionDefaults.personalAdamW) {
                             model.setSuggestionDefault(method: .personalAdamW, minScore: $0)
                         }
                         Button("按标签覆盖…") {
-                            model.refreshSuggestionThresholds()
+                            model.openSuggestionOverrides()
                             showingOverrides = true
                         }
                         .persistentHelp("打开按标签设置页，为不同标签单独调整各类建议的最低分数。")
@@ -413,12 +541,21 @@ struct AppModelSettingsView: View {
             .formStyle(.grouped)
             .padding(12)
             .tabItem { Label("通用", systemImage: "gearshape") }
+            .tag(AppModelSettingsSection.general)
 
-            RemoteHostSettingsView()
-                .tabItem { Label("移动 Host", systemImage: "iphone") }
+            DevicePhotoImportSettingsView()
+                .tabItem { Label("设备与导入", systemImage: "iphone") }
+                .tag(AppModelSettingsSection.devicesAndImport)
+
+            OpenMontageIntegrationSettingsView()
+                .tabItem { Label("OpenMontage", systemImage: "film.stack") }
+                .tag(AppModelSettingsSection.openMontage)
+
         }
-        .frame(minWidth: 520, minHeight: 420)
-        .sheet(isPresented: $showingOverrides) { SuggestionThresholdOverridesSheet(model: model) }
+        .frame(width: 680, height: 620)
+        .sheet(isPresented: $showingOverrides, onDismiss: { model.closeSuggestionOverrides() }) {
+            SuggestionThresholdOverridesSheet(model: model)
+        }
         .onAppear {
             model.refreshSuggestionThresholds()
             idlePrewarmSettings.refresh()

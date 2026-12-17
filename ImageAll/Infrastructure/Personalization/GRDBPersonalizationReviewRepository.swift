@@ -1621,6 +1621,8 @@ struct GRDBPersonalizationReviewRepository: Sendable {
         )?.rawValue else {
             throw PersonalizationReviewError.persistenceFailure
         }
+        let mediaKind = expectedCapability.target.mediaKind.rawValue
+        let tagKey = uuid(tagID)
         guard try Bool.fetchOne(
                 db,
                 sql: """
@@ -1634,11 +1636,7 @@ struct GRDBPersonalizationReviewRepository: Sendable {
                         AND psm.method = ? AND psm.tag_id = ?
                 )
                 """,
-                arguments: [
-                    expectedCapability.target.mediaKind.rawValue,
-                    method,
-                    uuid(tagID),
-                ]
+                arguments: [mediaKind, method, tagKey]
         ) == true else {
             throw PersonalizationReviewError.persistenceFailure
         }
@@ -1649,83 +1647,61 @@ struct GRDBPersonalizationReviewRepository: Sendable {
                 DELETE FROM personal_prediction
                 WHERE media_kind = ? AND tag_id = ? AND method = ?
                 """,
-                arguments: [
-                    expectedCapability.target.mediaKind.rawValue,
-                    uuid(tagID),
-                    method,
-                ]
+                arguments: [mediaKind, tagKey, method]
             )
         }
 
         // Ranked hits may still include decided assets from callers that did not
         // pre-filter; never let them consume bounded slots or enter an unbounded stream.
+        let batchSize = AppPersonalTagLibrarySuggestionLimits.persistentBatchSize
         var inserted = 0
-        for hit in rankedHits {
-            if let maximumPendingCount, inserted >= maximumPendingCount { break }
-            let alreadyDecided = try Bool.fetchOne(
-                db,
-                sql: """
-                SELECT EXISTS(
-                    SELECT 1 FROM asset_tag_decision
-                    WHERE asset_id = ? AND tag_id = ?
-                )
-                """,
-                arguments: [uuid(hit.candidate.assetID), uuid(tagID)]
-            ) ?? false
-            if alreadyDecided { continue }
-            let assetOK = try Bool.fetchOne(
-                db,
-                sql: """
-                SELECT EXISTS(
-                    SELECT 1
-                    FROM asset a
-                    JOIN source s ON s.id = a.source_id AND s.state = 'active'
-                    WHERE a.id = ?
-                        AND a.media_kind = ?
-                        AND a.content_revision = ?
-                        AND a.locator_state = 'current'
-                        AND a.availability = 'available'
-                        AND (
-                            (s.kind = 'folder' AND a.locator_kind = 'file')
-                            OR (s.kind = 'photos' AND a.locator_kind = 'photos')
-                        )
-                )
-                """,
-                arguments: [
-                    uuid(hit.candidate.assetID),
-                    expectedCapability.target.mediaKind.rawValue,
-                    hit.candidate.contentRevision,
-                ]
-            ) ?? false
-            guard assetOK else { continue }
+        for start in stride(from: 0, to: rankedHits.count, by: batchSize) {
+            let remaining = maximumPendingCount.map { $0 - inserted } ?? batchSize
+            guard remaining > 0 else { break }
+            let batch = rankedHits[start..<min(start + batchSize, rankedHits.count)]
+            let placeholders = Array(repeating: "(?, ?, ?, ?)", count: batch.count).joined(separator: ", ")
+            var arguments: [(any DatabaseValueConvertible)?] = []
+            arguments.reserveCapacity(batch.count * 4 + 5)
+            for (ordinal, hit) in batch.enumerated() {
+                arguments.append(uuid(hit.candidate.assetID))
+                arguments.append(hit.candidate.contentRevision)
+                arguments.append(hit.score)
+                arguments.append(ordinal)
+            }
+            arguments += [createdAtMs, mediaKind, method, tagKey, remaining]
+
+            // Drive the joins from the bounded input so eligibility checks probe
+            // the asset and decision indexes once per candidate.
             try db.execute(
                 sql: """
+                WITH ranked(asset_id, content_revision, score, ordinal) AS (VALUES \(placeholders))
                 INSERT INTO personal_prediction (
                     media_kind, method, asset_id, tag_id,
                     content_revision, score, state, created_at_ms
                 )
-                SELECT ?, ?, ?, pst.tag_id, ?, ?, 'pendingReview', ?
-                FROM personal_suggestion_tag pst
+                SELECT pst.media_kind, pst.method, r.asset_id, pst.tag_id,
+                    r.content_revision, r.score, 'pendingReview', ?
+                FROM ranked r
+                CROSS JOIN asset a ON a.id = r.asset_id AND a.content_revision = r.content_revision
+                CROSS JOIN source s ON s.id = a.source_id AND s.state = 'active'
+                CROSS JOIN personal_suggestion_tag pst ON pst.media_kind = a.media_kind
                 WHERE pst.media_kind = ?
                     AND pst.method = ?
                     AND pst.tag_id = ?
+                    AND a.locator_state = 'current'
+                    AND a.availability = 'available'
+                    AND (
+                        (s.kind = 'folder' AND a.locator_kind = 'file')
+                        OR (s.kind = 'photos' AND a.locator_kind = 'photos')
+                    )
                     AND NOT EXISTS (
                         SELECT 1 FROM asset_tag_decision d
-                        WHERE d.asset_id = ? AND d.tag_id = pst.tag_id
+                        WHERE d.asset_id = r.asset_id AND d.tag_id = pst.tag_id
                     )
+                ORDER BY r.ordinal
+                LIMIT ?
                 """,
-                arguments: [
-                    expectedCapability.target.mediaKind.rawValue,
-                    method,
-                    uuid(hit.candidate.assetID),
-                    hit.candidate.contentRevision,
-                    hit.score,
-                    createdAtMs,
-                    expectedCapability.target.mediaKind.rawValue,
-                    method,
-                    uuid(tagID),
-                    uuid(hit.candidate.assetID),
-                ]
+                arguments: StatementArguments(arguments)
             )
             inserted += db.changesCount
         }
@@ -1998,6 +1974,7 @@ struct GRDBPersonalizationReviewRepository: Sendable {
     func fetchReviewQueuePage(
         tagID: UUID,
         sourceIDs: [UUID]? = nil,
+        tagFilter: ReviewQueueTagFilter = ReviewQueueTagFilter(),
         cursor: ReviewQueueCursor?,
         limit: Int
     ) throws -> ReviewQueuePage {
@@ -2005,6 +1982,7 @@ struct GRDBPersonalizationReviewRepository: Sendable {
             mediaKind: .image,
             tagID: tagID,
             sourceIDs: sourceIDs,
+            tagFilter: tagFilter,
             cursor: cursor,
             limit: limit
         )
@@ -2014,6 +1992,7 @@ struct GRDBPersonalizationReviewRepository: Sendable {
         mediaKind: MediaKind,
         tagID: UUID,
         sourceIDs: [UUID]? = nil,
+        tagFilter: ReviewQueueTagFilter = ReviewQueueTagFilter(),
         cursor: ReviewQueueCursor?,
         limit: Int
     ) throws -> ReviewQueuePage {
@@ -2122,6 +2101,48 @@ struct GRDBPersonalizationReviewRepository: Sendable {
             [uuid(tagID), mediaKind.rawValue, mediaKind.rawValue] + sourceArguments
             + [uuid(tagID), mediaKind.rawValue] + sourceArguments
             + [uuid(tagID), mediaKind.rawValue, mediaKind.rawValue] + sourceArguments
+        if !tagFilter.decisions.isEmpty {
+            switch tagFilter.matchMode {
+            case .all:
+                for decision in tagFilter.decisions {
+                    sql += """
+                     AND EXISTS (
+                        SELECT 1 FROM asset_tag_decision filter_decision
+                        WHERE filter_decision.asset_id = r.asset_id
+                            AND filter_decision.tag_id = ?
+                            AND filter_decision.decision = ?
+                     )
+                    """
+                    arguments += [uuid(decision.tagID), decision.decision.rawValue]
+                }
+            case .any:
+                let matches = Array(
+                    repeating: "(filter_decision.tag_id = ? AND filter_decision.decision = ?)",
+                    count: tagFilter.decisions.count
+                ).joined(separator: " OR ")
+                sql += """
+                 AND EXISTS (
+                    SELECT 1 FROM asset_tag_decision filter_decision
+                    WHERE filter_decision.asset_id = r.asset_id
+                        AND (\(matches))
+                 )
+                """
+                for decision in tagFilter.decisions {
+                    arguments += [uuid(decision.tagID), decision.decision.rawValue]
+                }
+            }
+        }
+        for excludedTagID in tagFilter.excludedTagIDs {
+            sql += """
+             AND NOT EXISTS (
+                SELECT 1 FROM asset_tag_decision filter_decision
+                WHERE filter_decision.asset_id = r.asset_id
+                    AND filter_decision.tag_id = ?
+                    AND filter_decision.decision = 'accepted'
+             )
+            """
+            arguments.append(uuid(excludedTagID))
+        }
         if let cursor {
             let boundary = try ReviewQueueCursorCodec.decodeBoundary(cursor)
             sql += """

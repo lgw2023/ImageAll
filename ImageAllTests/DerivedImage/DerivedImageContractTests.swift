@@ -276,6 +276,27 @@ final class DerivedImageContractTests: XCTestCase {
         XCTAssertEqual(usage, DerivedImageCacheUsage(entryCount: 4, registeredBytes: 1_000))
     }
 
+    func testRegisteredCacheUsagePreservesUnsignedTotalAndRejectsOverflow() async throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "cache-usage-overflow")
+        defer { env.cleanup() }
+        _ = try env.seedAvailableAsset()
+        let (service, _) = env.makeService()
+        XCTAssertEqual(try service.cacheUsage(), .zero)
+
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .gridSmall, byteSize: Int64.max)
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .gridRegular, byteSize: Int64.max)
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .gridOriginal, byteSize: 1)
+        XCTAssertEqual(
+            try service.cacheUsage(),
+            DerivedImageCacheUsage(entryCount: 3, registeredBytes: UInt64.max)
+        )
+
+        try await env.insertSyntheticCacheEntry(id: UUID(), variant: .preview, byteSize: 1)
+        XCTAssertThrowsError(try service.cacheUsage()) { error in
+            XCTAssertEqual(error as? DerivedImageError, .derivedCachePersistenceFailed)
+        }
+    }
+
     func testClearInvalidatesPreviewCacheAndPreservesCatalogFacts() async throws {
         let env = try DerivedImageTestSupport.TempEnvironment(label: "cache-clear")
         defer { env.cleanup() }
@@ -285,6 +306,10 @@ final class DerivedImageContractTests: XCTestCase {
             _ = try await service.loadOrGenerate(
                 DerivedImageRequest(assetID: env.assetID, variant: variant)
             )
+        }
+        let actualObjectBytes = try service.cacheUsage().registeredBytes
+        try await env.database.pool.write { db in
+            try db.execute(sql: "UPDATE derived_image_cache_entry SET byte_size = byte_size + 1")
         }
         _ = try env.plantLegalStagingOrphan(bytes: Data([0x01, 0x02]))
         try await seedFactsThatCacheClearMustPreserve(in: env)
@@ -297,7 +322,8 @@ final class DerivedImageContractTests: XCTestCase {
         let result = try await service.clearCache()
 
         XCTAssertEqual(result.removedEntries, 4)
-        XCTAssertGreaterThan(result.registeredBytesInvalidated, 0)
+        XCTAssertEqual(result.registeredBytesInvalidated, actualObjectBytes + 4)
+        XCTAssertEqual(result.removedBytes, actualObjectBytes + 2)
         XCTAssertFalse(result.partialReclaim)
         XCTAssertEqual(try service.cacheUsage(), .zero)
         let artifacts = try await env.cacheArtifactCounts()
@@ -305,6 +331,33 @@ final class DerivedImageContractTests: XCTestCase {
         XCTAssertEqual(artifacts.objects, 0)
         XCTAssertEqual(artifacts.stagingFiles, 0)
         XCTAssertEqual(after, before)
+    }
+
+    func testClearCacheRejectsRegisteredByteOverflowBeforeDeletingObjects() async throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "cache-clear-overflow")
+        defer { env.cleanup() }
+        _ = try env.seedAvailableAsset()
+        try await env.seedScaleCacheEntriesAndObjects(count: 3)
+        try await env.database.pool.write { db in
+            try db.execute(
+                sql: "UPDATE derived_image_cache_entry SET byte_size = ?",
+                arguments: [Int64.max]
+            )
+        }
+        let sourceBefore = try env.sourceTreeSnapshot()
+        let (service, _) = env.makeService(volumeReader: DerivedImageTestSupport.generousVolume)
+
+        do {
+            _ = try await service.clearCache()
+            XCTFail("Expected registered-byte overflow")
+        } catch let error as DerivedImageError {
+            XCTAssertEqual(error, .derivedCachePersistenceFailed)
+        }
+
+        let artifacts = try await env.cacheArtifactCounts()
+        XCTAssertEqual(artifacts.entries, 3)
+        XCTAssertEqual(artifacts.objects, 3)
+        XCTAssertEqual(try env.sourceTreeSnapshot(), sourceBefore)
     }
 
     func testClearCacheConvergesTenThousandRegisteredObjectsWithinScaleGate() async throws {
@@ -635,6 +688,12 @@ final class DerivedImageContractTests: XCTestCase {
         XCTAssertEqual(try service.cacheUsage(), .zero)
         let artifacts = try await env.cacheArtifactCounts()
         XCTAssertEqual(artifacts.objects, 1)
+
+        let retry = try await writer.clearCache()
+        XCTAssertFalse(retry.partialReclaim)
+        XCTAssertEqual(retry.removedEntries, 0)
+        XCTAssertEqual(retry.removedObjects, 1)
+        XCTAssertEqual(retry.removedBytes, result.registeredBytesInvalidated)
     }
 
     func testClosedErrorRawValues() {
@@ -889,6 +948,21 @@ extension DerivedImageContractTests {
         XCTAssertEqual(row?["pixel_width"] as Int?, 512)
         XCTAssertEqual(row?["pixel_height"] as Int?, 512)
         XCTAssertEqual(row?["source_kind"] as String?, SourceKind.photos.rawValue)
+
+        XCTAssertEqual(try service.loadPhotoThumbnail(assetID: env.assetID, contentRevision: 1), stored)
+        try await env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = 2 WHERE id = ?",
+                           arguments: [env.assetID.uuidString.lowercased()])
+        }
+        XCTAssertNil(try service.loadPhotoThumbnail(assetID: env.assetID, contentRevision: 1))
+        do {
+            _ = try await service.storePhotoThumbnail(
+                assetID: env.assetID, sourceBytes: sourceBytes, contentRevision: 1
+            )
+            XCTFail("the earlier PhotoKit response must not publish for revision 2")
+        } catch DerivedImageError.derivedSourceChanged {
+            XCTAssertNil(try service.loadPhotoThumbnail(assetID: env.assetID, contentRevision: 2))
+        }
     }
 
     func testRecycledPhotosThumbnailSurvivesCatalogRevisionAdvance() async throws {

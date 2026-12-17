@@ -47,6 +47,14 @@ public enum RemotePairingPayloadDecoder {
         else {
             throw RemotePairingPayloadError.malformed
         }
+        try validate(offer, nowMs: nowMs)
+        return offer
+    }
+
+    public static func validate(
+        _ offer: RemotePairingOffer,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) throws {
         guard offer.expiresAtMs > nowMs else {
             throw RemotePairingPayloadError.expired
         }
@@ -79,6 +87,5 @@ public enum RemotePairingPayloadDecoder {
         {
             throw RemotePairingPayloadError.invalidPublicBaseURL
         }
-        return offer
     }
 }

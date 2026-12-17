@@ -1,0 +1,44 @@
+{
+  "conversion_sha256": {
+    "Scene.mlmodelc": "49d55318d11aa7d95525689a5c74a68dcca26e0eab6521645bbd64a3fdc00b5a",
+    "Scene.mlpackage": "b0f77851d5c1f8ce950348d79a48a2528ceac501af1cb2fd551cf379977f1fe4"
+  },
+  "file_sha256": {
+    "LICENSE.txt": "583acc0d9c74def18ec24e56964421bf1fac1fa2d60451e75e6681d5ae58a3f6",
+    "Scene.mlmodelc/analytics/coremldata.bin": "3c70216cb505d51ba0e3129b0271a40aaa53bc0be808d92c8ac2db03be12d12b",
+    "Scene.mlmodelc/coremldata.bin": "1fddbb9ea45622b69d81f4e4ace7c8a42d3e7b0dc0a886b7f97d3e7bd52ea329",
+    "Scene.mlmodelc/metadata.json": "f490a6eed9cac338329ee334bbed161c9fe4256cdf6bab681fd96a6392c8347a",
+    "Scene.mlmodelc/model.mil": "53e9e555cc97d05819bb0b518c896e908d760cb4f2a2ddce8f6c27d41da4cdbd",
+    "Scene.mlmodelc/weights/weight.bin": "4f202239d7720560c6eb4d7fadd042a553593df8c2180933c9e546623898227b",
+    "labels.json": "d3d86676f328abc7eca90ca1b8799444faed141bcfa2d4eb9722e22a8199f818",
+    "mapping.json": "a19f71f74c77dc7c5ecbacb3c3ec29773185877c992297a36b42c73141e7c793",
+    "ontology.json": "811cf65832f2475da3791b8d79a861d7e0a31254998e2e49fd9ded3be4d7c29d",
+    "policy.json": "82436676fc410f0b9857b238cae91c64d02282366e34e8c06f0d75d4289e919a",
+    "preprocessor_config.json": "910e70b3956ac9879ebc90b22fb3bc8a75b6a0677814500101a4c072bd7857bd"
+  },
+  "licenses": [
+    {
+      "id": "MIT",
+      "path": "LICENSE.txt"
+    }
+  ],
+  "mapping_revision": "scene-map-v1",
+  "model_license_id": "MIT",
+  "model_path": "Scene.mlmodelc/weights/weight.bin",
+  "ontology_id": "imageall-standard-scenes",
+  "ontology_revision": "ontology-v1",
+  "policy_revision": "commons-cal-v1",
+  "provider_identity": {
+    "model_id": "wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M",
+    "model_revision": "a2a8c6eaa2549ad66eb7c31b85022bf58273a26c",
+    "preprocessing_revision": "tinyclip-clip-rgb224-v1",
+    "provider": "tinyclip-yfcc15m-scene"
+  },
+  "schema_revision": 1,
+  "standard_pack_id": "imageall-tinyclip-scenes",
+  "standard_pack_revision": "commons-v1",
+  "supported_languages": [
+    "en",
+    "zh-Hans"
+  ]
+}

@@ -12,6 +12,7 @@ final class CatalogStartupModel: ObservableObject {
     private let logger = Logger(subsystem: "com.imageall.app", category: "CatalogStartup")
     private var migrationCancelFlag = MigrationCancelFlag()
     private var bootstrapGeneration = 0
+    private var bootstrapTask: Task<Void, Never>?
 
     init(
         dependencies: CatalogBootstrapDependencies,
@@ -62,7 +63,11 @@ final class CatalogStartupModel: ObservableObject {
             }
         )
 
-        Task.detached(priority: .userInitiated) {
+        let previous = bootstrapTask
+        bootstrapTask = Task.detached(priority: .userInitiated) {
+            // A superseded run may still own the catalog lock until its result is closed.
+            await previous?.value
+            guard await self.bootstrapGeneration == generation else { return }
             let coordinator = CatalogBootstrapCoordinator(dependencies: stageDependencies)
             let result = coordinator.bootstrap()
             await MainActor.run {
@@ -92,6 +97,7 @@ final class CatalogStartupModel: ObservableObject {
     }
 
     private func updateStage(_ stage: CatalogStartupStage) {
+        guard case .starting = presentation.catalogState else { return }
         presentation = StartupPresentation(
             productName: presentation.productName,
             foundationReady: true,

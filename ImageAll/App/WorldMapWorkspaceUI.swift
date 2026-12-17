@@ -37,6 +37,7 @@ struct WorldMapViewport: Codable, Equatable, Sendable {
 }
 
 struct WorldMapNavigationState: Equatable, Sendable {
+    var mediaScope: WorldMapMediaScope = .photos
     var viewport: WorldMapViewport?
     var selectedClusterID: String?
 
@@ -191,6 +192,7 @@ private enum WorldMapResource {
 
 @MainActor
 struct WorldMapWorkspaceView: View {
+    var motion = InteractionMotion()
     private enum Palette {
         static let paper = Color(red: 0.957, green: 0.945, blue: 0.922)
         static let surface = Color(red: 0.988, green: 0.980, blue: 0.965)
@@ -226,9 +228,15 @@ struct WorldMapWorkspaceView: View {
         case failed(String)
     }
 
+    private struct CatalogRequest {
+        let id = UUID()
+        let query: WorldMapCatalogQuery
+    }
+
     let model: LibraryWorkspaceModel
     @Binding var navigationState: WorldMapNavigationState
     let onBrowseCluster: (WorldMapGalleryScope) -> Void
+    @State private var mediaScope: WorldMapMediaScope = .photos
     @State private var rendererState: RendererState = .starting
     @State private var catalogState: CatalogState = .loading
     @State private var catalogSnapshot = WorldMapCatalogSnapshot.empty
@@ -240,9 +248,10 @@ struct WorldMapWorkspaceView: View {
     @State private var selectionRequestID = UUID()
     @State private var previewAsset: WorldMapCatalogAsset?
     @State private var viewport: WorldMapViewport?
-    @State private var catalogRequestID = UUID()
+    @State private var catalogRequest: CatalogRequest
     @State private var showPlaceResolution = false
     @State private var showLocationBackfill = false
+    @State private var mapControlsTopInset: CGFloat = 160
 
     init(
         model: LibraryWorkspaceModel,
@@ -252,7 +261,12 @@ struct WorldMapWorkspaceView: View {
         self.model = model
         _navigationState = navigationState
         self.onBrowseCluster = onBrowseCluster
-        let initialQuery = navigationState.wrappedValue.viewport?.catalogQuery ?? .global
+        let scope = navigationState.wrappedValue.mediaScope
+        _mediaScope = State(initialValue: scope)
+        let viewportQuery = navigationState.wrappedValue.viewport?.catalogQuery ?? .global
+        let initialQuery = WorldMapCatalogQuery(bounds: viewportQuery.bounds,
+            maximumClusters: viewportQuery.maximumClusters, mediaScope: scope == .photos ? nil : scope)
+        _catalogRequest = State(initialValue: CatalogRequest(query: initialQuery))
         let cachedSnapshot = model.cachedWorldMapSnapshot(query: initialQuery)
         let cachedClusters = cachedSnapshot?.clusters.map(Self.renderCluster) ?? []
         _catalogState = State(
@@ -288,9 +302,10 @@ struct WorldMapWorkspaceView: View {
                 clusters: clusters,
                 initialViewport: navigationState.viewport,
                 selectedClusterID: selectedClusterID,
+                controlsTopInset: mapControlsTopInset,
                 onEvent: receive
             )
-                .ignoresSafeArea()
+                // Keep the WebView and native overlays in the same content coordinates.
 
             LinearGradient(
                 colors: [Palette.paper.opacity(0.52), .clear, Palette.paper.opacity(0.30)],
@@ -301,6 +316,12 @@ struct WorldMapWorkspaceView: View {
 
             VStack(spacing: 0) {
                 heroOverlay
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { height in
+                        // Outer padding plus a gap below the measured native header.
+                        mapControlsTopInset = ceil(height + 22 + 12)
+                    }
                 Spacer()
                 footerOverlay
             }
@@ -311,23 +332,33 @@ struct WorldMapWorkspaceView: View {
             }
         }
         .accessibilityIdentifier("worldMapWorkspace")
-        .task {
-            await loadCatalog(query: navigationState.viewport?.catalogQuery ?? .global)
+        .task(id: catalogRequest.id, priority: .utility) { [request = catalogRequest] in
+            await loadCatalog(request)
+        }
+        .onDisappear {
+            selectionRequestID = UUID()
+            if case .loading = clusterSelectionState { clusterSelectionState = .idle }
+        }
+        .onChange(of: mediaScope) { _, _ in
+            navigationState.mediaScope = mediaScope
+            catalogClustersByID = [:]
+            clearSelection()
+            previewAsset = nil
+            hasCatalogSnapshot = false
+            catalogSnapshot = .empty
+            clusters = []
+            requestCatalog(query: viewport?.catalogQuery ?? .global)
         }
         .sheet(item: $previewAsset) { asset in
             WorldMapPhotoPreview(asset: asset, model: model)
         }
         .sheet(isPresented: $showPlaceResolution) {
             WorldMapPlaceResolutionSheet(model: model) {
-                Task {
-                    await loadCatalog(query: viewport?.catalogQuery ?? .global)
-                }
+                requestCatalog(query: viewport?.catalogQuery ?? .global)
             }
         }
         .sheet(isPresented: $showLocationBackfill, onDismiss: {
-            Task {
-                await loadCatalog(query: viewport?.catalogQuery ?? .global)
-            }
+            requestCatalog(query: viewport?.catalogQuery ?? .global)
         }) {
             WorldMapLocationBackfillSheet(model: model)
         }
@@ -388,10 +419,17 @@ struct WorldMapWorkspaceView: View {
                     .tracking(1.6)
                     .foregroundStyle(Palette.sage)
             }
-            Text("你的照片，长成一座世界。")
+            Picker("地图媒体", selection: $mediaScope) {
+                ForEach(WorldMapMediaScope.allCases, id: \.self) { scope in
+                    Text(scope.title).tag(scope)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 300)
+            Text("你的影像，长成一座世界。")
                 .font(.system(size: 27, weight: .bold, design: .rounded))
                 .foregroundStyle(Palette.ink)
-            Text("拖拽探索 · 双指缩放 · ⌃拖拽旋转与俯仰 · Tab 键浏览照片塔")
+            Text("拖拽探索 · 双指缩放 · ⌃拖拽旋转与俯仰 · Tab 键浏览影像塔")
                 .font(.caption)
                 .foregroundStyle(Palette.secondaryInk)
         }
@@ -420,7 +458,7 @@ struct WorldMapWorkspaceView: View {
         Button {
             showLocationBackfill = true
         } label: {
-            Label("更新照片位置", systemImage: "location.viewfinder")
+            Label("更新影像位置", systemImage: "location.viewfinder")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Palette.ink)
                 .padding(.horizontal, 12)
@@ -431,7 +469,7 @@ struct WorldMapWorkspaceView: View {
                 }
         }
         .buttonStyle(.plain)
-        .help("按来源显式扫描旧照片的位置元数据；打开面板本身不会开始扫描")
+        .help("按来源显式扫描照片与视频的位置元数据；打开面板本身不会开始扫描")
         .accessibilityIdentifier("worldMapLocationBackfillButton")
     }
 
@@ -455,12 +493,12 @@ struct WorldMapWorkspaceView: View {
                     }
             }
         }
-        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: selectedClusterID)
+        .animation(motion.presentation, value: selectedCluster != nil)
     }
 
     private var footerLegend: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("照片越多，建筑越高")
+            Text("影像越多，建筑越高")
                 .font(.caption2.monospaced().weight(.bold))
                 .tracking(1.3)
                 .foregroundStyle(Palette.secondaryInk)
@@ -502,7 +540,7 @@ struct WorldMapWorkspaceView: View {
                 .foregroundStyle(Palette.secondaryInk)
                 .accessibilityLabel("关闭地点详情")
             }
-            Text("\(cluster.photoCount.formatted()) 张照片")
+            Text("\(cluster.photoCount.formatted()) 项影像")
                 .font(.title3.monospacedDigit().weight(.semibold))
                 .foregroundStyle(Palette.mistBlue)
             HStack(spacing: 12) {
@@ -511,7 +549,7 @@ struct WorldMapWorkspaceView: View {
             }
             .font(.caption)
             .foregroundStyle(Palette.secondaryInk)
-            Text("GPS 始终优先；已确认的城市或景区标签只为无 GPS 照片补全位置。")
+            Text("GPS 始终优先；已确认的城市或景区标签只为无 GPS 影像补全位置。")
                 .font(.caption2)
                 .foregroundStyle(Palette.secondaryInk.opacity(0.78))
                 .fixedSize(horizontal: false, vertical: true)
@@ -522,7 +560,7 @@ struct WorldMapWorkspaceView: View {
                     openClusterInGallery(clusterID: cluster.id)
                 } label: {
                     Label(
-                        "在图库中查看全部 \(selection.totalPhotoCount.formatted()) 张",
+                        "在图库中查看全部 \(selection.totalPhotoCount.formatted()) 项",
                         systemImage: "photo.on.rectangle.angled"
                     )
                     .font(.caption.weight(.semibold))
@@ -535,7 +573,7 @@ struct WorldMapWorkspaceView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .help("使用这座照片塔的精确地点范围打开现有图库")
+                .help("使用这座影像塔的精确地点范围打开现有图库")
                 .accessibilityIdentifier("worldMapBrowseClusterButton")
             }
             clusterPhotoStrip
@@ -561,13 +599,13 @@ struct WorldMapWorkspaceView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在取回这座照片塔里的照片…")
+                Text("正在取回这座影像塔里的影像…")
                     .font(.caption)
                     .foregroundStyle(Palette.secondaryInk)
             }
             .frame(height: 76)
         case let .loaded(selection) where selection.assets.isEmpty:
-            Label("这座照片塔目前没有可预览照片", systemImage: "photo.on.rectangle.angled")
+            Label("这座影像塔目前没有可预览影像", systemImage: "photo.on.rectangle.angled")
                 .font(.caption)
                 .foregroundStyle(Palette.secondaryInk)
                 .frame(height: 76)
@@ -654,9 +692,9 @@ struct WorldMapWorkspaceView: View {
         case .refreshingCached:
             "已显示上次地图，正在后台同步最新位置…"
         case .loaded where clusters.isEmpty:
-            "当前视口暂无已定位照片；重新扫描来源可回填 GPS"
+            "当前视口暂无已定位影像；重新扫描来源可回填 GPS"
         case .loaded:
-            "选择一座照片建筑查看构成"
+            "选择一座影像建筑查看构成"
         case let .cachedFallback(message):
             "已显示上次地图；\(message)"
         case let .failed(message):
@@ -679,17 +717,12 @@ struct WorldMapWorkspaceView: View {
         case let .cameraChanged(newViewport):
             viewport = newViewport
             navigationState.viewport = newViewport
-            Task {
-                await loadCatalog(query: newViewport.catalogQuery)
-            }
+            requestCatalog(query: newViewport.catalogQuery)
         case let .clusterClicked(id):
             guard clusters.contains(where: { $0.id == id }) else { return }
             selectedClusterID = id
             navigationState.selectedClusterID = id
-            clusterSelectionState = .loading
-            Task {
-                await loadSelection(clusterID: id)
-            }
+            requestSelection(clusterID: id)
         case let .renderError(message):
             rendererState = .failed(message)
         }
@@ -699,14 +732,25 @@ struct WorldMapWorkspaceView: View {
         value.formatted(.number.notation(.compactName))
     }
 
-    private func loadCatalog(query: WorldMapCatalogQuery) async {
-        let requestID = UUID()
-        catalogRequestID = requestID
+    private func requestCatalog(query: WorldMapCatalogQuery) {
+        catalogRequest = CatalogRequest(query: WorldMapCatalogQuery(
+            bounds: query.bounds,
+            maximumClusters: query.maximumClusters,
+            mediaScope: mediaScope == .photos ? nil : mediaScope
+        ))
+    }
+
+    private func isCurrent(_ request: CatalogRequest) -> Bool {
+        !Task.isCancelled && catalogRequest.id == request.id && request.query.effectiveMediaScope == mediaScope
+    }
+
+    private func loadCatalog(_ request: CatalogRequest) async {
+        guard isCurrent(request) else { return }
         let canKeepShowingSnapshot = hasCatalogSnapshot
         catalogState = canKeepShowingSnapshot ? .refreshingCached : .loading
         do {
-            let snapshot = try await model.fetchWorldMapSnapshot(query: query)
-            guard catalogRequestID == requestID else { return }
+            let snapshot = try await model.fetchWorldMapSnapshot(query: request.query)
+            guard isCurrent(request) else { return }
             catalogSnapshot = snapshot
             hasCatalogSnapshot = true
             catalogClustersByID = Dictionary(
@@ -723,13 +767,10 @@ struct WorldMapWorkspaceView: View {
                clusters.contains(where: { $0.id == selectedClusterID }),
                case .idle = clusterSelectionState
             {
-                clusterSelectionState = .loading
-                Task {
-                    await loadSelection(clusterID: selectedClusterID)
-                }
+                requestSelection(clusterID: selectedClusterID)
             }
         } catch {
-            guard catalogRequestID == requestID else { return }
+            guard isCurrent(request) else { return }
             catalogState = canKeepShowingSnapshot
                 ? .cachedFallback("最新位置同步暂不可用")
                 : .failed("目录库查询不可用")
@@ -748,14 +789,21 @@ struct WorldMapWorkspaceView: View {
         )
     }
 
-    private func loadSelection(clusterID: String) async {
-        guard let cluster = catalogClustersByID[clusterID] else {
-            guard selectedClusterID == clusterID else { return }
-            clusterSelectionState = .failed("地点范围已变化，请重新选择照片塔")
-            return
-        }
+    private func requestSelection(clusterID: String) {
         let requestID = UUID()
         selectionRequestID = requestID
+        clusterSelectionState = .loading
+        Task {
+            await loadSelection(clusterID: clusterID, requestID: requestID)
+        }
+    }
+
+    private func loadSelection(clusterID: String, requestID: UUID) async {
+        guard selectionRequestID == requestID, selectedClusterID == clusterID else { return }
+        guard let cluster = catalogClustersByID[clusterID] else {
+            clusterSelectionState = .failed("地点范围已变化，请重新选择影像塔")
+            return
+        }
         do {
             let selection = try await model.fetchWorldMapSelection(
                 query: cluster.selectionQuery
@@ -799,9 +847,9 @@ struct WorldMapWorkspaceView: View {
 
     private func selectionSummary(_ selection: WorldMapCatalogSelection) -> String {
         if selection.isTruncated {
-            return "按拍摄时间显示最近 \(selection.assets.count) 张，共 \(selection.totalPhotoCount) 张"
+            return "按拍摄时间显示最近 \(selection.assets.count) 项，共 \(selection.totalPhotoCount) 项"
         }
-        return "已显示这座照片塔的 \(selection.totalPhotoCount) 张照片"
+        return "已显示这座影像塔的 \(selection.totalPhotoCount) 项影像"
     }
 }
 
@@ -857,7 +905,7 @@ private struct WorldMapLocationBackfillSheet: View {
             .frame(width: 48, height: 48)
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("把旧照片的位置带回地图")
+                Text("把照片与视频的位置带回地图")
                     .font(.system(size: 24, weight: .bold, design: .rounded))
                     .foregroundStyle(Palette.ink)
                 Text("选择一个来源开始；不会因为打开地图或此面板自动扫描。")
@@ -882,7 +930,7 @@ private struct WorldMapLocationBackfillSheet: View {
             ContentUnavailableView {
                 Label("还没有照片来源", systemImage: "externaldrive.badge.questionmark")
             } description: {
-                Text("连接文件夹或 Apple Photos 后，可在这里显式更新旧照片的位置。")
+                Text("连接文件夹或 Apple Photos 后，可在这里显式更新照片与视频的位置。")
             }
             .foregroundStyle(Palette.ink)
         } else {
@@ -913,7 +961,7 @@ private struct WorldMapLocationBackfillSheet: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "hand.tap.fill")
                 .foregroundStyle(Palette.peach)
-            Text("开始后只读取所选来源的图片元数据：文件夹通过 ImageIO 检查内嵌 GPS，Apple Photos 通过正常授权的 PhotoKit 读取位置。不会移动、重命名、覆盖或写回原照片。")
+            Text("开始后读取所选来源的照片与视频元数据：文件夹照片通过 ImageIO、视频通过 AVFoundation 检查内嵌 GPS；Apple Photos 通过正常授权的 PhotoKit 读取位置。不下载云端原件，不移动、重命名、覆盖或写回原媒体。")
                 .font(.caption)
                 .foregroundStyle(Palette.secondaryInk)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1574,6 +1622,7 @@ private struct WorldMapPhotoCard: View {
                 WorldMapPhotoThumbnail(asset: asset, model: model)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("打开\(asset.mediaKind == .video ? "视频" : "照片")：\(asset.fileName ?? "未命名媒体")")
             MediaFavoriteButton(
                 state: model.favoriteState(for: asset.assetID),
                 isVisible: isHovered
@@ -1586,8 +1635,8 @@ private struct WorldMapPhotoCard: View {
         .task(id: asset.assetID) {
             await model.ensureFavoriteStatesLoaded(assetIDs: [asset.assetID])
         }
-        .help(asset.fileName ?? "打开照片预览")
-        .accessibilityLabel(asset.fileName ?? "打开照片预览")
+        .help(asset.fileName ?? "打开媒体预览")
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -1622,10 +1671,13 @@ private struct WorldMapPhotoThumbnail: View {
                 .strokeBorder(Color.white.opacity(0.72))
         }
         .contentShape(RoundedRectangle(cornerRadius: 11))
-        .task(id: asset.assetID) {
-            defer { loadFinished = true }
-            guard let data = await model.thumbnailData(assetID: asset.assetID) else { return }
-            image = NSImage(data: data)
+        .task(id: LibraryImageTaskID(assetID: asset.assetID, contentRevision: asset.contentRevision)) {
+            image = nil
+            loadFinished = false
+            let data = await model.thumbnailData(assetID: asset.assetID, contentRevision: asset.contentRevision)
+            guard !Task.isCancelled else { return }
+            loadFinished = true
+            image = data.flatMap(NSImage.init(data:))
         }
     }
 }
@@ -1644,7 +1696,10 @@ private struct WorldMapPhotoPreview: View {
             Color(red: 0.957, green: 0.945, blue: 0.922)
                 .ignoresSafeArea()
 
-            if let image {
+            if asset.mediaKind == .video {
+                LibraryVideoViewer(assetID: asset.assetID, contentRevision: asset.contentRevision, model: model)
+                    .padding(.top, 60)
+            } else if let image {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFit()
@@ -1661,7 +1716,7 @@ private struct WorldMapPhotoPreview: View {
 
             VStack {
                 HStack {
-                    Text(asset.fileName ?? "照片预览")
+                    Text(asset.fileName ?? "媒体预览")
                         .font(.headline)
                         .lineLimit(1)
                     Spacer()
@@ -1679,7 +1734,7 @@ private struct WorldMapPhotoPreview: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Color.secondary)
-                    .accessibilityLabel("关闭照片预览")
+                    .accessibilityLabel("关闭媒体预览")
                 }
                 .padding(18)
                 .background(.ultraThinMaterial)
@@ -1687,11 +1742,17 @@ private struct WorldMapPhotoPreview: View {
             }
         }
         .frame(minWidth: 720, minHeight: 520)
-        .task(id: asset.assetID) {
+        .task(id: LibraryImageTaskID(assetID: asset.assetID, contentRevision: asset.contentRevision)) {
+            image = nil
+            loadFinished = false
             await model.ensureFavoriteStatesLoaded(assetIDs: [asset.assetID])
-            defer { loadFinished = true }
-            guard let data = await model.previewData(assetID: asset.assetID) else { return }
-            image = NSImage(data: data)
+            guard !Task.isCancelled else { return }
+            if asset.mediaKind == .image {
+                let data = await model.previewData(assetID: asset.assetID, contentRevision: asset.contentRevision)
+                guard !Task.isCancelled else { return }
+                image = data.flatMap(NSImage.init(data:))
+            }
+            loadFinished = true
         }
     }
 }
@@ -1701,12 +1762,14 @@ private struct WorldMapWebView: NSViewRepresentable {
     let clusters: [WorldMapCluster]
     let initialViewport: WorldMapViewport?
     let selectedClusterID: String?
+    let controlsTopInset: CGFloat
     let onEvent: (WorldMapBridgeEvent) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             clusters: clusters,
             selectedClusterID: selectedClusterID,
+            controlsTopInset: controlsTopInset,
             onEvent: onEvent
         )
     }
@@ -1757,6 +1820,7 @@ private struct WorldMapWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        context.coordinator.updateControlsTopInset(controlsTopInset, on: webView)
         context.coordinator.update(
             clusters: clusters,
             selectedClusterID: selectedClusterID,
@@ -1778,17 +1842,21 @@ private struct WorldMapWebView: NSViewRepresentable {
         weak var webView: WKWebView?
         private var clusters: [WorldMapCluster]
         private var selectedClusterID: String?
+        private var controlsTopInset: CGFloat
         private let onEvent: (WorldMapBridgeEvent) -> Void
         private var isReady = false
         private var revision = 0
+        private var deliveredRevision: Int?
 
         init(
             clusters: [WorldMapCluster],
             selectedClusterID: String?,
+            controlsTopInset: CGFloat,
             onEvent: @escaping (WorldMapBridgeEvent) -> Void
         ) {
             self.clusters = clusters
             self.selectedClusterID = selectedClusterID
+            self.controlsTopInset = controlsTopInset
             self.onEvent = onEvent
         }
 
@@ -1797,12 +1865,13 @@ private struct WorldMapWebView: NSViewRepresentable {
             selectedClusterID: String?,
             on webView: WKWebView
         ) {
-            guard clusters != self.clusters || selectedClusterID != self.selectedClusterID else {
+            let clustersChanged = clusters != self.clusters
+            guard clustersChanged || selectedClusterID != self.selectedClusterID else {
                 return
             }
             self.clusters = clusters
             self.selectedClusterID = selectedClusterID
-            sendClusters(to: webView)
+            sendState(includeClusters: clustersChanged, to: webView)
         }
 
         func userContentController(
@@ -1819,7 +1888,8 @@ private struct WorldMapWebView: NSViewRepresentable {
             if case .ready = event {
                 isReady = true
                 if let webView {
-                    sendClusters(to: webView)
+                    applyControlsTopInset(to: webView)
+                    sendState(includeClusters: true, to: webView)
                 }
             }
             onEvent(event)
@@ -1837,27 +1907,49 @@ private struct WorldMapWebView: NSViewRepresentable {
             onEvent(.renderError(message: "本地地图页面无法打开：\(error.localizedDescription)"))
         }
 
-        private func sendClusters(to webView: WKWebView) {
+        func updateControlsTopInset(_ inset: CGFloat, on webView: WKWebView) {
+            guard inset != controlsTopInset else { return }
+            controlsTopInset = inset
+            if isReady { applyControlsTopInset(to: webView) }
+        }
+
+        private func applyControlsTopInset(to webView: WKWebView) {
+            // The shared webpage cannot measure the SwiftUI header above it.
+            webView.evaluateJavaScript("""
+                (() => {
+                    document.documentElement.style.setProperty('--native-map-controls-top', '\(Int(controlsTopInset))px');
+                    document.querySelectorAll('.maplibregl-ctrl-top-right').forEach(control => {
+                        control.style.setProperty('top', '\(Int(controlsTopInset))px', 'important');
+                    });
+                })();
+                """)
+        }
+
+        private func sendState(includeClusters: Bool, to webView: WKWebView) {
             guard isReady else { return }
-            revision &+= 1
-            let payload = WorldMapClusterPayload(revision: revision, clusters: clusters)
-            guard let data = try? JSONEncoder().encode(payload),
-                  let json = String(data: data, encoding: .utf8),
-                  let selectionData = try? JSONEncoder().encode(selectedClusterID),
-                  let selectionJSON = String(data: selectionData, encoding: .utf8)
-            else {
+            let needsSnapshot = includeClusters || deliveredRevision != revision
+            if needsSnapshot { revision &+= 1 }
+            let snapshotRevision = needsSnapshot ? revision : nil
+            let script: String
+            do {
+                let encoder = JSONEncoder()
+                let selection = String(decoding: try encoder.encode(selectedClusterID), as: UTF8.self)
+                if let snapshotRevision {
+                    let payload = WorldMapClusterPayload(revision: snapshotRevision, clusters: clusters)
+                    let json = String(decoding: try encoder.encode(payload), as: UTF8.self)
+                    script = "window.ImageAllWorldMap.updateClusters(\(json), \(selection));"
+                } else {
+                    script = "window.ImageAllWorldMap.restoreSelection(\(selection));"
+                }
+            } catch {
                 onEvent(.renderError(message: "地图聚合数据编码失败。"))
                 return
             }
-            webView.evaluateJavaScript(
-                """
-                window.ImageAllWorldMap.updateClusters(\(json));
-                window.ImageAllWorldMap.restoreSelection(\(selectionJSON));
-                """
-            ) {
-                [onEvent] _, error in
+            webView.evaluateJavaScript(script) { [weak self, onEvent] _, error in
                 if let error {
                     onEvent(.renderError(message: "地图数据桥接失败：\(error.localizedDescription)"))
+                } else if let snapshotRevision, let self, self.revision == snapshotRevision {
+                    self.deliveredRevision = snapshotRevision
                 }
             }
         }

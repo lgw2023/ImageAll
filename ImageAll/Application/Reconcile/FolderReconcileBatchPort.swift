@@ -150,6 +150,14 @@ struct FolderMoveCandidate: Equatable, Sendable {
     let resourceID: Data?
 }
 
+struct FolderReusableObservationProbe: Sendable {
+    let relativePath: String
+    let fileName: String
+    let sizeBytes: Int64
+    let modifiedAtNs: Int64
+    let resourceID: Data?
+}
+
 protocol FolderReconcileBatchPort: FolderReconcileJobLookupPort, Sendable {
     func beginGeneration(_ input: FolderBeginGenerationInput) throws -> FolderBeginGenerationResult
     func commitAssetBatch(_ input: FolderAssetBatchInput) throws -> FolderBatchCommitResult
@@ -163,6 +171,9 @@ protocol FolderReconcileBatchPort: FolderReconcileJobLookupPort, Sendable {
         modifiedAtNs: Int64,
         resourceID: Data?
     ) throws -> FolderReconcileAssetObservation?
+    func lookupReusableObservations(
+        sourceID: UUID, probes: [FolderReusableObservationProbe]
+    ) throws -> [Int: FolderReconcileAssetObservation]
     func lookupMoveCandidates(sourceID: UUID, resourceID: Data, excludingGeneration: Int) throws -> [FolderMoveCandidate]
 }
 
@@ -176,5 +187,18 @@ extension FolderReconcileBatchPort {
         resourceID: Data?
     ) throws -> FolderReconcileAssetObservation? {
         nil
+    }
+
+    func lookupReusableObservations(
+        sourceID: UUID, probes: [FolderReusableObservationProbe]
+    ) throws -> [Int: FolderReconcileAssetObservation] {
+        var observations: [Int: FolderReconcileAssetObservation] = [:]
+        for (index, item) in probes.enumerated() {
+            observations[index] = try lookupReusableObservation(
+                sourceID: sourceID, relativePath: item.relativePath, fileName: item.fileName,
+                sizeBytes: item.sizeBytes, modifiedAtNs: item.modifiedAtNs, resourceID: item.resourceID
+            )
+        }
+        return observations
     }
 }

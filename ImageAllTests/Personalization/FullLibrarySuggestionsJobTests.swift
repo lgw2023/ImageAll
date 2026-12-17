@@ -7,6 +7,56 @@ import XCTest
 @testable import ImageAll
 
 final class FullLibrarySuggestionsJobTests: XCTestCase {
+    func testPositiveOnlyReadinessKeepsContrastGateAndExistingJobState() throws {
+        let fixture = try makeLargeLibraryFixture(assetCount: 8)
+        let queue = JobTestSupport.makeQueue(database: fixture.database)
+        let handler = makeHandler(
+            database: fixture.database,
+            loader: StubSyncFeatureVectorLoader(database: fixture.database, vectors: [:]),
+            queue: queue
+        )
+        let service = PersonalizationReviewService(
+            database: fixture.database,
+            queue: queue,
+            executionCoordinator: makeCoordinator(database: fixture.database, handler: handler, queue: queue),
+            tags: fixture.tags,
+            clock: FixedJobClock(nowMs: DatabaseTestSupport.timestampMs)
+        )
+        try fixture.database.pool.write { db in
+            try db.execute(
+                sql: "DELETE FROM asset_tag_decision WHERE tag_id = ? AND decision = 'rejected'",
+                arguments: [fixture.tagID.uuidString.lowercased()]
+            )
+        }
+        for rejectedCount in 0...2 {
+            if rejectedCount > 0 {
+                try seedDecisions(database: fixture.database, tagID: fixture.tagID,
+                                  accepted: [], rejected: [fixture.negativeIDs[rejectedCount - 1]])
+            }
+            let overview = try XCTUnwrap(service.tagOverviews().first { $0.id == fixture.tagID })
+            XCTAssertEqual(overview.rejectedSampleCount, rejectedCount)
+            XCTAssertEqual(overview.taskStatus, .ready)
+            XCTAssertTrue(overview.canGeneratePersonalModel)
+            XCTAssertEqual(overview.canGenerate || overview.canUpdate, rejectedCount == 2)
+            if rejectedCount < 2 {
+                XCTAssertThrowsError(try service.enqueueFullLibrarySuggestions(
+                    tagID: fixture.tagID, mode: .generate, sourceIDs: nil
+                )) { error in
+                    XCTAssertEqual(error as? PersonalizationReviewError,
+                                   .insufficientSamples(positiveMissing: 0, negativeMissing: 2 - rejectedCount))
+                }
+            }
+        }
+        _ = try service.enqueueFullLibrarySuggestions(tagID: fixture.tagID, mode: .generate, sourceIDs: nil)
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "DELETE FROM asset_tag_decision WHERE tag_id = ?",
+                           arguments: [fixture.tagID.uuidString.lowercased()])
+        }
+        let active = try XCTUnwrap(service.tagOverviews().first { $0.id == fixture.tagID })
+        XCTAssertEqual(active.taskStatus, .waiting)
+        XCTAssertTrue(active.canCancel)
+    }
+
     func testFrozenAssetProcessingContextBatchUsesOneReadAndBeatsPerAssetReads() throws {
         let fixture = try makeLargeLibraryFixture(assetCount: 128)
         let assetIDs = try fixture.database.pool.read { db in
@@ -140,8 +190,56 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(snapshot.tagOverviews.count, 32)
         XCTAssertEqual(counter.value, 8)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil), snapshot)
+        XCTAssertEqual(counter.value, 8)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: []).totalPendingSuggestionCount, 0)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .video, sourceIDs: nil).totalPendingSuggestionCount, 0)
+        XCTAssertEqual(try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil), snapshot)
+
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE tag SET state = 'archived' WHERE normalized_name = 'batch-00'")
+        }
+        let updated = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+        XCTAssertEqual(updated.tagOverviews.count, snapshot.tagOverviews.count - 1)
+        XCTAssertEqual(updated.totalPendingSuggestionCount, snapshot.totalPendingSuggestionCount)
         try fixture.database.pool.read { db in
             db.trace(options: [])
+        }
+
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_REVIEW_SNAPSHOT"] == "1" {
+            func measureReviewSnapshot(_ expected: PersonalizationReviewStateSnapshot) throws {
+                var rebuilt: [UInt64] = []
+                var reused: [UInt64] = []
+                for _ in 0 ..< 30 {
+                    _ = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: [fixture.sourceID])
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let first = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+                    let middle = DispatchTime.now().uptimeNanoseconds
+                    let again = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+                    let end = DispatchTime.now().uptimeNanoseconds
+                    XCTAssertEqual(first, expected)
+                    XCTAssertEqual(again, expected)
+                    rebuilt.append(middle - start)
+                    reused.append(end - middle)
+                }
+                print("review_snapshot tags=\(expected.tagOverviews.count) samples=\(rebuilt.count) rebuilt_ns=\(rebuilt) reused_ns=\(reused)")
+            }
+
+            try measureReviewSnapshot(updated)
+            try fixture.database.pool.write { db in
+                try db.execute(sql: """
+                    WITH RECURSIVE labels(i) AS (
+                        SELECT 1 UNION ALL SELECT i + 1 FROM labels WHERE i < 1024
+                    )
+                    INSERT INTO tag (id, name, normalized_name, state, created_at_ms, updated_at_ms)
+                    SELECT printf('74686814-79b6-4cac-a3ab-%012x', i),
+                           '合成审核标签 ' || i, 'synthetic-review-label-' || i, 'active', ?, ?
+                    FROM labels
+                    """, arguments: [fixture.cutoffMs, fixture.cutoffMs])
+            }
+            let large = try service.reviewStateSnapshot(mediaKind: .image, sourceIDs: nil)
+            XCTAssertEqual(large.tagOverviews.count, updated.tagOverviews.count + 1024)
+            try measureReviewSnapshot(large)
         }
 
         let repository = GRDBPersonalizationReviewRepository(database: fixture.database)
@@ -785,6 +883,155 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
         XCTAssertEqual(try service.totalPendingSuggestionCount(), 5)
     }
 
+    func testQueuedAppCohortSharesEmbeddingsAndResumesIndependentCheckpoints() async throws {
+        let fixture = try makeLargeLibraryFixture(assetCount: 134)
+        let queue = JobTestSupport.makeQueue(database: fixture.database, nowMs: fixture.cutoffMs, retryDelayMs: 0)
+        let otherA = try fixture.tags.createTag(rawName: "Cohort retry", timestampMs: fixture.cutoffMs)
+        let otherB = try fixture.tags.createTag(rawName: "Cohort continue", timestampMs: fixture.cutoffMs)
+        let capabilities = try [fixture.tagID, otherA.id, otherB.id].map {
+            try makePersonalCapability(database: fixture.database, tagIDs: [$0], bundleRevision: "cohort-r1")
+        }
+        let jobIDs = (1...3).map { UUID(uuidString: "f0000000-0000-4000-8000-00000000000\($0)")! }
+        let review = GRDBPersonalizationReviewRepository(database: fixture.database)
+        for (id, capability) in zip(jobIDs, capabilities) {
+            try review.activatePersonalSuggestionBundle(capability, activatedAtMs: fixture.cutoffMs)
+            _ = try queue.enqueue(PersonalLibrarySuggestionsJobEnqueue.makeEnqueueCommand(
+                jobID: id, sourceIDs: [fixture.sourceID], catalogCutoffMs: fixture.cutoffMs,
+                capability: capability, minimumScore: 0,
+                maximumPendingCount: PendingSuggestionGenerationPolicy.unlimitedCount,
+                notBeforeMs: fixture.cutoffMs
+            ))
+        }
+        let cache = RecordingBatchAppEmbeddingCache {
+            let states = try jobIDs.map { try queue.fetchJob(id: $0).state }
+            XCTAssertEqual(states, [.running, .running, .running])
+            _ = try queue.applyStateCommand(JobStateCommand(jobID: jobIDs[0], operation: .pause))
+        }
+        let failure = FailOnInvocation(target: 2)
+        let handler = PersonalLibrarySuggestionsHandler(dependencies: .init(
+            database: fixture.database, queue: queue, images: StubPersonalLibrarySuggestionImages(),
+            client: nil, catalogScopeID: try fixture.database.catalogScopeID(),
+            clock: FixedJobClock(nowMs: fixture.cutoffMs),
+            appSuggestersByBundleID: [
+                capabilities[0].target.bundleID: RecordingBatchAppPersonalSuggester(capabilities: capabilities),
+            ],
+            embeddingCache: cache,
+            publishFailureInjector: { try failure.checkpoint() }
+        ))
+        let coordinator = JobExecutionCoordinator(
+            queue: queue,
+            registry: MultiJobHandlerRegistry(handlers: [handler]),
+            leaseContextProvider: GRDBJobLeaseContextProvider(queue: queue)
+        )
+        let service = PersonalizationReviewService(
+            database: fixture.database, queue: queue, executionCoordinator: coordinator,
+            tags: fixture.tags, clock: FixedJobClock(nowMs: fixture.cutoffMs)
+        )
+
+        let ran = try await service.runNextSuggestionCohortAsync()
+        XCTAssertTrue(ran)
+        let initial = try jobIDs.map { try queue.fetchJob(id: $0) }
+        XCTAssertEqual(initial.map(\.state), [.paused, .retryableFailed, .completed])
+        XCTAssertGreaterThan(initial[0].progress.completed, 0)
+        XCTAssertEqual(initial[1].progress.completed, 0)
+
+        _ = try queue.applyStateCommand(JobStateCommand(jobID: jobIDs[0], operation: .resume(notBeforeMs: fixture.cutoffMs)))
+        let resumed = try await service.runNextSuggestionCohortAsync()
+        XCTAssertTrue(resumed)
+        for (id, capability) in zip(jobIDs, capabilities) {
+            let completed = try queue.fetchJob(id: id)
+            let tagID = try XCTUnwrap(capability.tagIDs.first)
+            let expected = try review.frozenAssetTotal(
+                sourceIDs: [fixture.sourceID], catalogCutoffMs: fixture.cutoffMs, excludingDecisionsForTagID: tagID
+            )
+            let checkpoint = try PersonalLibrarySuggestionsCodec.checkpoint(from: completed.checkpoint)
+            XCTAssertEqual(completed.state, .completed)
+            XCTAssertEqual(checkpoint.checkedCount, expected)
+            XCTAssertEqual(checkpoint.suggestedCount, expected)
+            let pending = try await fixture.database.pool.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM personal_prediction WHERE tag_id = ?",
+                    arguments: [tagID.uuidString.lowercased()])
+            }
+            XCTAssertEqual(pending, expected)
+        }
+        let requests = await cache.batchSizes
+        XCTAssertTrue(requests.allSatisfy { $0 <= AppPersonalTagLibrarySuggestionLimits.persistentBatchSize })
+        XCTAssertLessThan(requests.reduce(0, +), 134 * 3)
+    }
+
+    func testCohortHonorsPauseBeforeFrontierReachesResumedJob() async throws {
+        let fixture = try makeLargeLibraryFixture(assetCount: 134)
+        let queue = JobTestSupport.makeQueue(database: fixture.database, nowMs: fixture.cutoffMs)
+        let secondTag = try fixture.tags.createTag(rawName: "Resumed cohort", timestampMs: fixture.cutoffMs)
+        let review = GRDBPersonalizationReviewRepository(database: fixture.database)
+        let tags = [fixture.tagID, secondTag.id]
+        let ids = (1...2).map { UUID(uuidString: "f1000000-0000-4000-8000-00000000000\($0)")! }
+        let capabilities = try tags.map {
+            try makePersonalCapability(database: fixture.database, tagIDs: [$0], bundleRevision: "cohort-idle-r1")
+        }
+
+        func enqueue(_ index: Int) throws {
+            let capability = capabilities[index]
+            try review.activatePersonalSuggestionBundle(capability, activatedAtMs: fixture.cutoffMs)
+            _ = try queue.enqueue(PersonalLibrarySuggestionsJobEnqueue.makeEnqueueCommand(
+                jobID: ids[index], sourceIDs: [fixture.sourceID], catalogCutoffMs: fixture.cutoffMs,
+                capability: capability, minimumScore: 0,
+                maximumPendingCount: PendingSuggestionGenerationPolicy.unlimitedCount,
+                notBeforeMs: fixture.cutoffMs
+            ))
+        }
+
+        try enqueue(1)
+        let before = try XCTUnwrap(try queue.claimNext(personalLibrarySuggestionClaim()))
+        let total = try review.frozenAssetTotal(
+            sourceIDs: [fixture.sourceID], catalogCutoffMs: fixture.cutoffMs, excludingDecisionsForTagID: secondTag.id
+        )
+        let visited = try review.frozenAssetBatch(
+            sourceIDs: [fixture.sourceID], catalogCutoffMs: fixture.cutoffMs,
+            afterAssetID: nil, limit: 80, excludingDecisionsForTagID: secondTag.id
+        )
+        XCTAssertEqual(visited.count, 80)
+        let saved = PersonalLibrarySuggestionsCheckpoint(
+            lastAssetID: visited.last, capability: capabilities[1],
+            checkedCount: 80, suggestedCount: 0, skippedCount: 80
+        )
+        _ = try queue.applyStateCommand(JobStateCommand(jobID: ids[1], operation: .pause))
+        _ = try queue.submitSafeBatch(SafeBatchCommitInput(
+            lease: before, outcome: .continue,
+            checkpoint: try PersonalLibrarySuggestionsCodec.jobCheckpoint(from: saved),
+            progress: JobProgress(completed: 80, total: total)
+        ))
+        _ = try queue.applyStateCommand(JobStateCommand(jobID: ids[1], operation: .resume(notBeforeMs: fixture.cutoffMs)))
+        try enqueue(0)
+
+        let cache = RecordingBatchAppEmbeddingCache {
+            _ = try queue.applyStateCommand(JobStateCommand(jobID: ids[1], operation: .pause))
+        }
+        let handler = PersonalLibrarySuggestionsHandler(dependencies: .init(
+            database: fixture.database, queue: queue, images: StubPersonalLibrarySuggestionImages(),
+            client: nil, catalogScopeID: try fixture.database.catalogScopeID(),
+            clock: FixedJobClock(nowMs: fixture.cutoffMs),
+            appSuggestersByBundleID: [
+                capabilities[0].target.bundleID: RecordingBatchAppPersonalSuggester(capabilities: capabilities),
+            ],
+            embeddingCache: cache
+        ))
+        let service = PersonalizationReviewService(
+            database: fixture.database, queue: queue,
+            executionCoordinator: JobExecutionCoordinator(
+                queue: queue, registry: MultiJobHandlerRegistry(handlers: [handler]),
+                leaseContextProvider: GRDBJobLeaseContextProvider(queue: queue)
+            ),
+            tags: fixture.tags, clock: FixedJobClock(nowMs: fixture.cutoffMs)
+        )
+        let ran = try await service.runNextSuggestionCohortAsync()
+        XCTAssertTrue(ran)
+        XCTAssertEqual(try queue.fetchJob(id: ids[0]).state, .completed)
+        let paused = try queue.fetchJob(id: ids[1])
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertEqual(try PersonalLibrarySuggestionsCodec.checkpoint(from: paused.checkpoint), saved)
+    }
+
     func testAppRuntimeUnboundedJobStreamsEveryHitWithCompactCheckpoint() async throws {
         // Four of the 134 synthetic assets are training decisions. The remaining
         // 130 candidates cross three persistent batches (64 + 64 + 2).
@@ -923,7 +1170,21 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
     }
 
     func testReviewServiceAsyncRunnerPublishesDurableStandardLibrarySuggestions() async throws {
+        try await verifyDurableStandardSuggestions(mediaKind: .image)
+    }
+
+    func testVideoStandardJobPublishesDurableSuggestionsWithoutPhotoCandidates() async throws {
+        try await verifyDurableStandardSuggestions(mediaKind: .video)
+    }
+
+    private func verifyDurableStandardSuggestions(mediaKind: MediaKind) async throws {
         let fixture = try makeLargeLibraryFixture(assetCount: 6)
+        if mediaKind == .video {
+            try await fixture.database.pool.write { db in
+                try db.execute(sql: "UPDATE asset SET media_kind = 'video', media_type = 'public.mpeg-4', duration_ms = 2000 WHERE id = ?",
+                               arguments: [fixture.positiveIDs[0].uuidString.lowercased()])
+            }
+        }
         let queue = JobTestSupport.makeQueue(
             database: fixture.database,
             nowMs: fixture.cutoffMs,
@@ -962,7 +1223,7 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
             standardLibrarySuggestionsEnabled: true
         )
 
-        let jobID = try service.enqueueStandardLibrarySuggestions(target: target)
+        let jobID = try service.enqueueStandardLibrarySuggestions(mediaKind: mediaKind, target: target, sourceIDs: nil)
         let didRun = try await service.runPendingSuggestionJobsAsync(maxSteps: 1)
 
         XCTAssertTrue(didRun)
@@ -971,9 +1232,13 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
         let checkpoint = try StandardLibrarySuggestionsCodec.checkpoint(from: completed.checkpoint)
         XCTAssertEqual(checkpoint.checkedCount, completed.progress.total)
         XCTAssertGreaterThan(checkpoint.checkedCount, 0)
+        if mediaKind == .video {
+            XCTAssertEqual(checkpoint.checkedCount, 1)
+            XCTAssertEqual(try service.totalPendingSuggestionCount(mediaKind: .image, sourceIDs: nil), 0)
+        }
         XCTAssertEqual(checkpoint.skippedCount, 0)
         XCTAssertGreaterThan(checkpoint.suggestedCount, 0)
-        XCTAssertGreaterThan(try service.totalPendingSuggestionCount(), 0)
+        XCTAssertGreaterThan(try service.totalPendingSuggestionCount(mediaKind: mediaKind, sourceIDs: nil), 0)
     }
 
     func testStandardLibraryJobRejectsMismatchedModelIdentityWithoutPublishing() async throws {
@@ -1388,8 +1653,63 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
         XCTAssertEqual(item.height, 900)
     }
 
-    func testPersonalTagLibrarySuggestionsSkipDecidedAssetsWhenSelectingTopN() throws {
+    func testVideoPersonalSuggestionsPersistReviewAcceptAndUndoWithoutChangingPhotos() throws {
         let fixture = try makeLargeLibraryFixture(assetCount: 12)
+        let review = GRDBPersonalizationReviewRepository(database: fixture.database)
+        let candidates = try review.personalSuggestionCandidates(
+            afterAssetID: nil, limit: 100, sourceIDs: nil,
+            excludingDecisionsForTagID: fixture.tagID
+        )
+        XCTAssertGreaterThanOrEqual(candidates.count, 2)
+        let photo = candidates[0]
+        let video = candidates[1]
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video', media_type = 'public.mpeg-4', duration_ms = 2000 WHERE id = ?",
+                           arguments: [video.assetID.uuidString.lowercased()])
+        }
+        let photoCapability = try makePersonalCapability(database: fixture.database,
+            tagIDs: [fixture.tagID], bundleRevision: "photo-isolation")
+        let videoCapability = try makePersonalCapability(database: fixture.database,
+            tagIDs: [fixture.tagID], bundleRevision: "video-isolation", mediaKind: .video)
+        try review.activatePersonalSuggestionBundle(photoCapability, activatedAtMs: fixture.cutoffMs)
+        XCTAssertEqual(try review.replacePersonalTagLibrarySuggestions(tagID: fixture.tagID,
+            hits: [.init(candidate: photo, score: 0.8)], expectedCapability: photoCapability,
+            maximumPendingCount: 3, createdAtMs: fixture.cutoffMs), 1)
+        let photoModelsBefore = try fixture.database.pool.read { db in
+            try Row.fetchAll(db, sql: "SELECT * FROM personal_suggestion_model WHERE media_kind = 'image' ORDER BY tag_id")
+        }
+        let photoFactsBefore = try fixture.database.pool.read { db in
+            try Row.fetchAll(db, sql: "SELECT d.* FROM asset_tag_decision d JOIN asset a ON a.id = d.asset_id WHERE a.media_kind = 'image' ORDER BY d.asset_id, d.tag_id")
+        }
+        try review.activatePersonalSuggestionBundle(videoCapability, activatedAtMs: fixture.cutoffMs + 1)
+        XCTAssertEqual(try review.replacePersonalTagLibrarySuggestions(tagID: fixture.tagID,
+            hits: [.init(candidate: video, score: 0.9)], expectedCapability: videoCapability,
+            maximumPendingCount: 3, createdAtMs: fixture.cutoffMs + 1), 1)
+        func queued(_ kind: MediaKind) throws -> [UUID] {
+            try GRDBPersonalizationReviewRepository(database: fixture.database).fetchReviewQueuePage(
+                mediaKind: kind, tagID: fixture.tagID, cursor: nil, limit: 10
+            ).items.map(\.assetID)
+        }
+        XCTAssertEqual(try queued(.video), [video.assetID])
+        XCTAssertEqual(try queued(.image), [photo.assetID])
+        let accepted = try fixture.tags.batchAccept(tagID: fixture.tagID,
+            assetIDs: [video.assetID], timestampMs: fixture.cutoffMs + 2)
+        XCTAssertTrue(try queued(.video).isEmpty)
+        XCTAssertEqual(try fixture.tags.selectionAggregate(tagIDs: [fixture.tagID],
+            assetIDs: [video.assetID]).first?.acceptedCount, 1)
+        try fixture.tags.restorePriorStates(TagMutationPriorStateSnapshot(tagID: fixture.tagID, priorStates: accepted.priorStates), timestampMs: fixture.cutoffMs + 3)
+        XCTAssertEqual(try queued(.video), [video.assetID])
+        XCTAssertEqual(try fixture.tags.selectionAggregate(tagIDs: [fixture.tagID],
+            assetIDs: [video.assetID]).first?.unknownCount, 1)
+        XCTAssertEqual(try queued(.image), [photo.assetID])
+        try fixture.database.pool.read { db in
+            XCTAssertEqual(try Row.fetchAll(db, sql: "SELECT * FROM personal_suggestion_model WHERE media_kind = 'image' ORDER BY tag_id"), photoModelsBefore)
+            XCTAssertEqual(try Row.fetchAll(db, sql: "SELECT d.* FROM asset_tag_decision d JOIN asset a ON a.id = d.asset_id WHERE a.media_kind = 'image' ORDER BY d.asset_id, d.tag_id"), photoFactsBefore)
+        }
+    }
+
+    func testPersonalTagLibrarySuggestionsFillTopNAcrossBatchesAfterFilteringStaleHits() throws {
+        let fixture = try makeLargeLibraryFixture(assetCount: 142)
         let review = GRDBPersonalizationReviewRepository(database: fixture.database)
         let capability = try makePersonalCapability(
             database: fixture.database,
@@ -1398,38 +1718,55 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
         )
         let undecided = try review.personalSuggestionCandidates(
             afterAssetID: nil,
-            limit: 100,
-            sourceIDs: nil,
+            limit: 200,
+            sourceIDs: [fixture.sourceID],
             excludingDecisionsForTagID: fixture.tagID
         )
-        XCTAssertGreaterThanOrEqual(undecided.count, 4)
+        XCTAssertGreaterThanOrEqual(undecided.count, 134)
         XCTAssertTrue(Set(undecided.map(\.assetID)).isDisjoint(with: Set(fixture.positiveIDs)))
         XCTAssertTrue(Set(undecided.map(\.assetID)).isDisjoint(with: Set(fixture.negativeIDs)))
 
-        // Highest raw scores belong to already-decided training samples. Candidates for
-        // Top-N must come from undecided assets only; decided rows are skipped at insert.
-        let decidedHits = fixture.positiveIDs.prefix(3).enumerated().map { index, assetID in
+        // Fill the first write batch with ineligible hits and require the cap
+        // to be reached in a later batch.
+        let decidedHits = fixture.positiveIDs.map { assetID in
             AppPersonalTagLibrarySuggestionHit(
                 candidate: PersonalSuggestionCandidate(assetID: assetID, contentRevision: 1),
-                score: 100.0 - Double(index)
+                score: 100
             )
         }
-        let undecidedHits = undecided.prefix(4).enumerated().map { index, candidate in
+        let staleHits = undecided.prefix(66).map { candidate in
             AppPersonalTagLibrarySuggestionHit(
-                candidate: candidate,
-                score: 10.0 - Double(index)
+                candidate: PersonalSuggestionCandidate(
+                    assetID: candidate.assetID, contentRevision: candidate.contentRevision + 1
+                ),
+                score: 50
             )
         }
+        let unavailable = try XCTUnwrap(undecided.dropFirst(66).first)
+        try fixture.database.pool.write { db in
+            try db.execute(
+                sql: "UPDATE asset SET availability = 'missing' WHERE id = ?",
+                arguments: [unavailable.assetID.uuidString.lowercased()]
+            )
+        }
+        let eligibleCandidates = undecided.dropFirst(67).prefix(67)
+        let eligibleHits = eligibleCandidates.reversed().map {
+            AppPersonalTagLibrarySuggestionHit(candidate: $0, score: 10)
+        }
+        let cap = 63
+        let expected = eligibleCandidates.map { $0.assetID.uuidString.lowercased() }.sorted().prefix(cap)
 
         try review.activatePersonalSuggestionBundle(capability, activatedAtMs: fixture.cutoffMs)
         let inserted = try review.replacePersonalTagLibrarySuggestions(
             tagID: fixture.tagID,
-            hits: decidedHits + undecidedHits,
+            hits: decidedHits + staleHits
+                + [AppPersonalTagLibrarySuggestionHit(candidate: unavailable, score: 40)]
+                + eligibleHits,
             expectedCapability: capability,
-            maximumPendingCount: 3,
+            maximumPendingCount: cap,
             createdAtMs: fixture.cutoffMs
         )
-        XCTAssertEqual(inserted, 3)
+        XCTAssertEqual(inserted, cap)
 
         let pending = try fixture.database.pool.read { db in
             try Row.fetchAll(
@@ -1443,27 +1780,17 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
                 arguments: [fixture.tagID.uuidString.lowercased()]
             )
         }
-        XCTAssertEqual(pending.count, 3)
-        let pendingIDs = Set(pending.compactMap { row -> UUID? in
-            let assetID: String = row["asset_id"]
-            return UUID(uuidString: assetID)
-        })
-        XCTAssertTrue(pendingIDs.isDisjoint(with: Set(fixture.positiveIDs)))
-        let pendingScores: [Double] = pending.map { row in
-            let score: Double = row["score"]
-            return score
-        }
-        XCTAssertEqual(
-            pendingScores,
-            undecidedHits.prefix(3).map(\.score)
-        )
+        let pendingIDs: [String] = pending.map { $0["asset_id"] }
+        let pendingScores: [Double] = pending.map { $0["score"] }
+        XCTAssertEqual(pendingIDs, Array(expected))
+        XCTAssertEqual(pendingScores, Array(repeating: 10, count: cap))
 
         let page = try review.fetchReviewQueuePage(
             tagID: fixture.tagID,
             cursor: nil,
             limit: 10
         )
-        XCTAssertEqual(page.items.count, 3)
+        XCTAssertEqual(page.items.count, 10)
         XCTAssertTrue(page.items.allSatisfy { $0.suggestionOrigin == .personalModel })
     }
 
@@ -2061,6 +2388,78 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
                 limit: 10
             ).items.filter { $0.assetID == overlappingAssetID }.count,
             3
+        )
+    }
+
+    func testReviewQueueTagFiltersApplyBeforePagination() throws {
+        let fixture = try makeLargeLibraryFixture(assetCount: 10, preseedPredictions: 5)
+        let review = GRDBPersonalizationReviewRepository(database: fixture.database)
+        let candidates = try review.fetchReviewQueuePage(
+            tagID: fixture.tagID, cursor: nil, limit: 20
+        ).items
+        XCTAssertEqual(candidates.count, 5)
+        let place = try fixture.tags.createTag(
+            rawName: "Place", timestampMs: fixture.cutoffMs + 1
+        )
+        let activity = try fixture.tags.createTag(
+            rawName: "Activity", timestampMs: fixture.cutoffMs + 2
+        )
+        try seedDecisions(
+            database: fixture.database,
+            tagID: place.id,
+            accepted: [candidates[0].assetID, candidates[2].assetID],
+            rejected: [candidates[3].assetID]
+        )
+        try seedDecisions(
+            database: fixture.database,
+            tagID: activity.id,
+            accepted: [candidates[1].assetID, candidates[2].assetID],
+            rejected: []
+        )
+        let decisions = [
+            TagDecisionFilter(tagID: place.id, decision: .accepted),
+            TagDecisionFilter(tagID: activity.id, decision: .accepted),
+        ]
+        let anyFilter = ReviewQueueTagFilter(decisions: decisions, matchMode: .any)
+        var cursor: ReviewQueueCursor?
+        var found: [UUID] = []
+        repeat {
+            let page = try review.fetchReviewQueuePage(
+                tagID: fixture.tagID,
+                tagFilter: anyFilter,
+                cursor: cursor,
+                limit: 1
+            )
+            found += page.items.map(\.assetID)
+            cursor = page.nextCursor
+        } while cursor != nil
+        XCTAssertEqual(Set(found), Set(candidates.prefix(3).map(\.assetID)))
+        XCTAssertEqual(found.count, 3)
+
+        let allFilter = ReviewQueueTagFilter(decisions: decisions, matchMode: .all)
+        XCTAssertEqual(
+            try review.fetchReviewQueuePage(
+                tagID: fixture.tagID, tagFilter: allFilter, cursor: nil, limit: 20
+            ).items.map(\.assetID),
+            [candidates[2].assetID]
+        )
+        let excludedFilter = ReviewQueueTagFilter(
+            decisions: [decisions[0]], excludedTagIDs: [activity.id]
+        )
+        XCTAssertEqual(
+            try review.fetchReviewQueuePage(
+                tagID: fixture.tagID, tagFilter: excludedFilter, cursor: nil, limit: 20
+            ).items.map(\.assetID),
+            [candidates[0].assetID]
+        )
+        let rejectedFilter = ReviewQueueTagFilter(decisions: [
+            TagDecisionFilter(tagID: place.id, decision: .rejected),
+        ])
+        XCTAssertEqual(
+            try review.fetchReviewQueuePage(
+                tagID: fixture.tagID, tagFilter: rejectedFilter, cursor: nil, limit: 20
+            ).items.map(\.assetID),
+            [candidates[3].assetID]
         )
     }
 
@@ -2697,6 +3096,54 @@ final class FullLibrarySuggestionsJobTests: XCTestCase {
         XCTAssertEqual(completion.candidateCount, metrics["eligibleCount"] as? Int)
         XCTAssertEqual(completion.aboveThresholdCount, metrics["suggestedCount"] as? Int)
         XCTAssertEqual(completion.skippedCount, metrics["skippedCount"] as? Int)
+    }
+
+    func testFrozenMultiFrameJobPublishesVersionTwoWithoutUsingLegacyLoader() throws {
+        let fixture = try makeLargeLibraryFixture(assetCount: 8)
+        try fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video', media_type = 'public.mpeg-4', duration_ms = 2000")
+        }
+        let queue = JobTestSupport.makeQueue(database: fixture.database, nowMs: fixture.cutoffMs, retryDelayMs: 0)
+        let loader = StubSyncFeatureVectorLoader(database: fixture.database, vectors: fixture.loader.vectors,
+            preprocessingRevision: 2)
+        let handler = FullLibrarySuggestionsHandler(dependencies: FullLibrarySuggestionsHandlerDependencies(
+            database: fixture.database, queue: queue, featureLoader: fixture.loader,
+            clock: FixedJobClock(nowMs: fixture.cutoffMs), multiFrameFeatureLoader: loader))
+        let reviewService = PersonalizationReviewService(database: fixture.database, queue: queue,
+            executionCoordinator: makeCoordinator(database: fixture.database, handler: handler, queue: queue),
+            tags: fixture.tags, clock: FixedJobClock(nowMs: fixture.cutoffMs))
+        let jobID = try reviewService.enqueueFullLibrarySuggestions(mediaKind: .video, tagID: fixture.tagID,
+            mode: .generate, sourceIDs: [fixture.sourceID], representation: .videoMultiFrame)
+        XCTAssertThrowsError(try reviewService.enqueueFullLibrarySuggestions(mediaKind: .video, tagID: fixture.tagID,
+            mode: .generate, sourceIDs: [fixture.sourceID], representation: .legacy)) { error in
+            XCTAssertEqual(error as? PersonalizationReviewError, .activeJobConflict)
+        }
+        let run = try XCTUnwrap(GRDBTrainingRunRepository(database: fixture.database).fetch(jobID: jobID))
+        let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(run.configJSON.utf8)) as? [String: Any])
+        XCTAssertEqual(config["representation"] as? Int, 2)
+        XCTAssertEqual(config["preprocessingRevision"] as? Int, 2)
+        let job = try queue.fetchJob(id: jobID)
+        let frozen = try FullLibrarySuggestionsCodec.decodePayload(job.payload)
+        XCTAssertEqual(frozen.contractVersion, 2)
+        XCTAssertEqual(frozen.representation, .videoMultiFrame)
+        let coordinator = makeCoordinator(database: fixture.database, handler: handler, queue: queue)
+        _ = try coordinator.claimAndExecuteOnce(personalizationClaim())
+        XCTAssertEqual(try queue.fetchJob(id: job.id).state, .completed)
+        let versions = try fixture.database.pool.read { db in
+            (try Int.fetchOne(db, sql: "SELECT preprocessing_revision FROM tag_model_revision WHERE media_kind = 'video'"),
+             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tag_model_sample WHERE preprocessing_revision = 2"),
+             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tag_model_sample WHERE preprocessing_revision = 1"))
+        }
+        XCTAssertEqual(versions.0, 2)
+        XCTAssertEqual(versions.1, frozen.frozenPositiveSamples.count + frozen.frozenNegativeSamples.count)
+        XCTAssertEqual(versions.2, 0)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: job.payload) as? [String: Any])
+        legacy["contractVersion"] = 1
+        legacy.removeValue(forKey: "representation")
+        let old = try FullLibrarySuggestionsCodec.decodePayload(JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(old.representation, .legacy)
+        legacy["contractVersion"] = 2
+        XCTAssertThrowsError(try FullLibrarySuggestionsCodec.decodePayload(JSONSerialization.data(withJSONObject: legacy)))
     }
 
     func testVideoFeatureKnnJobUsesVideoSamplesAndKeepsPhotoSlotEmpty() async throws {
@@ -4297,6 +4744,11 @@ private actor StubPersonalLibrarySuggestionImages: PersonalLibrarySuggestionImag
 private actor RecordingBatchAppEmbeddingCache: AppSelectedAssetEmbeddingCaching {
     private(set) var batchSizes: [Int] = []
     private let identity = makeBatchAppEncoderIdentity()
+    private let onFirstBatch: (@Sendable () throws -> Void)?
+
+    init(onFirstBatch: (@Sendable () throws -> Void)? = nil) {
+        self.onFirstBatch = onFirstBatch
+    }
 
     func cacheSelectedAsset(
         assetID _: UUID,
@@ -4309,6 +4761,7 @@ private actor RecordingBatchAppEmbeddingCache: AppSelectedAssetEmbeddingCaching 
     func cacheSelectedAssets(
         _ requests: [AppSelectedAssetEmbeddingRequest]
     ) async throws -> [AppCoreMLCachedEmbedding?] {
+        if batchSizes.isEmpty { try onFirstBatch?() }
         batchSizes.append(requests.count)
         return requests.map { _ in cachedEmbedding() }
     }
@@ -4324,19 +4777,23 @@ private actor RecordingBatchAppEmbeddingCache: AppSelectedAssetEmbeddingCaching 
 }
 
 private actor RecordingBatchAppPersonalSuggester: AppPersonalTagLibrarySuggesting {
-    let storedCapability: PersonalModelSuggestionCapability
+    let capabilities: [UUID: PersonalModelSuggestionCapability]
     private(set) var batchSizes: [Int] = []
 
     init(capability: PersonalModelSuggestionCapability) {
-        storedCapability = capability
+        self.init(capabilities: [capability])
+    }
+
+    init(capabilities: [PersonalModelSuggestionCapability]) {
+        self.capabilities = Dictionary(uniqueKeysWithValues: capabilities.map { ($0.tagIDs[0], $0) })
     }
 
     func capability(
         mediaKind: MediaKind,
         tagID: UUID
     ) async throws -> PersonalModelSuggestionCapability {
-        guard mediaKind == storedCapability.target.mediaKind,
-              storedCapability.tagIDs == [tagID]
+        guard let storedCapability = capabilities[tagID],
+              mediaKind == storedCapability.target.mediaKind
         else {
             throw AppPersonalTagLibrarySuggestionError.identityMismatch
         }
@@ -4354,7 +4811,7 @@ private actor RecordingBatchAppPersonalSuggester: AppPersonalTagLibrarySuggestin
         for candidate in candidates {
             _ = try await embedding(candidate)
         }
-        return batch(tagID: tagID, candidates: candidates, maximumPendingCount: maximumPendingCount)
+        return try batch(tagID: tagID, candidates: candidates, maximumPendingCount: maximumPendingCount)
     }
 
     func suggest(
@@ -4366,7 +4823,7 @@ private actor RecordingBatchAppPersonalSuggester: AppPersonalTagLibrarySuggestin
         embeddingBatch: @escaping @Sendable ([PersonalSuggestionCandidate]) async throws -> [AppCoreMLEmbedding?],
         progress _: (@Sendable (Int, Int, Int) -> Void)?
     ) async throws -> AppPersonalTagLibrarySuggestionBatch {
-        guard mediaKind == storedCapability.target.mediaKind else {
+        guard mediaKind == capabilities[tagID]?.target.mediaKind else {
             throw AppPersonalTagLibrarySuggestionError.identityMismatch
         }
         let embeddings = try await embeddingBatch(candidates)
@@ -4374,14 +4831,17 @@ private actor RecordingBatchAppPersonalSuggester: AppPersonalTagLibrarySuggestin
             throw AppPersonalTagLibrarySuggestionError.identityMismatch
         }
         batchSizes.append(candidates.count)
-        return batch(tagID: tagID, candidates: candidates, maximumPendingCount: maximumPendingCount)
+        return try batch(tagID: tagID, candidates: candidates, maximumPendingCount: maximumPendingCount)
     }
 
     private func batch(
         tagID: UUID,
         candidates: [PersonalSuggestionCandidate],
         maximumPendingCount: Int
-    ) -> AppPersonalTagLibrarySuggestionBatch {
+    ) throws -> AppPersonalTagLibrarySuggestionBatch {
+        guard let storedCapability = capabilities[tagID] else {
+            throw AppPersonalTagLibrarySuggestionError.identityMismatch
+        }
         let hits = candidates.map { candidate in
             let suffix = candidate.assetID.uuidString.split(separator: "-").last ?? "0"
             let score = Double(UInt64(suffix, radix: 16) ?? 0)
@@ -4825,11 +5285,13 @@ private func makePersonalCapability(
     database: CatalogDatabase,
     tagIDs: [UUID],
     bundleRevision: String,
-    method: PersonalSuggestionMethod = .personalCentroid
+    method: PersonalSuggestionMethod = .personalCentroid,
+    mediaKind: MediaKind = .image
 ) throws -> PersonalModelSuggestionCapability {
     PersonalModelSuggestionCapability(
         target: PersonalModelSuggestionTarget(
             catalogScopeID: try database.catalogScopeID(),
+            mediaKind: mediaKind,
             bundleID: method == .personalCentroid
                 ? PersonalSuggestionMethod.linearHeadBundleID
                 : PersonalSuggestionMethod.adamWHeadBundleID,
@@ -5354,6 +5816,7 @@ private final class ClockAdvancingFeatureLoader: SyncFeatureVectorLoading, @unch
 private struct StubSyncFeatureVectorLoader: SyncFeatureVectorLoading {
     let database: CatalogDatabase
     let vectors: [UUID: [Float]]
+    var preprocessingRevision: Int = 1
 
     func loadOrGenerateSync(assetID: UUID) throws -> FeatureVectorPayload {
         let values = vectors[assetID] ?? [9, 9]
@@ -5369,7 +5832,7 @@ private struct StubSyncFeatureVectorLoader: SyncFeatureVectorLoading {
             Data(bytes: buffer.baseAddress!, count: buffer.count * MemoryLayout<Float>.size)
         }
         let digest = Data(SHA256.hash(data: data))
-        let identity = FeatureIdentity(assetID: assetID, contentRevision: contentRevision)
+        let identity = FeatureIdentity(assetID: assetID, preprocessingRevision: preprocessingRevision, contentRevision: contentRevision)
         let canonical = assetID.uuidString.lowercased()
         let shard = String(canonical.replacingOccurrences(of: "-", with: "").prefix(2))
         try GRDBPersonalizationRepository(database: database).registerFeature(

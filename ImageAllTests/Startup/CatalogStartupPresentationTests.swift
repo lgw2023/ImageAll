@@ -115,13 +115,13 @@ final class CatalogStartupPresentationTests: XCTestCase {
         XCTAssertTrue(firstStarted)
 
         model.retryBootstrap()
+        // Release the stale run first. The replacement must acquire the lock only after
+        // the old runtime has closed, and the stale result must never reach the UI.
+        gated.releaseOne()
         let secondStarted = await waitUntil(timeoutSeconds: 5) {
             gated.startedCount >= 2
         }
         XCTAssertTrue(secondStarted)
-
-        gated.releaseOne()
-        try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(appliedReadyCount.value, 0)
         if case .catalogReady = model.presentation.catalogState {
             XCTFail("superseded first bootstrap must not become catalogReady")
@@ -193,7 +193,8 @@ private final class GatedPathsResolver: AppPathsResolving, @unchecked Sendable {
     private let base: TemporaryAppPathsResolver
     private let lock = NSLock()
     private var pendingGates: [DispatchSemaphore] = []
-    private(set) var startedCount = 0
+    private var starts = 0
+    var startedCount: Int { lock.withLock { starts } }
 
     init(base: TemporaryAppPathsResolver) {
         self.base = base
@@ -202,7 +203,7 @@ private final class GatedPathsResolver: AppPathsResolving, @unchecked Sendable {
     func resolve() throws -> AppPaths {
         let gate = DispatchSemaphore(value: 0)
         lock.withLock {
-            startedCount += 1
+            starts += 1
             pendingGates.append(gate)
         }
         gate.wait()

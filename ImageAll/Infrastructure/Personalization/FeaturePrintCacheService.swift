@@ -619,3 +619,132 @@ final class FeaturePrintCacheService: FeatureVectorLoading, SyncFeatureVectorLoa
     }
 
 }
+
+/// A separate representation identity prevents a poster-trained model from
+/// silently consuming multi-frame vectors of the same numeric dimension.
+struct VideoMultiFrameFeatureSet: Sendable, Codable, Equatable {
+    static let identity = PersonalizationRepresentation.videoMultiFrameIdentity
+    struct Frame: Sendable, Codable, Equatable {
+        let timeMs: Int64
+        let values: [Float]
+    }
+    let representationIdentity: String
+    let frames: [Frame]
+    let aggregate: [Float]
+
+    static func generate(_ sampling: VideoAnalysisSamplingResult,
+                         checkCancellation: () throws -> Void = {}) throws -> Self {
+        guard sampling.policyIdentity == VideoAnalysisSamplingPolicy.identity,
+              !sampling.frames.isEmpty, sampling.frames.count <= VideoAnalysisSamplingPolicy.maximumFrameCount else {
+            throw FeaturePrintError.generationFailed
+        }
+        var frames: [Frame] = []
+        let generator = VisionFeaturePrintGenerator()
+        for frame in sampling.frames {
+            try checkCancellation()
+            let artifact = try generator.generate(sourceBytes: frame.jpegBytes, expectedMediaType: "public.jpeg")
+            let values = artifact.vectorData.withUnsafeBytes { raw in
+                (0..<artifact.elementCount).map { raw.loadUnaligned(fromByteOffset: $0 * 4, as: Float.self) }
+            }
+            frames.append(Frame(timeMs: frame.actualTimeMs, values: try unit(values)))
+        }
+        guard let count = frames.first?.values.count, frames.allSatisfy({ $0.values.count == count }) else {
+            throw FeaturePrintError.generationFailed
+        }
+        var mean = [Float](repeating: 0, count: count)
+        for frame in frames { for index in mean.indices { mean[index] += frame.values[index] / Float(frames.count) } }
+        try checkCancellation()
+        return Self(representationIdentity: identity, frames: frames, aggregate: try unit(mean))
+    }
+
+    /// Used by both training and inference; callers must supply the model's
+    /// persisted representation identity instead of inferring it from dimensions.
+    func modelInput(expectedRepresentation: String) throws -> [Float] {
+        guard representationIdentity == expectedRepresentation else { throw FeaturePrintError.assetIneligible }
+        return aggregate
+    }
+
+    struct Match: Sendable {
+        let score: Float
+        let leftTimeMs: Int64
+        let rightTimeMs: Int64
+    }
+
+    /// Symmetric coverage penalizes videos sharing only a cover frame. This is
+    /// candidate evidence only, never an original identity or cleanup decision.
+    func contentMatch(to other: Self) throws -> Match {
+        guard representationIdentity == Self.identity, other.representationIdentity == representationIdentity,
+              !frames.isEmpty, !other.frames.isEmpty else { throw FeaturePrintError.assetIneligible }
+        var matrix: [[Float]] = []
+        var best: (score: Float, left: Int64, right: Int64) = (-Float.infinity, 0, 0)
+        for left in frames {
+            var row: [Float] = []
+            for right in other.frames {
+                guard left.values.count == right.values.count else { throw FeaturePrintError.generationFailed }
+                let score = zip(left.values, right.values).reduce(Float(0)) { $0 + $1.0 * $1.1 }
+                guard score.isFinite else { throw FeaturePrintError.generationFailed }
+                row.append(score)
+                if score > best.score { best = (score, left.timeMs, right.timeMs) }
+            }
+            matrix.append(row)
+        }
+        let forward = matrix.reduce(Float(0)) { $0 + ($1.max() ?? 0) } / Float(frames.count)
+        let reverse = other.frames.indices.reduce(Float(0)) { sum, index in
+            sum + (matrix.map { $0[index] }.max() ?? 0)
+        } / Float(other.frames.count)
+        return Match(score: min(1, max(-1, (forward + reverse) / 2)), leftTimeMs: best.left, rightTimeMs: best.right)
+    }
+
+    static func singleImageUnitFeature(_ bytes: Data) throws -> [Float] {
+        let artifact = try VisionFeaturePrintGenerator().generate(sourceBytes: bytes, expectedMediaType: nil)
+        let values = artifact.vectorData.withUnsafeBytes { raw in
+            (0..<artifact.elementCount).map { raw.loadUnaligned(fromByteOffset: $0 * 4, as: Float.self) }
+        }
+        return try unit(values)
+    }
+
+    private static func unit(_ values: [Float]) throws -> [Float] {
+        guard !values.isEmpty, values.allSatisfy(\.isFinite) else { throw FeaturePrintError.generationFailed }
+        let norm = sqrt(values.reduce(Double(0)) { $0 + Double($1) * Double($1) })
+        guard norm.isFinite, norm > 0 else { throw FeaturePrintError.generationFailed }
+        return values.map { Float(Double($0) / norm) }
+    }
+}
+
+/// Explicit video-only loader for preprocessing revision 2. It never falls back
+/// to a poster if multi-frame analysis fails or a source is unsupported.
+struct VideoMultiFrameFeatureLoader: FeatureVectorLoading, SyncFeatureVectorLoading {
+    let analysis: FolderVideoAnalysisService
+    let cachesDirectory: URL
+
+    func loadOrGenerate(assetID: UUID) async throws -> FeatureVectorPayload {
+        try loadOrGenerateSync(assetID: assetID)
+    }
+
+    func loadOrGenerateSync(assetID: UUID) throws -> FeatureVectorPayload {
+        let revision = try analysis.database.pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT content_revision FROM asset WHERE id = ? AND media_kind = 'video'",
+                arguments: [assetID.uuidString.lowercased()])
+        }
+        guard let revision else { throw FeaturePrintError.assetIneligible }
+        let result = try analysis.analyzeWithFeatures(assetID: assetID, expectedRevision: revision,
+            checkCancellation: { try Task.checkCancellation() })
+        let values = try result.features.modelInput(expectedRepresentation: VideoMultiFrameFeatureSet.identity)
+        let bytes = values.withUnsafeBufferPointer { Data(buffer: $0) }
+        let identity = FeatureIdentity(assetID: assetID,
+            preprocessingRevision: PersonalizationRepresentation.videoMultiFrame.preprocessingRevision,
+            contentRevision: revision)
+        let digest = Data(SHA256.hash(data: bytes))
+        let key = FeaturePrintCachePathLayout.cacheKey(identity: identity)
+        try FeaturePrintCacheStore(cachesDirectory: cachesDirectory).publish(bytes, cacheKey: key)
+        try GRDBPersonalizationRepository(database: analysis.database).registerFeature(FeatureRegistration(
+            identity: identity, elementCount: values.count, byteCount: bytes.count,
+            vectorSHA256: digest, cacheKey: key, createdAtMs: analysis.clock.nowMs))
+        let evidence = VideoPredictionEvidence(assetID: assetID, contentRevision: revision,
+            representation: VideoMultiFrameFeatureSet.identity, vectorSHA256: digest,
+            frames: result.sampling.frames.map { .init(actualTimeMs: $0.actualTimeMs,
+                jpegSHA256: Data(SHA256.hash(data: $0.jpegBytes))) })
+        return FeatureVectorPayload(identity: identity, elementCount: values.count, vectorData: bytes,
+            vectorSHA256: digest, origin: result.reusedFeatures ? .cacheHit : .generated, videoEvidence: evidence)
+    }
+}

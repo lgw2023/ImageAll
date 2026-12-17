@@ -43,35 +43,47 @@ extension CatalogDatabase {
     /// The bootstrap coordinator calls this only after acquiring the catalog
     /// process lock. A writable pool lets SQLite recreate a missing clean WAL
     /// sidecar before the same read-only classification used for snapshots.
+    /// A valid current database stays open for the rest of bootstrap. Older
+    /// databases are closed before any migration or replacement can begin.
     static func inspectFormalDatabaseForStartup(
         at url: URL,
         fileManager: FileManager = .default
-    ) throws -> FormalDatabaseInspection {
+    ) throws -> (inspection: FormalDatabaseInspection, openedDatabase: CatalogDatabase?) {
         guard fileManager.fileExists(atPath: url.path) else {
-            return .missing
+            return (.missing, nil)
         }
 
         let database: CatalogDatabase
         do {
             database = try openWithoutMigration(at: url)
         } catch {
-            return .integrityFailed
+            return (.integrityFailed, nil)
         }
+
+        var keepOpen = false
         defer {
-            try? database.pool.close()
+            if !keepOpen { try? database.pool.close() }
         }
 
         do {
-            return try database.pool.read { db in
-                try classifyFormalDatabase(db)
+            let inspection = try database.pool.read { db in
+                let inspection = try classifyFormalDatabase(db)
+                if inspection == .currentSchema {
+                    guard try Int.fetchOne(db, sql: "PRAGMA foreign_keys") == 1 else {
+                        throw CatalogDatabaseError.integrityCheckFailed
+                    }
+                }
+                return inspection
             }
+            keepOpen = inspection == .currentSchema
+            return (inspection, keepOpen ? database : nil)
         } catch let error as CatalogDatabaseError {
             if case .futureSchema = error {
-                return .unsupportedSchema
+                return (.unsupportedSchema, nil)
             }
-            return .integrityFailed
+            return (.integrityFailed, nil)
         } catch {
-            return .integrityFailed
+            return (.integrityFailed, nil)
         }
     }
 
@@ -108,14 +120,9 @@ extension CatalogDatabase {
     }
 
     static func openCurrentSchema(at url: URL) throws -> CatalogDatabase {
-        var config = Configuration()
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA foreign_keys = ON")
-        }
-
-        let pool = try DatabasePool(path: url.path, configuration: config)
+        let database = try openWithoutMigration(at: url)
         do {
-            try pool.read { db in
+            try database.pool.read { db in
                 guard try Int.fetchOne(db, sql: "PRAGMA foreign_keys") == 1 else {
                     throw CatalogDatabaseError.integrityCheckFailed
                 }
@@ -126,9 +133,9 @@ extension CatalogDatabase {
                     throw CatalogDatabaseError.integrityCheckFailed
                 }
             }
-            return CatalogDatabase(pool: pool)
+            return database
         } catch {
-            try? pool.close()
+            try? database.pool.close()
             throw error
         }
     }
@@ -152,6 +159,7 @@ extension CatalogDatabase {
         let migrator = makeMigrator()
         try migrator.migrate(queue)
 
+        try convergeToDeleteJournalOnQueue(queue)
         try queue.read { db in
             try performQuickCheck(on: db)
             try validateAppliedMigrations(db)
@@ -164,7 +172,6 @@ extension CatalogDatabase {
             }
         }
 
-        try convergeToDeleteJournalOnQueue(queue, recheckQuickCheck: true)
         try CatalogDatabaseSidecarHelpers.removeSidecarsIfPresent(at: candidateURL)
         try CatalogDatabaseSidecarHelpers.requireNoSidecars(at: candidateURL)
     }

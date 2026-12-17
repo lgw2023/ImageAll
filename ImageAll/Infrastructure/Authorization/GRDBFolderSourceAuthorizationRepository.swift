@@ -21,6 +21,12 @@ struct StoredFolderSourceRecord: Equatable, Sendable {
 struct GRDBFolderSourceAuthorizationRepository: Sendable {
     let database: CatalogDatabase
 
+    func isManagedPhoneSource(_ id: UUID) throws -> Bool {
+        try database.pool.read { db in
+            try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM phone_library_source WHERE source_id = ?)", arguments: [id.uuidString.lowercased()]) ?? false
+        }
+    }
+
     func lookupSource(id: UUID) throws -> FolderSourceLookupResult {
         try mapPersistence {
             try database.pool.read { db in
@@ -29,7 +35,7 @@ struct GRDBFolderSourceAuthorizationRepository: Sendable {
         }
     }
 
-    func fetchAllFolderSources() throws -> [StoredFolderSourceRecord] {
+    func fetchAllFolderSources(includeManagedPhoneSources: Bool = true) throws -> [StoredFolderSourceRecord] {
         try mapPersistence {
             try database.pool.read { db in
                 try Row.fetchAll(
@@ -37,10 +43,30 @@ struct GRDBFolderSourceAuthorizationRepository: Sendable {
                     sql: """
                     SELECT * FROM source
                     WHERE kind = 'folder'
+                      AND (\(includeManagedPhoneSources ? 1 : 0) = 1 OR id NOT IN (SELECT source_id FROM phone_library_source))
                     ORDER BY id ASC
                     """
                 ).map { row in
                     try storedFolderSource(from: row)
+                }
+            }
+        }
+    }
+
+    func fetchFolderMonitoringSources() throws -> [(source: StoredFolderSourceRecord, isManagedPhoneSource: Bool)] {
+        try mapPersistence {
+            try database.pool.read { db in
+                try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT source.*, phone.source_id IS NOT NULL AS managed_phone
+                    FROM source
+                    LEFT JOIN phone_library_source AS phone ON phone.source_id = source.id
+                    WHERE source.kind = 'folder'
+                    ORDER BY source.id ASC
+                    """
+                ).map { row in
+                    (source: try storedFolderSource(from: row), isManagedPhoneSource: row["managed_phone"])
                 }
             }
         }
@@ -167,6 +193,7 @@ struct GRDBFolderSourceAuthorizationRepository: Sendable {
         jobID: UUID,
         nowMs: Int64
     ) throws {
+        guard try !isManagedPhoneSource(sourceID) else { throw FolderAuthorizationError.sourceKindMismatch }
         try mapPersistence {
             try database.pool.write { db in
                 switch try lookupSource(db, id: sourceID) {
@@ -263,6 +290,27 @@ struct GRDBFolderSourceAuthorizationRepository: Sendable {
                 guard db.changesCount == 1 else {
                     throw FolderAuthorizationError.persistenceFailure
                 }
+            }
+        }
+    }
+
+    /// Access observations must never overwrite an explicit disable/delete that
+    /// happened while a bookmark or watcher was being opened.
+    @discardableResult
+    func updateObservedAccessState(sourceID: UUID, state: SourceState, nowMs: Int64) throws -> Bool {
+        guard state != .disabled else { throw FolderAuthorizationError.invalidSourceState }
+        return try mapPersistence {
+            try database.pool.write { db in
+                try db.execute(
+                    sql: """
+                    UPDATE source SET state = ?, updated_at_ms = ?
+                    WHERE id = ? AND kind = 'folder'
+                        AND state IN ('active', 'unavailable', 'authorizationRequired')
+                        AND state != ?
+                    """,
+                    arguments: [state.rawValue, nowMs, sourceID.uuidString.lowercased(), state.rawValue]
+                )
+                return db.changesCount == 1
             }
         }
     }

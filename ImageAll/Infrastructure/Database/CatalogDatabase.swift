@@ -52,6 +52,7 @@ final class CatalogBlockingExecutor: @unchecked Sendable {
 
 struct CatalogDatabase: Sendable {
     let pool: DatabasePool
+    let galleryOverviewWriterVersion = GalleryOverviewWriterVersion()
 
     static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -94,6 +95,32 @@ struct CatalogDatabase: Sendable {
         V037AddSourceFolderIndexMigration.register(on: &migrator)
         V038AddContextualTagFeedMigration.register(on: &migrator)
         V039AddFileModifiedTimeSortMigration.register(on: &migrator)
+        V040RetirePDFDocumentsMigration.register(on: &migrator)
+        V041AddPhoneArchiveImportMigration.register(on: &migrator)
+        V042AddPhoneArchiveFactCheckpointMigration.register(on: &migrator)
+        V043AddPhoneArchiveAppleAlbumsMigration.register(on: &migrator)
+        V044AddPhoneArchiveValidationMigration.register(on: &migrator)
+        V045AddMediaIdentityReplicaMigration.register(on: &migrator)
+        V046AuditMediaAssetBindingMigration.register(on: &migrator)
+        V047AddPhoneTagAliasMigration.register(on: &migrator)
+        V048AddAssetTagDecisionRevisionMigration.register(on: &migrator)
+        V049AddPhoneTagOutboundIntentMigration.register(on: &migrator)
+        V050AllowClearedPhoneTagOutboundIntentMigration.register(on: &migrator)
+        V051AllowNewPhoneTagOutboundIntentMigration.register(on: &migrator)
+        V052AddPhoneArchiveCompletionReceiptMigration.register(on: &migrator)
+        V053AddVideoMetadataPolicyMigration.register(on: &migrator)
+        V054AddVideoTechnicalMetadataMigration.register(on: &migrator)
+        V055AddOriginalContentDigestMigration.register(on: &migrator)
+        V056AddPhotosOriginalVideoDigestMigration.register(on: &migrator)
+        V057AddVideoAnalysisFramesMigration.register(on: &migrator)
+        V058AddVideoAnalysisFeaturesMigration.register(on: &migrator)
+        V059AddVideoPredictionEvidenceMigration.register(on: &migrator)
+        V060AddPhoneAlbumUnavailableReasonMigration.register(on: &migrator)
+        V061AddPhoneAlbumCatalogMigration.register(on: &migrator)
+        V062AddIndependentMigrationBackup.register(on: &migrator)
+        V063ProtectMigrationLocations.register(on: &migrator)
+        V064PhoneNativeLibrary.register(on: &migrator)
+        V065StrictMediaEvidenceMigration.register(on: &migrator)
         return migrator
     }
 
@@ -307,15 +334,11 @@ struct CatalogDatabase: Sendable {
         }
     }
 
-    static func convergeToDeleteJournalOnQueue(_ queue: DatabaseQueue, recheckQuickCheck: Bool) throws {
+    /// Finish journal writes before the caller validates the single-file database.
+    static func convergeToDeleteJournalOnQueue(_ queue: DatabaseQueue) throws {
         try queue.writeWithoutTransaction { db in
             try performTruncateCheckpoint(db)
             try requireDeleteJournalMode(db, setDelete: true)
-        }
-        if recheckQuickCheck {
-            try queue.read { db in
-                try performQuickCheck(on: db)
-            }
         }
     }
 
@@ -369,7 +392,9 @@ struct CatalogDatabase: Sendable {
         var closed = false
         do {
             let initialMigrations = try queue.read { db -> [String] in
-                try performQuickCheck(on: db)
+                if runMigration {
+                    try performQuickCheck(on: db)
+                }
                 try validateAppliedMigrations(db)
                 return try readAppliedMigrationIDs(from: db)
             }
@@ -384,6 +409,7 @@ struct CatalogDatabase: Sendable {
                 try migrator.migrate(queue)
             }
 
+            try convergeToDeleteJournalOnQueue(queue)
             try queue.read { db in
                 try performQuickCheck(on: db)
                 try validateAppliedMigrations(db)
@@ -395,8 +421,6 @@ struct CatalogDatabase: Sendable {
                     throw CatalogSnapshotError.integrityCheckFailed
                 }
             }
-
-            try convergeToDeleteJournalOnQueue(queue, recheckQuickCheck: true)
         } catch let error as CatalogDatabaseError {
             try closeQueueOnce(queue, closed: &closed)
             if case let .futureSchema(applied, unknown) = error {
@@ -428,6 +452,7 @@ struct CatalogDatabase: Sendable {
         }
         var closed = false
         do {
+            try convergeToDeleteJournalOnQueue(queue)
             try queue.read { db in
                 guard try Int.fetchOne(db, sql: "PRAGMA foreign_keys") == 1 else {
                     throw CatalogSnapshotError.postReplaceValidationFailed
@@ -439,7 +464,6 @@ struct CatalogDatabase: Sendable {
                     throw CatalogSnapshotError.postReplaceValidationFailed
                 }
             }
-            try convergeToDeleteJournalOnQueue(queue, recheckQuickCheck: true)
         } catch let error as CatalogDatabaseError {
             try closeQueueOnce(queue, closed: &closed)
             throw CatalogSnapshotError.postReplaceValidationFailed
@@ -656,26 +680,165 @@ enum V039AddFileModifiedTimeSortMigration {
     ]
 }
 
-/// A committed, media-bearing view of folder-source paths. Rebuilding happens
-/// in the same transaction that completes a scan, so interrupted scans retain
-/// the previous complete tree.
+/// PDF files are documents, not ImageAll library media. Retain prior catalog
+/// knowledge for audit and tag integrity, but retire every PDF locator from
+/// current browse surfaces. This migration never reads, moves, or deletes the
+/// source document.
+enum V040RetirePDFDocumentsMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v040RetirePDFDocuments) { db in
+            try db.execute(
+                sql: """
+                UPDATE asset
+                SET locator_state = 'historical'
+                WHERE locator_state = 'current'
+                  AND lower(media_type) = ?
+                """,
+                arguments: [ApprovedSourceMediaTypes.pdfIdentifier]
+            )
+            try SourceFolderIndex.rebuildAll(in: db)
+        }
+    }
+}
+
+/// A committed, media-bearing view of folder-source paths. The tree is updated
+/// in the transaction that completes the scan.
 enum SourceFolderIndex {
     static func rebuildAll(in db: Database) throws {
-        try db.execute(sql: "DELETE FROM source_folder")
+        if try db.tableExists("phone_library_source") {
+            try db.execute(sql: "DELETE FROM source_folder WHERE source_id NOT IN (SELECT source_id FROM phone_library_source)")
+        } else {
+            try db.execute(sql: "DELETE FROM source_folder")
+        }
         try insertFolders(in: db, sourceID: nil)
     }
 
     static func rebuild(in db: Database, sourceID: UUID) throws {
         let sourceID = sourceID.uuidString.lowercased()
+        if try db.tableExists("phone_library_source"),
+           try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM phone_library_source WHERE source_id = ?)", arguments: [sourceID]) == true { return }
         try db.execute(
             sql: "DELETE FROM source_folder WHERE source_id = ?",
             arguments: [sourceID]
         )
-        try insertFolders(in: db, sourceID: sourceID)
+        // Legacy TEXT can contain embedded NULs. Keep SQLite's original
+        // delimiter and substring behavior on those rows.
+        if try Bool.fetchOne(
+            db,
+            sql: "SELECT EXISTS(SELECT 1 FROM asset WHERE source_id = ? AND instr(relative_path, char(0)) > 0)",
+            arguments: [sourceID]
+        ) == true {
+            try insertFolders(in: db, sourceID: sourceID)
+        } else {
+            try insertDistinctFolders(in: db, sourceID: sourceID)
+        }
+    }
+
+    /// Updates the derived ancestors of files changed in an exact folder scan.
+    /// The caller owns the same transaction as the asset inserts and removals.
+    static func applyFileChanges(
+        in db: Database, sourceID: String, addedPaths: [String], removedPaths: [String]
+    ) throws {
+        for folder in ancestorFolders(of: addedPaths) {
+            let parent = parentPath(of: folder)
+            let prefixLength = parent.map { $0.utf8.count + 1 } ?? 0
+            let name = String(decoding: folder.utf8.dropFirst(prefixLength), as: UTF8.self)
+            try db.execute(
+                sql: """
+                INSERT OR IGNORE INTO source_folder (source_id, relative_path, parent_relative_path, name)
+                VALUES (?, ?, ?, ?)
+                """,
+                arguments: [sourceID, folder, parent, name]
+            )
+        }
+        for folder in ancestorFolders(of: removedPaths) {
+            // In binary path order, the byte after "/" is "0". This range
+            // selects descendants and can seek the current file locator index.
+            try db.execute(
+                sql: """
+                DELETE FROM source_folder WHERE source_id = ?1 AND relative_path = ?2
+                  AND NOT EXISTS (
+                      SELECT 1 FROM asset
+                      WHERE source_id = ?1 AND relative_path >= ?3 AND relative_path < ?4
+                        AND locator_kind = 'file' AND locator_state = 'current'
+                        AND availability NOT IN ('missing', 'recycled')
+                  )
+                """,
+                arguments: [sourceID, folder, folder + "/", folder + "0"]
+            )
+        }
+    }
+
+    private static func ancestorFolders(of paths: [String]) -> [String] {
+        var seen = Set<Data>()
+        var folders: [String] = []
+        for path in paths {
+            var parent = parentPath(of: path)
+            while let folder = parent, seen.insert(Data(folder.utf8)).inserted {
+                folders.append(folder)
+                parent = parentPath(of: folder)
+            }
+        }
+        return folders
+    }
+
+    private static func parentPath(of path: String) -> String? {
+        let bytes = path.utf8
+        guard let separator = bytes.lastIndex(of: 0x2F), separator != bytes.startIndex else { return nil }
+        return String(decoding: bytes[..<separator], as: UTF8.self)
+    }
+
+    private static let folderParent = DatabaseFunction("imageall_folder_parent", argumentCount: 1, pure: true) { arguments in
+        guard let path = String.fromDatabaseValue(arguments[0]) else { return "" }
+        return parentPath(of: path) ?? ""
+    }
+
+    private static func insertDistinctFolders(in db: Database, sourceID: String) throws {
+        db.add(function: folderParent)
+        defer { db.remove(function: folderParent) }
+        // UNION expands each parent directory only once across all media rows.
+        try db.execute(
+            sql: """
+            WITH RECURSIVE directories(path) AS (
+                SELECT CASE
+                    WHEN asset.file_name IS NOT NULL AND asset.file_name != ''
+                      AND instr(asset.file_name, '/') = 0 AND instr(asset.file_name, char(0)) = 0
+                      AND substr(asset.relative_path, 1, 1) != '/'
+                      AND substr(asset.relative_path, -(length(asset.file_name) + 1)) = '/' || asset.file_name
+                    THEN substr(asset.relative_path, 1, length(asset.relative_path) - length(asset.file_name) - 1)
+                    ELSE imageall_folder_parent(ltrim(asset.relative_path, '/'))
+                END
+                FROM asset
+                JOIN source ON source.id = asset.source_id
+                WHERE source.kind = 'folder'
+                  AND asset.locator_kind = 'file'
+                  AND asset.locator_state = 'current'
+                  AND asset.availability NOT IN ('missing', 'recycled')
+                  AND asset.relative_path IS NOT NULL
+                  AND instr(asset.relative_path, '/') > 0
+                  AND asset.source_id = ?1
+
+                UNION
+
+                SELECT imageall_folder_parent(path) FROM directories WHERE path != ''
+            ),
+            entry AS MATERIALIZED (
+                SELECT path, imageall_folder_parent(path) AS parent FROM directories WHERE path != ''
+            )
+            INSERT OR IGNORE INTO source_folder (source_id, relative_path, parent_relative_path, name)
+            SELECT ?1, path, nullif(parent, ''),
+                   substr(path, CASE WHEN parent = '' THEN 1 ELSE length(parent) + 2 END)
+            FROM entry
+            """,
+            arguments: [sourceID]
+        )
     }
 
     private static func insertFolders(in db: Database, sourceID: String?) throws {
-        let sourceClause = sourceID == nil ? "" : "AND asset.source_id = ?"
+        var sourceClause = sourceID == nil ? "" : "AND asset.source_id = ?"
+        if try db.tableExists("phone_library_source") {
+            sourceClause += " AND asset.source_id NOT IN (SELECT source_id FROM phone_library_source)"
+        }
         let arguments: StatementArguments = sourceID.map { [$0] } ?? []
         try db.execute(
             sql: """
@@ -3424,6 +3587,264 @@ enum V027PartitionPersonalizationByMediaKindMigration {
                 """
             )
             try db.execute(sql: "PRAGMA foreign_keys = ON")
+        }
+    }
+}
+
+
+/// Existing videos remain version zero until an explicit reconcile inspects them.
+enum V053AddVideoMetadataPolicyMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v053AddVideoMetadataPolicy) { db in
+            try db.execute(sql: "ALTER TABLE asset ADD COLUMN video_metadata_version INTEGER NOT NULL DEFAULT 0 CHECK(video_metadata_version >= 0)")
+        }
+    }
+}
+
+
+enum V054AddVideoTechnicalMetadataMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v054AddVideoTechnicalMetadata) { db in
+            try db.execute(sql: "ALTER TABLE asset ADD COLUMN video_technical_metadata_json TEXT")
+        }
+    }
+}
+
+
+/// No legacy video or poster SHA is promoted to original-byte evidence.
+enum V055AddOriginalContentDigestMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v055AddOriginalContentDigest) { db in
+            try db.execute(sql: """
+                CREATE TABLE asset_original_content_digest (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_id TEXT NOT NULL REFERENCES source(id),
+                    provenance TEXT NOT NULL CHECK(provenance = 'folder-original-sha256-v1'),
+                    relative_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+                    modified_at_ns INTEGER NOT NULL,
+                    descriptor_identity TEXT NOT NULL,
+                    catalog_resource_id BLOB,
+                    sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+                    verified_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX idx_original_content_digest_sha ON asset_original_content_digest(sha256, size_bytes);
+                """)
+        }
+    }
+}
+
+/// Independent resource provenance; no playback URL or legacy digest is imported.
+enum V056AddPhotosOriginalVideoDigestMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v056AddPhotosOriginalVideoDigest) { db in
+            try db.execute(sql: """
+                CREATE TABLE asset_photos_original_video_digest (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_id TEXT NOT NULL REFERENCES source(id),
+                    photos_local_identifier TEXT NOT NULL,
+                    provenance TEXT NOT NULL CHECK(provenance = 'photokit-video-resource-sha256-v1'),
+                    resource_identity TEXT,
+                    has_adjustments INTEGER NOT NULL DEFAULT 0 CHECK(has_adjustments IN (0, 1)),
+                    size_bytes INTEGER,
+                    sha256 BLOB,
+                    status TEXT NOT NULL CHECK(status IN ('verified', 'cloudOnly', 'unavailable', 'unsupported', 'sourceChanged')),
+                    checked_at_ms INTEGER NOT NULL,
+                    CHECK((status = 'verified' AND resource_identity IS NOT NULL AND size_bytes IS NOT NULL AND size_bytes > 0 AND sha256 IS NOT NULL AND length(sha256) = 32)
+                       OR (status != 'verified' AND sha256 IS NULL AND size_bytes IS NULL))
+                );
+                CREATE INDEX idx_photos_original_video_digest_sha
+                    ON asset_photos_original_video_digest(sha256, size_bytes);
+                """)
+        }
+    }
+}
+
+/// Rebuildable analysis evidence, never original-byte identity or deletion authority.
+enum V057AddVideoAnalysisFramesMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v057AddVideoAnalysisFrames) { db in
+            try db.execute(sql: """
+                CREATE TABLE video_analysis_frame (
+                    asset_id TEXT NOT NULL REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    policy TEXT NOT NULL,
+                    source_identity TEXT NOT NULL,
+                    requested_ms INTEGER NOT NULL CHECK(requested_ms >= 0),
+                    actual_ms INTEGER NOT NULL CHECK(actual_ms >= 0),
+                    jpeg BLOB NOT NULL CHECK(length(jpeg) > 0 AND length(jpeg) <= 8388608),
+                    sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(asset_id, content_revision, policy, source_identity, requested_ms)
+                );
+                CREATE INDEX idx_video_analysis_frame_age ON video_analysis_frame(created_at_ms);
+                """)
+        }
+    }
+}
+
+enum V058AddVideoAnalysisFeaturesMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v058AddVideoAnalysisFeatures) { db in
+            try db.execute(sql: """
+                CREATE TABLE video_analysis_feature (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_identity TEXT NOT NULL,
+                    representation TEXT NOT NULL,
+                    input_sha256 BLOB NOT NULL CHECK(length(input_sha256) = 32),
+                    payload BLOB NOT NULL CHECK(length(payload) > 0 AND length(payload) <= 262144),
+                    payload_sha256 BLOB NOT NULL CHECK(length(payload_sha256) = 32),
+                    created_at_ms INTEGER NOT NULL
+                );
+                """)
+        }
+    }
+}
+
+enum V059AddVideoPredictionEvidenceMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v059AddVideoPredictionEvidence) { db in
+            try db.execute(sql: "ALTER TABLE prediction ADD COLUMN video_evidence_json TEXT CHECK(video_evidence_json IS NULL OR length(video_evidence_json) <= 8192)")
+        }
+    }
+}
+
+/// Preserve V043: unavailable albums cannot coexist with successful coverage.
+enum V060AddPhoneAlbumUnavailableReasonMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v060AddPhoneAlbumUnavailableReason) { db in
+            try db.execute(sql: """
+                ALTER TABLE migration_import ADD COLUMN apple_album_unavailable_reason TEXT
+                CHECK(apple_album_unavailable_reason IS NULL OR
+                    (apple_album_unavailable_reason = 'unavailableLimitedAuthorization'
+                     AND apple_album_coverage IS NULL))
+                """)
+        }
+    }
+}
+
+enum V061AddPhoneAlbumCatalogMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v061AddPhoneAlbumCatalog) { db in
+            try db.execute(sql: """
+                CREATE TABLE migration_import_apple_album_catalog (
+                    migration_id TEXT PRIMARY KEY REFERENCES migration_import(id) ON DELETE RESTRICT,
+                    catalog_json BLOB NOT NULL CHECK(length(catalog_json) > 0 AND length(catalog_json) < 1048576)
+                ) STRICT
+                """)
+        }
+    }
+}
+
+enum V062AddIndependentMigrationBackup {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v062AddIndependentMigrationBackup) { db in
+            try db.execute(sql: """
+                CREATE TABLE migration_independent_backup (
+                    id TEXT PRIMARY KEY,
+                    migration_id TEXT NOT NULL REFERENCES migration_import(id) ON DELETE RESTRICT,
+                    record_json BLOB NOT NULL CHECK(length(record_json) > 0 AND length(record_json) < 1048576),
+                    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0)
+                ) STRICT;
+                CREATE INDEX migration_independent_backup_batch ON migration_independent_backup(migration_id, created_at_ms);
+                """)
+        }
+    }
+}
+
+/// Reservations survive a failed copy and are not completion evidence.
+enum V063ProtectMigrationLocations {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v063ProtectMigrationLocations) { db in
+            try db.execute(sql: """
+                CREATE TABLE migration_protected_location (
+                    root_path TEXT PRIMARY KEY CHECK(length(root_path) > 1),
+                    parent_bookmark BLOB,
+                    relative_component TEXT NOT NULL,
+                    purpose TEXT NOT NULL CHECK(purpose IN ('archive', 'recovery')),
+                    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0)
+                ) STRICT
+                """)
+        }
+    }
+}
+
+
+enum V065StrictMediaEvidenceMigration {
+    static func register(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration(CatalogMigrationID.v065StrictMediaEvidence) { db in
+            try db.execute(sql: """
+                ALTER TABLE asset_original_content_digest RENAME TO asset_original_content_digest_v064;
+                CREATE TABLE asset_original_content_digest (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_id TEXT NOT NULL REFERENCES source(id),
+                    provenance TEXT NOT NULL CHECK(provenance = 'folder-original-sha256-v1'),
+                    relative_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+                    modified_at_ns INTEGER NOT NULL,
+                    descriptor_identity TEXT NOT NULL,
+                    catalog_resource_id BLOB,
+                    sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+                    verified_at_ms INTEGER NOT NULL
+                ) STRICT;
+                INSERT INTO asset_original_content_digest SELECT * FROM asset_original_content_digest_v064;
+                DROP TABLE asset_original_content_digest_v064;
+                CREATE INDEX idx_original_content_digest_sha ON asset_original_content_digest(sha256, size_bytes);
+                ALTER TABLE asset_photos_original_video_digest RENAME TO asset_photos_original_video_digest_v064;
+                CREATE TABLE asset_photos_original_video_digest (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_id TEXT NOT NULL REFERENCES source(id),
+                    photos_local_identifier TEXT NOT NULL,
+                    provenance TEXT NOT NULL CHECK(provenance = 'photokit-video-resource-sha256-v1'),
+                    resource_identity TEXT,
+                    has_adjustments INTEGER NOT NULL DEFAULT 0 CHECK(has_adjustments IN (0, 1)),
+                    size_bytes INTEGER,
+                    sha256 BLOB,
+                    status TEXT NOT NULL CHECK(status IN ('verified', 'cloudOnly', 'unavailable', 'unsupported', 'sourceChanged')),
+                    checked_at_ms INTEGER NOT NULL,
+                    CHECK((status = 'verified' AND resource_identity IS NOT NULL AND size_bytes IS NOT NULL AND size_bytes > 0 AND sha256 IS NOT NULL AND length(sha256) = 32)
+                       OR (status != 'verified' AND sha256 IS NULL AND size_bytes IS NULL))
+                ) STRICT;
+                INSERT INTO asset_photos_original_video_digest SELECT * FROM asset_photos_original_video_digest_v064;
+                DROP TABLE asset_photos_original_video_digest_v064;
+                CREATE INDEX idx_photos_original_video_digest_sha
+                    ON asset_photos_original_video_digest(sha256, size_bytes);
+                ALTER TABLE video_analysis_frame RENAME TO video_analysis_frame_v064;
+                CREATE TABLE video_analysis_frame (
+                    asset_id TEXT NOT NULL REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    policy TEXT NOT NULL,
+                    source_identity TEXT NOT NULL,
+                    requested_ms INTEGER NOT NULL CHECK(requested_ms >= 0),
+                    actual_ms INTEGER NOT NULL CHECK(actual_ms >= 0),
+                    jpeg BLOB NOT NULL CHECK(length(jpeg) > 0 AND length(jpeg) <= 8388608),
+                    sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(asset_id, content_revision, policy, source_identity, requested_ms)
+                ) STRICT;
+                INSERT INTO video_analysis_frame SELECT * FROM video_analysis_frame_v064;
+                DROP TABLE video_analysis_frame_v064;
+                CREATE INDEX idx_video_analysis_frame_age ON video_analysis_frame(created_at_ms);
+                ALTER TABLE video_analysis_feature RENAME TO video_analysis_feature_v064;
+                CREATE TABLE video_analysis_feature (
+                    asset_id TEXT PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
+                    content_revision INTEGER NOT NULL CHECK(content_revision > 0),
+                    source_identity TEXT NOT NULL,
+                    representation TEXT NOT NULL,
+                    input_sha256 BLOB NOT NULL CHECK(length(input_sha256) = 32),
+                    payload BLOB NOT NULL CHECK(length(payload) > 0 AND length(payload) <= 262144),
+                    payload_sha256 BLOB NOT NULL CHECK(length(payload_sha256) = 32),
+                    created_at_ms INTEGER NOT NULL
+                ) STRICT;
+                INSERT INTO video_analysis_feature SELECT * FROM video_analysis_feature_v064;
+                DROP TABLE video_analysis_feature_v064;
+
+                """)
         }
     }
 }

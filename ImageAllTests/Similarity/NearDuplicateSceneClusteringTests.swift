@@ -1,3 +1,5 @@
+import CryptoKit
+import GRDB
 import XCTest
 @testable import ImageAll
 
@@ -93,6 +95,122 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
         XCTAssertFalse(clusters.contains(where: { $0.memberAssetIDs.count == 3 }))
         XCTAssertEqual(clusters.count, 1)
         XCTAssertEqual(clusters[0].memberAssetIDs.count, 2)
+    }
+
+    func testSceneAnalysisPublishesInterleavedComponentsWithStableMembership() throws {
+        let measuring = ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_SCENE_COMPONENTS"] == "1"
+        let families = measuring ? 1_024 : 5
+        let count = families * 4
+        let env = try SimilarityTestSupport.Environment(label: "scene-components")
+        defer { env.cleanup() }
+        let ids = (1...count).map {
+            UUID(uuidString: String(format: "00000000-0000-4000-8000-%012llx", Int64($0)))!
+        }
+        try FolderReconcileTestSupport.seedActiveFolderSource(database: env.database, sourceID: env.sourceID, bookmark: env.bookmark)
+        try env.database.pool.write { db in
+            let insert = try db.makeStatement(sql: """
+                INSERT INTO asset (id, source_id, locator_kind, relative_path, file_name, locator_state,
+                    media_kind, media_type, content_revision, availability, record_created_at_ms, record_updated_at_ms)
+                VALUES (?, ?, 'file', ?, ?, 'current', 'image', 'public.png', 1, 'available', 0, 0)
+                """)
+            let sourceID = env.sourceID.uuidString.lowercased()
+            for (index, id) in ids.enumerated() {
+                try autoreleasepool {
+                    let name = "scene-\(index).png"
+                    try insert.execute(arguments: [id.uuidString.lowercased(), sourceID, name, name])
+                }
+            }
+        }
+
+        var featurePrints: [UUID: [Float]] = [:]
+        var embeddings: [UUID: [Float]] = [:]
+        var adjacency: [UUID: Set<UUID>] = [:]
+        var expected: Set<[UUID]> = []
+        var random: UInt64 = 90173
+        for family in 0..<families {
+            random ^= random << 13
+            random ^= random >> 7
+            random ^= random << 17
+            let feature: [Float] = (0..<64).map { random & (1 << $0) == 0 ? -1 : 1 }
+            let members = (0..<4).map { ids[family + $0 * families] }
+            let complete = family.isMultiple(of: 2)
+            for (position, id) in members.enumerated() {
+                featurePrints[id] = feature
+                let angle = Double(complete ? 0 : position * 20) * .pi / 180
+                embeddings[id] = [Float(cos(angle)), Float(sin(angle))]
+                adjacency[id] = Set(members.enumerated().compactMap { other, member in
+                    other != position && (complete || abs(other - position) == 1) ? member : nil
+                })
+            }
+            if complete {
+                expected.insert(members)
+            } else {
+                expected.insert(Array(members.prefix(2)))
+                expected.insert(Array(members.suffix(2)))
+            }
+        }
+
+        var thresholds = NearDuplicateSceneThresholds.factory
+        thresholds.featurePrintMaxL2Distance = 0
+        thresholds.sceneBucketingMode = .never
+        let features = DictionarySlimmingFeatureLoader(vectors: featurePrints)
+        let semantic = DictionarySlimmingEmbeddingLoader(vectors: embeddings, modelIdentity: sceneModelIdentity)
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: nil,
+            featureLoader: features, embeddingLoader: semantic,
+            thresholdReader: StaticNearDuplicateSceneThresholds(value: thresholds))
+        let analysis = LibrarySlimmingAnalysisService(database: env.database,
+            queue: JobTestSupport.makeQueue(database: env.database), fingerprintCompletion: PreparedSceneFingerprintFixture(),
+            featureLoader: features, embeddingLoader: semantic, scanner: scanner,
+            clock: FixedJobClock(nowMs: JobTestSupport.baseTimeMs))
+
+        for iteration in 1...(measuring ? 2 : 1) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let pending = try analysis.enqueue(mode: .catalog, assetIDs: Array(ids.reversed()), seedAssetIDs: [])
+            try analysis.runPending()
+            let published = try analysis.snapshot(jobID: pending.jobID)
+            let jobMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            XCTAssertEqual(published.state, .completed)
+            let result = try XCTUnwrap(published.result)
+            XCTAssertEqual(result.analyzedAssetCount, count)
+            XCTAssertTrue(result.pendingAnalysisAssetIDs.isEmpty)
+            XCTAssertEqual(result.clusters.count, expected.count)
+            XCTAssertEqual(Set(result.clusters.map(\.memberAssetIDs)), expected)
+            XCTAssertTrue(result.clusters.allSatisfy { $0.kind == .nearDuplicateScene })
+            if measuring {
+                let graphStart = DispatchTime.now().uptimeNanoseconds
+                let groups = NearDuplicateSceneClusterService.nonOverlappingMaximalCliques(ids: ids, adjacency: adjacency)
+                let graphMS = Double(DispatchTime.now().uptimeNanoseconds - graphStart) / 1_000_000
+                XCTAssertEqual(groups.count, expected.count)
+                XCTAssertEqual(Set(groups), expected)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let digest = SHA256.hash(data: try encoder.encode(result)).map { String(format: "%02x", $0) }.joined()
+                print("SCENE_COMPONENTS count=\(count) iteration=\(iteration) job_ms=\(jobMS) graph_ms=\(graphMS) clusters=\(groups.count) digest=\(digest)")
+            }
+        }
+    }
+
+    func testOneBitNeighborsPreserveRecallOrderIncludingHighestBit() {
+        let keys: [UInt64] = [0, 0x8000_0000_0000_0005, .max]
+        for bits in [0, 1, 24, 64] {
+            for key in keys {
+                let flipped = (0..<bits).map { key ^ (UInt64(1) << $0) }.sorted()
+                XCTAssertEqual(FeaturePrintLSH.neighborKeys(key: key, bitCount: bits), (flipped + [key]).sorted())
+                XCTAssertEqual(FeaturePrintLSH.neighborKeys(key: key, bitCount: bits, orderByDistance: true), [key] + flipped)
+            }
+        }
+    }
+
+    func testFeaturePrintBucketKeyPreservesTiesAndSkipsInvalidPlanes() {
+        var planes = [[Float]](repeating: [-1, -1], count: 65)
+        planes[0] = [1, -1]
+        planes[1] = [1]
+        planes[2] = [.nan, 1]
+        planes[63] = [1, 1]
+        planes[64] = [1, 1]
+        XCTAssertEqual(FeaturePrintLSH.bucketKey(vector: [1, 1], planes: planes), (UInt64(1) << 63) | 1)
+        XCTAssertEqual(FeaturePrintLSH.bucketKey(vector: [], planes: [[], [1], []]), 0b101)
     }
 
     func testLargeUnknownDateStyleBucketBoundsFeatureDistanceWorkAndKeepsClosePair() {
@@ -390,6 +508,26 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
         XCTAssertEqual(mapped?.total, memberCount)
     }
 
+    func testFinalJobUnitDoesNotClaimClusteringIsComplete() {
+        let progress = LibrarySlimmingJobProgressPresentation.scanProgress(
+            completed: 25_348, progressTotal: 25_349, memberCount: 12_674
+        )
+        XCTAssertEqual(progress?.completed, 0)
+        XCTAssertEqual(progress?.fraction, 0)
+    }
+
+    func testLegacyCompletionPassCheckpointShowsActualPhaseDespiteProgressFloor() throws {
+        let data = Data(#"{"phase":"vectors","nextOrdinal":16,"completionPass":3,"completedFloor":25348}"#.utf8)
+        let checkpoint = try LibrarySlimmingAnalysisJobFactory.decodeCheckpoint(
+            JobCheckpoint(version: 1, data: data)
+        )
+        let progress = checkpoint.presentation(memberCount: 12_674)
+        XCTAssertEqual(progress.phase, .loadingFeaturePrints)
+        XCTAssertEqual(progress.completed, 16)
+        XCTAssertEqual(progress.caption, "第 3 轮 · 加载 Feature Print 16/12674")
+        XCTAssertNil(checkpoint.scanProgress)
+    }
+
     func testAnalysisJobPresentationShowsCurrentAndMaximumAttemptCount() {
         let presentation = LibrarySlimmingAnalysisJobPresentation(
             LibrarySlimmingAnalysisJobSummary(
@@ -459,16 +597,19 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
         let seed = UUID(uuidString: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")!
         let hit = UUID(uuidString: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")!
         let distractor = UUID(uuidString: "cccccccc-cccc-4ccc-8ccc-cccccccccccc")!
+        let otherHit = UUID(uuidString: "dddddddd-dddd-4ddd-8ddd-dddddddddddd")!
 
         let featurePrints: [UUID: [Float]] = [
             seed: [1, 0, 0],
             hit: [0.99, 0.01, 0],
             distractor: [0, 1, 0],
+            otherHit: [0.99, -0.01, 0],
         ]
         let embeddings: [UUID: [Float]] = [
             seed: [1, 0],
             hit: [0.99, 0.01],
             distractor: [0, 1],
+            otherHit: [0.99, -0.01],
         ]
 
         let clusters = NearDuplicateSceneClusterService().clusterAroundSeeds(
@@ -478,7 +619,8 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
             modelIdentity: sceneModelIdentity
         )
         XCTAssertEqual(clusters.count, 1)
-        XCTAssertEqual(Set(clusters[0].memberAssetIDs), Set([seed, hit]))
+        XCTAssertEqual(clusters[0].memberAssetIDs, [seed, hit, otherHit])
+        XCTAssertEqual(clusters[0].score, SimilarityVectorMath.cosineSimilarity(embeddings[hit]!, embeddings[otherHit]!))
         XCTAssertFalse(clusters[0].memberAssetIDs.contains(distractor))
     }
 
@@ -558,6 +700,21 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
             5.0,
             accuracy: 1e-6
         )
+    }
+
+    func testL2PruningKeepsAnInclusiveRoundedRadiusAcrossBlocks() {
+        let zero = [Float](repeating: 0, count: 65)
+        var boundary = zero
+        boundary[0] = 1
+        boundary[32] = 1
+        let radius = sqrt(2.0)
+        let limit = SimilarityVectorMath.l2PruningLimit(radius: radius)
+        XCTAssertEqual(SimilarityVectorMath.l2Distance(zero, boundary, pruningLimit: limit), radius)
+
+        boundary[32] = 2
+        XCTAssertNil(SimilarityVectorMath.l2Distance(zero, boundary, pruningLimit: limit))
+        XCTAssertEqual(SimilarityVectorMath.l2Distance(zero, boundary), sqrt(5.0))
+        XCTAssertNil(SimilarityVectorMath.cosineSimilarity([.nan, 1], [0, 1]))
     }
 
     func testRaisedDINOThresholdSplitsPreviouslyClusteredPair() {
@@ -877,4 +1034,23 @@ final class NearDuplicateSceneClusteringTests: XCTestCase {
         XCTAssertFalse(thresholds.usesCaptureDayBuckets(assetCount: 10_000))
         XCTAssertTrue(thresholds.policyVersion.contains("bucket=never"))
     }
+}
+
+private struct PreparedSceneFingerprintFixture: FingerprintCompletionPort {
+    private let digest = Data(count: 32)
+    private let hash = Data(count: 8)
+    private let signature = Data(count: 768)
+
+    func completeAsset(assetID: UUID) throws -> AssetContentFingerprint {
+        AssetContentFingerprint(assetID: assetID, contentRevision: 1, sha256: digest,
+            digestOrigin: .visualDerivative, perceptualHash: hash, verificationSignature: signature,
+            pixelWidth: 32, pixelHeight: 32, perceptualAlgoVersion: IdenticalDuplicatePolicy.perceptualAlgoVersion)
+    }
+
+    func completeFolderAsset(assetID: UUID) throws -> AssetContentFingerprint {
+        try completeAsset(assetID: assetID)
+    }
+
+    func completePendingAssets(limit _: Int) throws -> [AssetContentFingerprint] { [] }
+    func completePendingFolderAssets(limit _: Int) throws -> [AssetContentFingerprint] { [] }
 }

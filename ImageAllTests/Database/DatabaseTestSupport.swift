@@ -15,6 +15,17 @@ extension XCTestCase {
 }
 
 enum DatabaseTestSupport {
+    static func productBundle(for testClass: AnyClass) -> Bundle? {
+        let plugins = Bundle(for: testClass).bundleURL.deletingLastPathComponent()
+        return Bundle(url: plugins.deletingLastPathComponent().deletingLastPathComponent())
+    }
+
+    static func historicalDatabase(at url: URL, through migration: String) throws -> CatalogDatabase {
+        let pool = try DatabasePool(path: url.path)
+        try CatalogDatabase.makeMigrator().migrate(pool, upTo: migration)
+        return CatalogDatabase(pool: pool)
+    }
+
     static func makeV001OnlyMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
         V001CreateCatalogCoreMigration.register(on: &migrator)

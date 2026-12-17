@@ -45,6 +45,35 @@ final class DerivedImageRenderingTests: XCTestCase {
         try assertFormatGenerates(expectedUTI: UTType.png.identifier, sourceData: data)
     }
 
+    func testOpaqueSRGBPreviewsMatchTheColorRasterAfterOrientation() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let jpeg = UTType.jpeg.identifier
+        let original = Fixtures.makeQuadrantImage(width: 2_560, height: 1_921)
+        let input = try Fixtures.encodeImage(original, uti: jpeg, properties: [kCGImagePropertyOrientation: 6] as CFDictionary)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(input as CFData, nil))
+
+        let variants: [(DerivedImageVariant, Int)] = [(.preview, 2_048), (.gridOriginal, 512)]
+        for (variant, maxEdge) in variants {
+            let options = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+            ] as CFDictionary
+            let oriented = try XCTUnwrap(CGImageSourceCreateThumbnailAtIndex(source, 0, options))
+            XCTAssertEqual(oriented.height, maxEdge)
+            let raster = try XCTUnwrap(CGContext(data: nil, width: oriented.width, height: oriented.height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            raster.interpolationQuality = .high
+            raster.draw(oriented, in: CGRect(x: 0, y: 0, width: oriented.width, height: oriented.height))
+            let expected = try Fixtures.encodeImage(try XCTUnwrap(raster.makeImage()), uti: jpeg,
+                properties: [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+            let artifact = try renderer.render(sourceBytes: input, variant: variant, expectedMediaType: jpeg)
+            XCTAssertEqual(artifact.bytes, expected)
+        }
+    }
+
     func testSVGPreviewRasterizesLogicalCanvasAndPreservesTransparency() throws {
         let svg = Data(
             """
@@ -100,18 +129,16 @@ final class DerivedImageRenderingTests: XCTestCase {
         XCTAssertEqual(cached.encodedBytes, generated.encodedBytes)
     }
 
-    func testSinglePagePDFPreviewRasterizesAtPageDimensions() throws {
+    func testPDFDocumentIsRejectedByDerivedImageRenderer() throws {
         let pdf = try XCTUnwrap(FolderReconcileTestSupport.minimalPDFData())
 
-        let artifact = try renderer.render(
-            sourceBytes: pdf,
-            variant: .preview,
-            expectedMediaType: ApprovedSourceMediaTypes.pdfIdentifier
+        XCTAssertThrowsError(
+            try renderer.render(
+                sourceBytes: pdf,
+                variant: .preview,
+                expectedMediaType: ApprovedSourceMediaTypes.pdfIdentifier
+            )
         )
-
-        try Fixtures.assertArtifactSelfConsistent(artifact)
-        XCTAssertEqual(artifact.pixelWidth, 200)
-        XCTAssertEqual(artifact.pixelHeight, 100)
     }
 
     func testPDFCompatibleAIPreviewUsesVectorRasterizer() throws {
@@ -408,9 +435,24 @@ final class DerivedImageRenderingTests: XCTestCase {
         let image = try Fixtures.decodeImage(from: artifact)
         let sample = try Fixtures.rgbaPixel(in: image, x: 220, y: 220)
         XCTAssertLessThan(sample.a, 250)
+
+        // Width 17 puts the last column beyond the two complete RGBA vectors.
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 17, height: 9, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 17, height: 9))
+        context.clear(CGRect(x: 16, y: 0, width: 1, height: 9))
+        let oddSource = try Fixtures.pngData(from: XCTUnwrap(context.makeImage()))
+        let oddOutput = try renderer.render(sourceBytes: oddSource, variant: .preview)
+        XCTAssertEqual(oddOutput.storageFormat, .png)
+        let oddImage = try Fixtures.decodeImage(from: oddOutput)
+        XCTAssertEqual(try Fixtures.rgbaPixel(in: oddImage, x: 16, y: 4).a, 0)
     }
 
-    func testFullyOpaqueAlphaChannelInputOutputsJPEG() throws {
+    func testFullyOpaqueAlphaChannelInputOutputsJPEG() async throws {
         let source = try Fixtures.pngData(from: Fixtures.makeSolidImage(
             width: 16,
             height: 16,
@@ -418,6 +460,61 @@ final class DerivedImageRenderingTests: XCTestCase {
         ))
         let artifact = try renderer.render(sourceBytes: source, variant: .gridSmall)
         XCTAssertEqual(artifact.storageFormat, .jpeg)
+        if ProcessInfo.processInfo.environment["IMAGEALL_MEASURE_DERIVED_IMAGE_PATH"] == "1" {
+            try await measureFolderPreviewAndWarmGrid()
+        }
+    }
+
+    private func measureFolderPreviewAndWarmGrid() async throws {
+        let source = try Fixtures.pngData(from: Fixtures.makeSolidImage(
+            width: 2_047, height: 1_536, rgba: Fixtures.RGBA(r: 200, g: 100, b: 50, a: 255)
+        ))
+        let imageSource = try XCTUnwrap(CGImageSourceCreateWithData(source as CFData, nil))
+        let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any]
+        XCTAssertEqual(properties?[kCGImagePropertyHasAlpha] as? Bool, true)
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "image-path-measurement")
+        defer { env.cleanup() }
+        _ = try env.seedAvailableAsset(relativePath: "fixture.png", fileName: "fixture.png", mediaType: "public.png", contents: source)
+        let (service, bookmarkPort) = env.makeService(volumeReader: DerivedImageTestSupport.generousVolume)
+        let preview = DerivedImageRequest(assetID: env.assetID, variant: .preview)
+        let grid = DerivedImageRequest(assetID: env.assetID, variant: .gridRegular)
+        let expected = try renderer.render(sourceBytes: source, variant: .preview)
+        let digest = Data(expected.sha256).map { String(format: "%02x", $0) }.joined()
+
+        for round in 1...6 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let output = try autoreleasepool {
+                try renderer.render(sourceBytes: source, variant: .preview)
+            }
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            XCTAssertEqual(output.bytes, expected.bytes)
+            print("DERIVED_PATH stage=render round=\(round) items=1 ns=\(elapsed) sha256=\(digest)")
+        }
+        for round in 1...6 {
+            _ = try await service.clearCache()
+            let start = DispatchTime.now().uptimeNanoseconds
+            let payload = try await service.loadOrGenerate(preview)
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            XCTAssertEqual(payload.origin, .generated)
+            XCTAssertEqual(payload.encodedBytes, expected.bytes)
+            print("DERIVED_PATH stage=publish round=\(round) items=1 ns=\(elapsed) sha256=\(digest)")
+        }
+
+        let gridBytes = try await service.loadOrGenerate(grid).encodedBytes
+        let gridDigest = SHA256.hash(data: gridBytes).map { String(format: "%02x", $0) }.joined()
+        let scopesBeforeHits = bookmarkPort.scopeStartCount
+        for round in 1...10 {
+            var elapsed: UInt64 = 0
+            for _ in 0..<32 {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let hit = try await service.loadOrGenerate(grid)
+                elapsed += DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(hit.origin, .cacheHit)
+                XCTAssertEqual(hit.encodedBytes, gridBytes)
+            }
+            print("DERIVED_PATH stage=grid_hit round=\(round) items=32 ns=\(elapsed) sha256=\(gridDigest)")
+        }
+        XCTAssertEqual(bookmarkPort.scopeStartCount, scopesBeforeHits)
     }
 
     func testOutputUsesEightBitSRGBColorSpace() throws {

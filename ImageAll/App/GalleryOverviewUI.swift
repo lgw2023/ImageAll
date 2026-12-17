@@ -1,15 +1,25 @@
 import Charts
 import SwiftUI
 
-struct GalleryOverviewView: View {
-    @ObservedObject var model: LibraryWorkspaceModel
+struct GalleryOverviewView: View, Equatable {
+    // The workspace supplies actions. The snapshot and loading state drive rendering.
+    let model: LibraryWorkspaceModel
+    let sourceOnboarding: GallerySourceOnboardingView?
+    let hasIndexedAssets: Bool
     @State private var snapshot: GalleryOverviewSnapshot?
-    @State private var isLoading = true
+    @State private var isLoading = false
     @State private var loadFailed = false
+    @State private var needsFirstAssetsRefresh = false
     @State private var refreshedAt: Date?
 
     private let photoColor = Color(red: 0.18, green: 0.55, blue: 0.82)
     private let videoColor = Color(red: 0.94, green: 0.49, blue: 0.19)
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+            && (lhs.sourceOnboarding == nil) == (rhs.sourceOnboarding == nil)
+            && lhs.hasIndexedAssets == rhs.hasIndexedAssets
+    }
 
     var body: some View {
         Group {
@@ -19,7 +29,7 @@ struct GalleryOverviewView: View {
                 ContentUnavailableView {
                     Label("无法读取图库统计", systemImage: "chart.bar.xaxis")
                 } description: {
-                    Text("目录库没有被修改。请稍后重试。")
+                    Text("请重新载入图库统计。")
                 } actions: {
                     Button("重试") { Task { await refresh() } }
                 }
@@ -30,6 +40,14 @@ struct GalleryOverviewView: View {
         }
         .background(overviewBackground)
         .task { await refresh() }
+        .onChange(of: hasIndexedAssets) { _, indexed in
+            guard indexed, (snapshot?.totalCount ?? 0) == 0 else { return }
+            if isLoading {
+                needsFirstAssetsRefresh = true
+            } else {
+                Task { await refresh() }
+            }
+        }
         .accessibilityIdentifier("galleryOverview")
     }
 
@@ -39,12 +57,17 @@ struct GalleryOverviewView: View {
                 hero(snapshot)
 
                 if snapshot.totalCount == 0 {
-                    ContentUnavailableView {
-                        Label("图库还没有内容", systemImage: "photo.stack")
-                    } description: {
-                        Text("连接来源并完成索引后，这里会显示照片、视频、来源与标签统计。")
+                    if let sourceOnboarding {
+                        sourceOnboarding
+                            .frame(maxWidth: .infinity, minHeight: 320)
+                    } else {
+                        ContentUnavailableView {
+                            Label("图库还没有内容", systemImage: "photo.stack")
+                        } description: {
+                            Text("来源完成索引后，这里会显示照片、视频与标签统计。")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 320)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 320)
                 } else {
                     headlineMetrics(snapshot)
                     mediaLedger(snapshot)
@@ -65,10 +88,6 @@ struct GalleryOverviewView: View {
     private func hero(_ snapshot: GalleryOverviewSnapshot) -> some View {
         HStack(alignment: .top, spacing: 24) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("LIBRARY ATLAS")
-                    .font(.caption.weight(.bold).monospaced())
-                    .tracking(2.2)
-                    .foregroundStyle(photoColor)
                 Text("图库总览")
                     .font(.system(size: 34, weight: .bold, design: .rounded))
                 Text("从规模、精确冗余、来源、时间与正样本标签，看清你的整座图库。")
@@ -88,6 +107,11 @@ struct GalleryOverviewView: View {
                 .disabled(isLoading)
                 .persistentHelp("重新读取 ImageAll 目录库中的聚合统计；不会扫描或修改原照片。")
 
+                if loadFailed {
+                    Text("刷新失败，仍显示上次统计")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if let refreshedAt {
                     Text("更新于 \(refreshedAt.formatted(date: .omitted, time: .shortened))")
                         .font(.caption.monospacedDigit())
@@ -512,20 +536,85 @@ struct GalleryOverviewView: View {
 
     @MainActor
     private func refresh() async {
-        guard !isLoading || snapshot == nil else { return }
+        guard !isLoading else { return }
         isLoading = true
         loadFailed = false
         do {
             snapshot = try await model.fetchGalleryOverview()
             refreshedAt = Date()
         } catch {
-            loadFailed = snapshot == nil
+            loadFailed = true
         }
         isLoading = false
+        if needsFirstAssetsRefresh {
+            needsFirstAssetsRefresh = false
+            if snapshot?.totalCount == 0 {
+                await refresh()
+            }
+        }
+    }
+}
+
+/// Shared by the unfiltered grid and the overview, with the existing authorization entry points.
+struct GallerySourceOnboardingView: View {
+    @ObservedObject var model: LibraryWorkspaceModel
+    let onConnectPhotos: () -> Void
+    let onOpenPhoneImport: (() -> Void)?
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("开始建立你的图库", systemImage: "photo.stack")
+        } description: {
+            if model.phase == .failed(.connectionFailed) {
+                Text("上次连接未成功，原文件没有被修改。请选择来源重试。")
+            } else if onOpenPhoneImport == nil {
+                Text("选择原地读取文件夹或 Apple Photos。不移动原文件。")
+            } else {
+                Text("可以原地读取文件夹或 Apple Photos，也可以从 iPhone 导入原件副本。")
+            }
+        } actions: {
+            VStack(spacing: 10) {
+                Button {
+                    Task { await model.connectFolder() }
+                } label: {
+                    Label("连接文件夹…", systemImage: "folder")
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("galleryOnboardingConnectFolder")
+                .persistentHelp("只在原位置索引文件夹中的照片和视频；不复制或移动原文件。")
+
+                Button(action: onConnectPhotos) {
+                    Label("连接 Apple Photos…", systemImage: "photo.on.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("galleryOnboardingConnectPhotos")
+                .persistentHelp("先查看说明，再决定是否向 macOS 请求访问当前系统照片图库。")
+
+                if let onOpenPhoneImport {
+                    Button(action: onOpenPhoneImport) {
+                        Label("从 iPhone 导入副本…", systemImage: "iphone.and.arrow.forward")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("galleryOnboardingImportPhone")
+                    .persistentHelp("直接打开设备与导入设置。导入由你在 iPhone 上开始，并保留手机原件。")
+                }
+
+                if model.showsSourceOnboardingPresetTags {
+                    Button("添加常用标签") {
+                        Task { await model.installPresetTags() }
+                    }
+                    .buttonStyle(.borderless)
+                    .persistentHelp("安装可编辑的常用标签；不分析照片或自动应用标签。")
+                }
+            }
+            .disabled(model.isBusy)
+        }
+        .accessibilityIdentifier("gallerySourceOnboarding")
     }
 }
 
 private struct OverviewMetricCard: View {
+    var motion = InteractionMotion()
     let eyebrow: String
     let value: Int
     let caption: String
@@ -544,7 +633,8 @@ private struct OverviewMetricCard: View {
             }
             Text(value.formatted())
                 .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
-                .contentTransition(.numericText())
+                .contentTransition(.numericText(value: Double(value)))
+                .animation(motion.feedback, value: value)
             Text(caption)
                 .font(.caption)
                 .foregroundStyle(.secondary)

@@ -5,7 +5,7 @@ import {
   requiresVideoQuery,
 } from '@/api/contracts/videoQuery';
 import { resolvedMediaKind } from '@/api/contracts/mediaKind';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import {
   useInfiniteQuery,
@@ -40,7 +40,6 @@ import {
   fetchTagGroups,
   fetchTags,
   fetchTagSelection,
-  undoTagDecision,
 } from '@/api/tags';
 import { prepareEmbeddings } from '@/api/training';
 import { submitSlimmingRemoval } from '@/api/slimming';
@@ -51,9 +50,24 @@ import { ActionToast } from './ActionToast';
 import { AssetDeletionDialog } from './AssetDeletionDialog';
 import { GalleryToolbar, type GalleryFilters } from './GalleryToolbar';
 import { GallerySelectionInspector } from './GallerySelectionInspector';
+import {
+  galleryTagDecisionScopeKey,
+  galleryTagReceiptFeedback,
+  isGalleryTagDecisionRetryable,
+  nextGalleryTagUndoID,
+  type FrozenGalleryTagDecision,
+  type GalleryTagDecisionResult,
+} from './galleryTagSubmission';
+import { restoreGalleryViewerFocus } from './galleryViewerFocus';
 import { SelectionBar } from './SelectionBar';
+import { useGalleryTagUndo } from './useGalleryTagUndo';
 import { useThumbnailRecovery } from './useThumbnailRecovery';
 import { VirtualAssetGrid } from './VirtualAssetGrid';
+import {
+  freezeSelectionDeletion,
+  isCurrentSelectionDeletion,
+  type FrozenSelectionDeletion,
+} from './selectionDeletion';
 
 type GalleryLocationState = {
   fromGallery?: boolean;
@@ -229,6 +243,8 @@ export function GalleryRoute() {
   const location = useLocation();
   const locationState = (location.state ?? {}) as GalleryLocationState;
   const { assetId } = useParams<{ assetId: string }>();
+  const workspaceRef = useRef<HTMLElement>(null);
+  const galleryHeadingRef = useRef<HTMLHeadingElement>(null);
   const [searchParameters, setSearchParameters] = useSearchParams();
   const favoritesOnly =
     location.pathname === '/gallery/favorites' ||
@@ -293,7 +309,18 @@ export function GalleryRoute() {
   const [statusMessage, setStatusMessage] = useState('');
   const [undoID, setUndoID] = useState<string | null>(null);
   const [boxSelectionMode, setBoxSelectionMode] = useState(false);
-  const [selectionDeletionRequested, setSelectionDeletionRequested] = useState(false);
+  const [selectionDeletion, setSelectionDeletion] = useState<FrozenSelectionDeletion | null>(null);
+  // Even navigation to another history entry with the same filter should not
+  // carry a destructive confirmation. It can always be explicitly reopened.
+  const selectionDeletionScope = `${location.key}:${selectionSignature}`;
+  const activeSelectionDeletion =
+    selectionDeletion &&
+    isCurrentSelectionDeletion(selectionDeletion, selectionDeletionScope, selectedIDs)
+      ? selectionDeletion
+      : null;
+  if (selectionDeletion && !activeSelectionDeletion) {
+    setSelectionDeletion(null);
+  }
   const thumbnailRecovery = useThumbnailRecovery();
 
   useEffect(() => {
@@ -372,12 +399,14 @@ export function GalleryRoute() {
   useEffect(() => {
     if (assetId || !returnFocusAssetID) return;
     const focusID = returnFocusAssetID;
-    returnFocusAssetID = null;
-    requestAnimationFrame(() => {
-      document
-        .querySelector<HTMLElement>(`[data-asset-focus="${CSS.escape(focusID)}"]`)
-        ?.focus({ preventScroll: true });
+    const frame = requestAnimationFrame(() => {
+      if (returnFocusAssetID !== focusID) return;
+      returnFocusAssetID = null;
+      const workspace = workspaceRef.current;
+      const heading = galleryHeadingRef.current;
+      if (workspace && heading) restoreGalleryViewerFocus(workspace, focusID, heading);
     });
+    return () => cancelAnimationFrame(frame);
   }, [assetId]);
 
   const selectedAssetIDs = useMemo(() => [...selectedIDs], [selectedIDs]);
@@ -449,21 +478,44 @@ export function GalleryRoute() {
     },
   });
 
+  const tagFeedbackScope = useMemo(
+    () => ({
+      historyKey: location.key,
+      assetId,
+      selectionSignature,
+      selectedIDs,
+      effectiveSelectedTagID,
+    }),
+    [location.key, assetId, selectionSignature, selectedIDs, effectiveSelectedTagID],
+  );
+  const activeTagFeedbackScope = useRef<typeof tagFeedbackScope | null>(null);
+  useLayoutEffect(() => {
+    activeTagFeedbackScope.current = tagFeedbackScope;
+    return () => {
+      activeTagFeedbackScope.current = null;
+    };
+  }, [tagFeedbackScope]);
+
   const tagMutation = useMutation({
-    mutationFn: ({
-      tagID,
-      assetIDs,
-      action,
-      operationID,
-    }: {
+    mutationFn: async (request: {
       tagID: string;
       assetIDs: string[];
       action: TagDecisionAction;
-      operationID?: string;
-    }) => applyTagDecision(tagID, assetIDs, action, operationID),
-    onSuccess: (response, variables) => {
-      setUndoID(response.undoID);
-      setStatusMessage(`已更新 ${String(response.appliedAssetCount)} 项标签决定。`);
+      operationID: string;
+      feedbackScope: typeof tagFeedbackScope;
+    }) => {
+      const { tagID, assetIDs, action, operationID } = request;
+      return galleryTagReceiptFeedback(
+        await applyTagDecision(tagID, assetIDs, action, operationID),
+        request,
+      );
+    },
+    onSuccess: (feedback, variables) => {
+      const isCurrentScope = activeTagFeedbackScope.current === variables.feedbackScope;
+      setUndoID((current) => nextGalleryTagUndoID(current, feedback, isCurrentScope));
+      if (feedback.complete && isCurrentScope) setStatusMessage(feedback.message);
+      // A receipt does not identify which rows changed (or their current decisions).
+      // Refresh even after an empty, suspect or out-of-scope receipt.
       void queryClient.invalidateQueries({ queryKey: ['assets'] });
       void queryClient.invalidateQueries({ queryKey: ['tag-selection'] });
       for (const id of variables.assetIDs) {
@@ -494,15 +546,21 @@ export function GalleryRoute() {
     },
   });
 
-  const undoMutation = useMutation({
-    mutationFn: (id: string) => undoTagDecision(id),
-    onSuccess: (response) => {
-      setUndoID(null);
-      setStatusMessage(`已撤销并恢复 ${String(response.restoredAssetCount)} 项。`);
-      void queryClient.invalidateQueries({ queryKey: ['assets'] });
-      void queryClient.invalidateQueries({ queryKey: ['asset'] });
-      void queryClient.invalidateQueries({ queryKey: ['tag-selection'] });
-    },
+  const undoFeedbackScope = useMemo(
+    () => ({
+      historyKey: location.key,
+      assetId,
+      selectionSignature,
+      selectedIDs,
+      effectiveSelectedTagID,
+    }),
+    [location.key, assetId, selectionSignature, selectedIDs, effectiveSelectedTagID],
+  );
+  const undoMutation = useGalleryTagUndo({
+    scope: undoFeedbackScope,
+    undoID,
+    setUndoID,
+    onFeedback: setStatusMessage,
   });
 
   const embeddingMutation = useMutation({
@@ -741,25 +799,49 @@ export function GalleryRoute() {
     }
   }
 
+  async function submitGalleryTagDecision(
+    tagID: string,
+    assetIDs: string[],
+    action: TagDecisionAction,
+    operationID?: string,
+  ): Promise<GalleryTagDecisionResult> {
+    setStatusMessage('');
+    try {
+      const feedback = await tagMutation.mutateAsync({
+        tagID,
+        assetIDs,
+        action,
+        operationID: operationID ?? crypto.randomUUID(),
+        feedbackScope: tagFeedbackScope,
+      });
+      if (!feedback.complete) {
+        // Some rows may already be committed; surface the receipt but don't resubmit.
+        return { applied: false, message: feedback.message, retryable: false };
+      }
+      return {
+        applied: true,
+        freshlyConfirmed:
+          feedback.undoAction === 'replace' && activeTagFeedbackScope.current === tagFeedbackScope,
+      };
+    } catch (error) {
+      return {
+        applied: false,
+        message: errorMessage(error),
+        retryable: isGalleryTagDecisionRetryable(error),
+      };
+    }
+  }
+
   async function applyDecision(
     tagID: string,
     assetIDs: string[],
     action: TagDecisionAction,
     operationID?: string,
   ) {
-    setStatusMessage('');
-    try {
-      await tagMutation.mutateAsync({
-        tagID,
-        assetIDs,
-        action,
-        ...(operationID ? { operationID } : {}),
-      });
-      return true;
-    } catch (error) {
-      setStatusMessage(errorMessage(error));
-      return false;
-    }
+    const result = await submitGalleryTagDecision(tagID, assetIDs, action, operationID);
+    if (!result.applied && activeTagFeedbackScope.current === tagFeedbackScope)
+      setStatusMessage(result.message);
+    return result.applied && result.freshlyConfirmed === true;
   }
 
   async function createAndApplyTag(name: string, assetIDs: string[], operationID: string) {
@@ -768,10 +850,7 @@ export function GalleryRoute() {
   }
 
   function undoLastTagDecision() {
-    if (!undoID) return;
-    void undoMutation.mutateAsync(undoID).catch((error: unknown) => {
-      setStatusMessage(errorMessage(error));
-    });
+    undoMutation.submit();
   }
 
   function openAsset(id: string) {
@@ -792,29 +871,40 @@ export function GalleryRoute() {
   }
 
   function closeViewer() {
+    if (assetId) returnFocusAssetID = assetId;
     if (locationState.fromGallery) void navigate(-1);
     else void navigate(favoritesOnly ? '/gallery/favorites' : '/gallery', { replace: true });
   }
 
-  const applyDecisionRef = useRef(applyDecision);
+  function requestSelectionDeletion() {
+    if (assetId || deletionMutation.isPending) return;
+    setSelectionDeletion(freezeSelectionDeletion(selectionDeletionScope, selectedIDs));
+  }
+
+  const submitGalleryTagDecisionRef = useRef(submitGalleryTagDecision);
   const inspectorActionsRef = useRef({
     clear: clearSelection,
-    delete: () => setSelectionDeletionRequested(true),
+    delete: requestSelectionDeletion,
     favorite: applyFavorite,
     open: openAsset,
   });
   useEffect(() => {
-    applyDecisionRef.current = applyDecision;
+    submitGalleryTagDecisionRef.current = submitGalleryTagDecision;
     inspectorActionsRef.current = {
       clear: clearSelection,
-      delete: () => setSelectionDeletionRequested(true),
+      delete: requestSelectionDeletion,
       favorite: applyFavorite,
       open: openAsset,
     };
   });
   const applyInspectorDecision = useCallback(
-    (tagID: string, assetIDs: string[], action: TagDecisionAction, operationID: string) =>
-      applyDecisionRef.current(tagID, assetIDs, action, operationID),
+    (request: FrozenGalleryTagDecision) =>
+      submitGalleryTagDecisionRef.current(
+        request.tagID,
+        [...request.assetIDs],
+        request.action,
+        request.operationID,
+      ),
     [],
   );
   const clearInspectorSelection = useCallback(() => inspectorActionsRef.current.clear(), []);
@@ -828,6 +918,15 @@ export function GalleryRoute() {
     (assetID: string) => inspectorActionsRef.current.open(assetID),
     [],
   );
+  const inspectorDecisionScope = useMemo(
+    () =>
+      galleryTagDecisionScopeKey(
+        location.key,
+        selectionSignature,
+        selectedAssets.map((asset) => asset.id),
+      ),
+    [location.key, selectedAssets, selectionSignature],
+  );
   const workspaceInspector = useMemo(
     () =>
       selectedAssets.length
@@ -839,6 +938,7 @@ export function GalleryRoute() {
                 : `${selectedAssets.length.toLocaleString('zh-CN')} 项选择`,
             content: (
               <GallerySelectionInspector
+                key={inspectorDecisionScope}
                 aggregates={selectionAggregate.data ?? []}
                 assets={selectedAssets}
                 mutationPending={mutationPending || selectionAggregate.isFetching}
@@ -861,6 +961,7 @@ export function GalleryRoute() {
       clearInspectorSelection,
       deleteInspectorSelection,
       favoriteInspectorSelection,
+      inspectorDecisionScope,
       mutationPending,
       openInspectorAsset,
       selectedAssets,
@@ -872,9 +973,11 @@ export function GalleryRoute() {
   useWorkspaceInspector(workspaceInspector);
 
   return (
-    <section className="gallery-workspace" aria-labelledby="gallery-title">
+    <section className="gallery-workspace" aria-labelledby="gallery-title" ref={workspaceRef}>
       <div className="gallery-heading">
-        <h2 id="gallery-title">{favoritesOnly ? '我的收藏' : '全部照片'}</h2>
+        <h2 id="gallery-title" ref={galleryHeadingRef} tabIndex={-1}>
+          {favoritesOnly ? '我的收藏' : '全部照片'}
+        </h2>
         {thumbnailRecovery.recovering ? (
           <span className="thumbnail-recovery-status" role="status">
             正在恢复可见缩略图…
@@ -1045,7 +1148,7 @@ export function GalleryRoute() {
               setStatusMessage(errorMessage(error));
             })
           }
-          onDelete={() => setSelectionDeletionRequested(true)}
+          onDelete={requestSelectionDeletion}
           onSelectedTagChange={setSelectedTagID}
           onTagDecision={(action) =>
             void applyDecision(effectiveSelectedTagID, selectedAssetIDs, action)
@@ -1057,12 +1160,16 @@ export function GalleryRoute() {
         />
       ) : null}
 
-      {selectionDeletionRequested && selectedAssetIDs.length > 0 ? (
+      {activeSelectionDeletion ? (
         <AssetDeletionDialog
-          fileName={`${String(selectedAssetIDs.length)} 个所选项目`}
-          onCancel={() => setSelectionDeletionRequested(false)}
+          fileName={`${String(activeSelectionDeletion.assetIDs.length)} 个所选项目`}
+          onCancel={() => {
+            setSelectionDeletion((current) =>
+              current === activeSelectionDeletion ? null : current,
+            );
+          }}
           onConfirm={async () => {
-            await deletionMutation.mutateAsync(selectedAssetIDs);
+            await deletionMutation.mutateAsync([...activeSelectionDeletion.assetIDs]);
           }}
         />
       ) : null}
@@ -1091,7 +1198,14 @@ export function GalleryRoute() {
           onDismissStatus={() => setStatusMessage('')}
           onFavorite={(id, isFavorite) => applyFavorite([id], isFavorite)}
           onNavigate={navigateViewer}
-          onTagDecision={applyDecision}
+          onTagDecision={(request) =>
+            submitGalleryTagDecision(
+              request.tagID,
+              [...request.assetIDs],
+              request.action,
+              request.operationID,
+            )
+          }
           onUndo={undoLastTagDecision}
           previousAsset={previousViewerAsset}
           statusMessage={statusMessage}

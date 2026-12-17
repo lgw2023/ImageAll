@@ -16,9 +16,9 @@ struct LibrarySlimmingClusterPresentation: Identifiable, Equatable, Sendable {
 
     var memberCountCaption: String {
         if isHistoricalProcessedRecord {
-            return "原 \(originalMemberCount) 张 · 现 \(memberAssetIDs.count) 张可查看"
+            return "原 \(originalMemberCount) 项 · 现 \(memberAssetIDs.count) 项可查看"
         }
-        return "\(memberAssetIDs.count) 张"
+        return "\(memberAssetIDs.count) \(mediaKind == .video ? "段" : "张")"
     }
 
     var kindTitle: String {
@@ -27,7 +27,7 @@ struct LibrarySlimmingClusterPresentation: Identifiable, Equatable, Sendable {
         }
         if mediaKind == .video {
             switch kind {
-            case .byteIdentical: return "完全相同视频"
+            case .byteIdentical: return "视频原件相同"
             case .perceptualDuplicate: return "代表缩略图重复"
             case .nearDuplicateScene: return "相似视频（按代表缩略图）"
             }
@@ -46,7 +46,7 @@ struct LibrarySlimmingClusterPresentation: Identifiable, Equatable, Sendable {
         if mediaKind == .video {
             switch kind {
             case .byteIdentical:
-                return "完整视频文件一致"
+                return "完整原件字节一致 · 编辑效果可能不同"
             case .perceptualDuplicate:
                 return String(format: "代表缩略图匹配度 %.0f%%", score * 100)
             case .nearDuplicateScene:
@@ -193,6 +193,7 @@ struct LibrarySlimmingAnalysisJobPresentation: Identifiable, Equatable, Sendable
     let mediaKind: MediaKind
     let state: JobState
     let controlRequest: JobControlRequest
+    let scanProgress: LibrarySlimmingScanProgress?
     let progress: JobProgress
     let attempts: Int
     let maxAttempts: Int
@@ -266,14 +267,14 @@ struct LibrarySlimmingAnalysisJobPresentation: Identifiable, Equatable, Sendable
         else {
             return nil
         }
-        guard let mapped = LibrarySlimmingJobProgressPresentation.scanProgress(
+        guard let mapped = scanProgress ?? LibrarySlimmingJobProgressPresentation.scanProgress(
             completed: progress.completed,
             progressTotal: progressTotal,
             memberCount: memberCount
         ) else {
             return nil
         }
-        return "\(mapped.completed)/\(mapped.total)"
+        return mapped.caption
     }
 
     var createdCaption: String {
@@ -287,6 +288,7 @@ struct LibrarySlimmingAnalysisJobPresentation: Identifiable, Equatable, Sendable
         mediaKind = summary.mediaKind
         state = summary.state
         controlRequest = summary.controlRequest
+        scanProgress = summary.scanProgress
         progress = summary.progress
         attempts = summary.attempts
         maxAttempts = summary.maxAttempts
@@ -453,6 +455,7 @@ private struct LibrarySlimmingClusterListRefreshModifier: ViewModifier {
 }
 
 struct LibrarySlimmingWorkspaceView: View {
+    var motion = InteractionMotion()
     @ObservedObject var model: LibraryWorkspaceModel
     let onReturnToLibrary: () -> Void
     @FocusState private var keyboardFocused: Bool
@@ -498,7 +501,7 @@ struct LibrarySlimmingWorkspaceView: View {
                                     clusterDetail
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
-                                .animation(.easeInOut(duration: 0.16), value: showsAnalysisNavigator)
+                                .animation(motion.presentation, value: showsAnalysisNavigator)
                             }
                         }
                     }
@@ -508,7 +511,7 @@ struct LibrarySlimmingWorkspaceView: View {
                 LibrarySlimmingQuickLookView(
                     model: model,
                     navigation: navigation,
-                    onRequestDelete: requestFastDeleteFromPreview
+                    onRequestRecycle: requestMoveToRecycleFromPreview
                 )
                 .transition(.opacity)
                 .zIndex(10)
@@ -516,7 +519,8 @@ struct LibrarySlimmingWorkspaceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle("图库瘦身")
-        .accessibilityLabel("图库瘦身工作台")
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("librarySlimmingWorkspace")
         .focusable()
         .focused($keyboardFocused)
         .focusEffectDisabled()
@@ -555,6 +559,8 @@ struct LibrarySlimmingWorkspaceView: View {
             action: handlePreviewNavigationKeyPress
         )
         .onKeyPress(.delete, action: handleMoveToRecycleKeyPress)
+        // macOS Backspace can arrive as DEL (U+007F), distinct from .delete (U+0008).
+        .onKeyPress(KeyEquivalent("\u{7F}"), action: handleMoveToRecycleKeyPress)
         .onKeyPress(.deleteForward, action: handleMoveToRecycleKeyPress)
         .task {
             await model.refreshLibrarySlimmingAnalysisJobs()
@@ -616,6 +622,15 @@ struct LibrarySlimmingWorkspaceView: View {
             if let plan = identicalCleanupPlan {
                 LibrarySlimmingIdenticalCleanupConfirmationSheet(
                     plan: plan,
+                    onInspect: { assetID in
+                        guard let decision = plan.decisions.first(where: {
+                            ($0.retainedAssetIDs + $0.assetIDsToRecycle).contains(assetID)
+                        }) else { return }
+                        identicalCleanupPlan = nil
+                        model.selectLibrarySlimmingCluster(decision.clusterID)
+                        model.selectLibrarySlimmingMember(assetID, additive: false)
+                        model.toggleLibrarySlimmingPreview()
+                    },
                     onFastDelete: {
                         identicalCleanupPlan = nil
                         Task {
@@ -651,43 +666,37 @@ struct LibrarySlimmingWorkspaceView: View {
             if let report = model.librarySlimmingIdenticalCleanupPostDeleteReport {
                 LibrarySlimmingIdenticalCleanupVerificationSheet(
                     report: report,
+                    mediaKind: model.selectedMediaKind,
                     onDismiss: {
                         model.dismissLibrarySlimmingIdenticalCleanupPostDeleteReport()
                     }
                 )
             }
         }
-        .confirmationDialog(
-            "立即永久删除",
+        .sheet(
             isPresented: Binding(
                 get: { confirmPurgeEntryID != nil },
                 set: { if !$0 { confirmPurgeEntryID = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("永久删除", role: .destructive) {
-                if let id = confirmPurgeEntryID {
-                    Task { await model.purgeLibrarySlimmingRecycleEntry(id) }
-                }
-                confirmPurgeEntryID = nil
-            }
-            .persistentHelp(
-                model.selectedMediaKind == .video
-                    ? "永久删除回收站中的这个文件夹视频；此操作不可撤销。"
-                    : "永久删除回收站中的这张文件夹原图；此操作不可撤销。"
             )
-            Button("取消", role: .cancel) {
-                confirmPurgeEntryID = nil
-            }
-            .persistentHelp("关闭确认窗口并保留回收站中的媒体。")
-        } message: {
-            if let entryID = confirmPurgeEntryID,
-               let entry = model.librarySlimmingRecycleEntries.first(where: { $0.id == entryID }),
-               model.favoriteState(for: entry.assetID).isDeletionProtected
+        ) {
+            if let id = confirmPurgeEntryID,
+               let entry = model.librarySlimmingRecycleEntries.first(where: { $0.id == id })
             {
-                Text("此项目有红心保护。再次确认仍会永久删除原始媒体文件，且不可撤销。")
+                LibrarySlimmingPurgeConfirmationSheet(
+                    isFavoriteProtected: model.favoriteState(for: entry.assetID).isDeletionProtected,
+                    onConfirm: {
+                        confirmPurgeEntryID = nil
+                        Task { await model.purgeLibrarySlimmingRecycleEntry(id) }
+                    },
+                    onCancel: { confirmPurgeEntryID = nil }
+                )
             } else {
-                Text("此操作不可撤销，将删除回收站中的原始媒体文件。")
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("此回收记录已变化，没有执行删除。")
+                    Button("关闭") { confirmPurgeEntryID = nil }
+                        .keyboardShortcut(.defaultAction)
+                }
+                .padding(20)
             }
         }
     }
@@ -745,7 +754,9 @@ struct LibrarySlimmingWorkspaceView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.canAnalyzeLibrarySlimmingCatalog)
                     .persistentHelp(
-                        "\(model.librarySlimmingCatalogSourceScopeCaption)；不会取消已有分析记录"
+                        model.selectedMediaKind == .video
+                            ? "读取文件夹视频及本地 Photos 原始视频资源以检查原件重复，并分析代表帧相似；可暂停或取消，不自动下载云端原件。"
+                            : "\(model.librarySlimmingCatalogSourceScopeCaption)；不会取消已有分析记录"
                     )
 
                     catalogSourceMenu
@@ -772,43 +783,45 @@ struct LibrarySlimmingWorkspaceView: View {
                         .disabled(!model.canPrepareLibrarySlimmingIdenticalCleanup)
                         .persistentHelp(
                             model.librarySlimmingIdenticalCleanupDisabledReason
-                                ?? "处理原文件完全相同及视觉匹配 100% 的照片；每组保留文件最大、同大小时日期最早的一项。"
+                                ?? (model.selectedMediaKind == .video
+                                    ? "仅处理已核验原件相同的视频；保留全部红心及 Photos 已编辑项，其他组按大小、日期选择保留项。代表帧相似不自动清理。"
+                                    : "处理原文件完全相同及视觉匹配 100% 的照片；保留全部红心项，其他组按大小、日期选择保留项。")
                         )
                     }
 
                     if model.selectedLibrarySlimmingCluster != nil {
-                        Button(role: .destructive) {
-                            requestFastDeleteConfirmation()
+                        Button {
+                            requestMoveToRecycleConfirmation()
                         } label: {
                             if model.isMutatingLibrarySlimmingRecycle {
                                 ProgressView()
                                     .controlSize(.small)
                                 Text("正在处理…")
                             } else if model.selectedLibrarySlimmingMemberIDs.isEmpty {
-                                Label("快速清理", systemImage: "trash.fill")
+                                Label("移入可恢复回收站", systemImage: "trash")
                             } else {
                                 Label(
-                                    "快速清理 (\(model.selectedLibrarySlimmingRemovalCandidateCount))",
-                                    systemImage: "trash.fill"
+                                    "移入可恢复回收站 (\(model.selectedLibrarySlimmingRemovalCandidateCount))",
+                                    systemImage: "trash"
                                 )
                             }
                         }
                         .disabled(!model.canMoveSelectedLibrarySlimmingMembersToRecycle)
                         .persistentHelp(
                             model.librarySlimmingMoveToRecycleDisabledReason
-                                ?? "文件夹媒体将永久删除，使来源空间立即可回收；Photos 使用系统“最近删除”（⌫ / Delete）"
+                                ?? "可恢复回收：文件夹媒体进入 ImageAll 回收站，Photos 使用系统“最近删除”（⌫ / Delete）。"
                         )
 
                         Menu {
-                            Button("移入可恢复回收站") {
-                                requestMoveToRecycleConfirmation()
+                            Button("永久删除文件夹原件…", role: .destructive) {
+                                requestFastDeleteConfirmation()
                             }
-                            .persistentHelp("文件夹媒体复制到 ImageAll 回收站后再删除源文件，跨磁盘时可能较慢。")
+                            .persistentHelp("文件夹原件不可恢复；Photos 仍进入系统“最近删除”。")
                         } label: {
                             Label("更多", systemImage: "ellipsis.circle")
                         }
                         .disabled(!model.canMoveSelectedLibrarySlimmingMembersToRecycle)
-                        .persistentHelp("选择保留恢复能力的安全回收方式。")
+                        .persistentHelp("查看需要单独确认的进阶清理操作。")
                     }
 
                     Button {
@@ -823,7 +836,7 @@ struct LibrarySlimmingWorkspaceView: View {
                     .accessibilityLabel(showsAnalysisNavigator ? "隐藏分析记录" : "显示分析记录")
                     .persistentHelp(
                         showsAnalysisNavigator
-                            ? "隐藏分析记录与结果分组栏，让照片网格使用全部宽度。"
+                            ? "隐藏分析记录与结果分组栏，让媒体网格使用全部宽度。"
                             : "显示分析记录与结果分组栏。"
                     )
                 }
@@ -1035,14 +1048,17 @@ struct LibrarySlimmingWorkspaceView: View {
     }
 
     private func handleMoveToRecycleKeyPress() -> KeyPress.Result {
+        let responder = NSApp.keyWindow?.firstResponder
+        guard !(responder is NSTextView), !(responder is NSTextField)
+        else { return .ignored }
         if model.librarySlimmingPreviewAssetID != nil {
-            requestFastDeleteFromPreview()
+            requestMoveToRecycleFromPreview()
             return .handled
         }
         guard model.librarySlimmingWorkspaceTab == .clusters,
               model.canMoveSelectedLibrarySlimmingMembersToRecycle
         else { return .ignored }
-        requestFastDeleteConfirmation()
+        requestMoveToRecycleConfirmation()
         return .handled
     }
 
@@ -1051,7 +1067,11 @@ struct LibrarySlimmingWorkspaceView: View {
               model.librarySlimmingPreviewAssetID != nil
                 || !model.selectedLibrarySlimmingMemberIDs.isEmpty
         else { return .ignored }
-        model.toggleLibrarySlimmingPreview()
+        if model.librarySlimmingPreviewAssetID != nil, model.selectedMediaKind == .video {
+            model.videoViewingSession.togglePlayback()
+        } else {
+            model.toggleLibrarySlimmingPreview()
+        }
         return .handled
     }
 
@@ -1074,9 +1094,9 @@ struct LibrarySlimmingWorkspaceView: View {
         return .handled
     }
 
-    private func requestFastDeleteFromPreview() {
+    private func requestMoveToRecycleFromPreview() {
         guard model.prepareLibrarySlimmingPreviewDeletion() else { return }
-        confirmFastDelete = true
+        requestMoveToRecycleConfirmation()
     }
 
     private func requestFastDeleteConfirmation() {
@@ -1576,7 +1596,20 @@ struct LibrarySlimmingWorkspaceView: View {
             Task { await model.toggleFavorite(assetID: assetID) }
         }
         Divider()
-        Button("快速删除并释放空间 (\(moveCount))", role: .destructive) {
+        Button("移入可恢复回收站 (\(moveCount))") {
+            presentMoveToRecycle(for: assetID)
+        }
+        .disabled(
+            !model.supportsLibrarySlimmingRecycle
+                || model.isMutatingLibrarySlimmingRecycle
+                || moveCount == 0
+        )
+        .persistentHelp(
+            moveCount == 0
+                ? "所选项目均有红心保护；请先取消红心再回收。"
+                : "把当前媒体或已选媒体移入可恢复回收站；跨磁盘时可能较慢。"
+        )
+        Button("永久删除文件夹原件… (\(moveCount))", role: .destructive) {
             if !model.selectedLibrarySlimmingMemberIDs.contains(assetID) {
                 model.selectLibrarySlimmingMember(assetID, additive: false)
             }
@@ -1591,19 +1624,6 @@ struct LibrarySlimmingWorkspaceView: View {
             moveCount == 0
                 ? "所选项目均有红心保护；请先取消红心再删除。"
                 : "文件夹媒体会在身份核验后永久删除；Photos 仍由系统移入“最近删除”。"
-        )
-        Button("移入可恢复回收站 (\(moveCount))") {
-            presentMoveToRecycle(for: assetID)
-        }
-        .disabled(
-            !model.supportsLibrarySlimmingRecycle
-                || model.isMutatingLibrarySlimmingRecycle
-                || moveCount == 0
-        )
-        .persistentHelp(
-            moveCount == 0
-                ? "所选项目均有红心保护；请先取消红心再回收。"
-                : "把当前媒体或已选媒体移入可恢复回收站；跨磁盘时可能较慢。"
         )
     }
 
@@ -1729,9 +1749,7 @@ struct LibrarySlimmingWorkspaceView: View {
         let count = scope.count(in: entries)
 
         return Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                librarySlimmingRecycleScope = scope
-            }
+            librarySlimmingRecycleScope = scope
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: scope.systemImage)
@@ -1744,6 +1762,7 @@ struct LibrarySlimmingWorkspaceView: View {
                     .background(tint.opacity(isSelected ? 0.16 : 0.07), in: Capsule())
             }
             .font(.callout.weight(isSelected ? .semibold : .regular))
+            .animation(motion.feedback, value: isSelected)
             .foregroundStyle(isSelected ? tint : Color.primary)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -2229,6 +2248,7 @@ struct LibrarySlimmingWorkspaceView: View {
         switch problem {
         case .sourceAuthorizationRequired: "需要文件夹回收权限"
         case .sourceAuthorizationInvalid: "原有文件夹回收权限已失效"
+        case .migrationProtected: "迁移归档、恢复副本或备份受保护，未执行删除"
         case .sourceChanged: "来源文件已变化，已停止处理以避免误删"
         case .photosAuthorizationRequired: "需要 Apple Photos 完整读写权限"
         case .photosAssetNotFound: "Photos 中已找不到同一媒体，未提交删除"
@@ -2257,6 +2277,8 @@ struct LibrarySlimmingWorkspaceView: View {
             return switch entry.problem {
             case .sourceAuthorizationRequired, .sourceAuthorizationInvalid:
                 "原文件未因本次失败而被修改"
+            case .migrationProtected:
+                "此目录不能通过图库瘦身清理；重复分析不会解除保护"
             case .sourceChanged:
                 "原文件未删除；刷新来源并重新分析后再试"
             case .photosAuthorizationRequired,
@@ -2377,9 +2399,10 @@ struct LibrarySlimmingPreviewViewportState: Equatable {
 private struct LibrarySlimmingQuickLookView: View {
     @ObservedObject var model: LibraryWorkspaceModel
     let navigation: LibrarySlimmingPreviewNavigationPresentation
-    let onRequestDelete: () -> Void
+    let onRequestRecycle: () -> Void
     @State private var image: NSImage?
     @State private var loadFailed = false
+    @State private var videoIdentity: LibraryVideoViewingSession.Identity?
     @State private var viewport = LibrarySlimmingPreviewViewportState()
     @State private var lastDragTranslation: CGSize = .zero
 
@@ -2398,7 +2421,9 @@ private struct LibrarySlimmingQuickLookView: View {
                     quickLookToolbar
                     Spacer()
                     Text(
-                        "滚轮缩放  ·  放大后按住左键拖动  ·  空格 / Esc 退出  ·  ← → 切换  ·  Delete 删除"
+                        model.selectedMediaKind == .video
+                            ? "播放控件可拖动进度和调节音量  ·  Esc 退出  ·  ← → 切换"
+                            : "滚轮缩放  ·  放大后按住左键拖动  ·  空格 / Esc 退出  ·  ← → 切换  ·  Delete 移入回收站"
                     )
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.78))
@@ -2410,7 +2435,7 @@ private struct LibrarySlimmingQuickLookView: View {
 
                 HStack {
                     navigationButton(
-                        title: "上一张",
+                        title: model.selectedMediaKind == .video ? "上一段" : "上一张",
                         systemImage: "chevron.left",
                         isEnabled: navigation.canMovePrevious
                     ) {
@@ -2418,7 +2443,7 @@ private struct LibrarySlimmingQuickLookView: View {
                     }
                     Spacer()
                     navigationButton(
-                        title: "下一张",
+                        title: model.selectedMediaKind == .video ? "下一段" : "下一张",
                         systemImage: "chevron.right",
                         isEnabled: navigation.canMoveNext
                     ) {
@@ -2444,13 +2469,27 @@ private struct LibrarySlimmingQuickLookView: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("librarySlimmingQuickLook")
-        .accessibilityLabel("图库瘦身大图预览，当前缩放 \(zoomPercentage)%")
-        .task(id: navigation.assetID) {
+        .accessibilityLabel(model.selectedMediaKind == .video
+            ? "图库瘦身视频预览" : "图库瘦身大图预览，当前缩放 \(zoomPercentage)%")
+        .task(id: "\(navigation.assetID):\(model.selectedMediaKind)") {
             image = nil
+            videoIdentity = nil
             loadFailed = false
             viewport = LibrarySlimmingPreviewViewportState()
             lastDragTranslation = .zero
+            if model.selectedMediaKind == .video {
+                do {
+                    let identity = try await model.videoViewingIdentity(assetID: navigation.assetID)
+                    guard !Task.isCancelled else { return }
+                    videoIdentity = identity
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    loadFailed = true
+                }
+                return
+            }
             guard let data = await model.previewData(assetID: navigation.assetID),
                   let decoded = NSImage(data: data)
             else {
@@ -2466,7 +2505,9 @@ private struct LibrarySlimmingQuickLookView: View {
     private var quickLookToolbar: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("第 \(navigation.position) 张，共 \(navigation.totalCount) 张")
+                Text(model.selectedMediaKind == .video
+                    ? "第 \(navigation.position) 段，共 \(navigation.totalCount) 段"
+                    : "第 \(navigation.position) 张，共 \(navigation.totalCount) 张")
                     .font(.headline)
                 if let sourceName = navigation.sourceName {
                     Text(sourceName)
@@ -2482,19 +2523,21 @@ private struct LibrarySlimmingQuickLookView: View {
             ) {
                 Task { await model.toggleFavorite(assetID: navigation.assetID) }
             }
-            Text("\(zoomPercentage)%")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.78))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(.white.opacity(0.12), in: Capsule())
-                .accessibilityLabel("当前缩放 \(zoomPercentage)%")
-            Button(role: .destructive, action: onRequestDelete) {
-                Label("删除", systemImage: "trash")
+            if model.selectedMediaKind == .image {
+                Text("\(zoomPercentage)%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.78))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.12), in: Capsule())
+                    .accessibilityLabel("当前缩放 \(zoomPercentage)%")
+            }
+            Button(action: onRequestRecycle) {
+                Label("移入回收站", systemImage: "trash")
             }
             .buttonStyle(.bordered)
-            .tint(.red)
-            .accessibilityHint("保持预览并打开当前照片的快速删除确认")
+            .accessibilityHint(model.selectedMediaKind == .video
+                ? "可恢复回收当前预览的视频" : "可恢复回收当前预览的照片")
             Button {
                 model.closeLibrarySlimmingPreview()
             } label: {
@@ -2502,7 +2545,8 @@ private struct LibrarySlimmingQuickLookView: View {
             }
             .buttonStyle(.bordered)
             .keyboardShortcut(.cancelAction)
-            .accessibilityHint("关闭大图预览并保留当前照片选择")
+            .accessibilityHint(model.selectedMediaKind == .video
+                ? "关闭视频预览并保留当前视频选择" : "关闭大图预览并保留当前照片选择")
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
@@ -2512,7 +2556,17 @@ private struct LibrarySlimmingQuickLookView: View {
 
     @ViewBuilder
     private func previewContent(viewportSize: CGSize) -> some View {
-        if let image {
+        if model.selectedMediaKind == .video {
+            if let videoIdentity, videoIdentity.assetID == navigation.assetID {
+                LibraryVideoViewer(assetID: videoIdentity.assetID, contentRevision: videoIdentity.revision, model: model)
+                    .frame(width: viewportSize.width, height: viewportSize.height)
+            } else if loadFailed {
+                ContentUnavailableView("无法读取视频身份", systemImage: "exclamationmark.triangle",
+                    description: Text("请检查来源连接并重新打开预览；未使用过期修订号发起播放或分析。"))
+            } else {
+                ProgressView("正在读取视频信息…")
+            }
+        } else if let image {
             let fittedImageSize = Self.fittedImageSize(for: image, in: viewportSize)
             ZStack {
                 Image(nsImage: image)
@@ -2680,8 +2734,8 @@ struct LibrarySlimmingInspectorView: View {
                     .font(.headline)
                 Text(
                     model.selectedMediaKind == .video
-                        ? "按代表缩略图查找视觉重复或相似的视频。文件夹资产默认快速永久删除以释放来源空间，也可选择 ImageAll 的 30 天可恢复回收；Photos 使用系统“最近删除”。"
-                        : "查找相同与相似照片。文件夹资产默认快速永久删除以释放来源空间，也可选择 ImageAll 的 30 天可恢复回收；Photos 使用系统“最近删除”。"
+                        ? "新分析读取文件夹视频与本地 Photos 原始视频资源，同时按代表帧查找视觉相似。Photos 原件不可用时跳过并说明，不自动下载。Photos 的原件相同不保证编辑结果相同；清理前会重新核验原件，Photos 已编辑视频始终保留。"
+                        : "查找相同与相似照片。文件夹资产默认移入 ImageAll 的 30 天可恢复回收站；Photos 使用系统“最近删除”。永久删除文件夹原件是单独的进阶操作。"
                 )
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -2917,13 +2971,21 @@ private struct SlimmingThumbnailCell: View {
             }
             .overlay(alignment: .topLeading) {
                 if model.selectedMediaKind == .video {
-                    Image(systemName: "play.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(7)
-                        .background(.black.opacity(0.68), in: Circle())
-                        .padding(7)
-                        .accessibilityLabel("视频代表缩略图")
+                    Button {
+                        model.selectLibrarySlimmingMember(assetID, additive: false)
+                        model.toggleLibrarySlimmingPreview()
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(7)
+                            .background(.black.opacity(0.68), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isPendingRecycle)
+                    .padding(7)
+                    .accessibilityLabel("播放视频")
+                    .accessibilityIdentifier("slimmingVideoPreview-\(assetID.uuidString)")
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -2943,13 +3005,13 @@ private struct SlimmingThumbnailCell: View {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(.white)
-                            Text("正在移动")
+                            Text("正在处理")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.white)
                         }
                     }
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel("正在安全移入回收站")
+                    .accessibilityLabel("正在处理删除或回收，请等待结果")
                 }
             }
         }
@@ -3089,11 +3151,11 @@ struct LibraryFastDeleteConfirmationSheet: View {
     let onConfirm: () -> Void
     let onCancel: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var deleteButtonFocused: Bool
+    @FocusState private var cancelButtonFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("快速删除并释放空间", systemImage: "externaldrive.badge.minus")
+            Label("永久删除文件夹原件", systemImage: "externaldrive.badge.minus")
                 .font(.headline)
                 .foregroundStyle(.red)
             Text(
@@ -3103,7 +3165,7 @@ struct LibraryFastDeleteConfirmationSheet: View {
             .fixedSize(horizontal: false, vertical: true)
             if favoriteCount > 0 {
                 Label(
-                    "将保留 \(favoriteCount) 项红心，只快速删除其余 \(selectedCount) 项。",
+                    "将保留 \(favoriteCount) 项红心，只处理其余 \(selectedCount) 项。",
                     systemImage: "heart.fill"
                 )
                 .foregroundStyle(.secondary)
@@ -3114,37 +3176,169 @@ struct LibraryFastDeleteConfirmationSheet: View {
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("取消") {
-                    onCancel()
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
+                Button("取消", role: .cancel, action: cancel)
+                    .focused($cancelButtonFocused)
+                    .keyboardShortcut(.defaultAction)
                 Button(
                     mediaKind == .video
-                        ? "永久删除（\(selectedCount) 个）"
-                        : "永久删除（\(selectedCount) 张）",
+                        ? "执行删除（\(selectedCount) 个）"
+                        : "执行删除（\(selectedCount) 张）",
                     role: .destructive
                 ) {
                     onConfirm()
                     dismiss()
                 }
-                .focused($deleteButtonFocused)
-                .keyboardShortcut(.defaultAction)
-                .persistentHelp("永久删除文件夹原始媒体并释放来源空间；此操作不可撤销。")
+                .persistentHelp("永久删除文件夹原始媒体；Photos 移入系统“最近删除”。")
             }
         }
         .padding(20)
         .frame(width: 460)
-        .defaultFocus($deleteButtonFocused, true, priority: .userInitiated)
+        .defaultFocus($cancelButtonFocused, true, priority: .userInitiated)
+        .onExitCommand(perform: cancel)
+    }
+
+    private func cancel() {
+        onCancel()
+        dismiss()
     }
 }
 
-private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
+private struct LibrarySlimmingPurgeConfirmationSheet: View {
+    let isFavoriteProtected: Bool
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var cancelButtonFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("立即永久删除", systemImage: "trash")
+                .font(.headline)
+                .foregroundStyle(.red)
+            Text(isFavoriteProtected
+                ? "此项目有红心保护。继续将永久删除原始媒体文件，无法撤销。"
+                : "继续将永久删除回收站中的原始媒体文件，无法撤销。")
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel, action: cancel)
+                    .focused($cancelButtonFocused)
+                    .keyboardShortcut(.defaultAction)
+                Button("永久删除", role: .destructive) {
+                    onConfirm()
+                    dismiss()
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .defaultFocus($cancelButtonFocused, true, priority: .userInitiated)
+        .onExitCommand(perform: cancel)
+    }
+
+    private func cancel() {
+        onCancel()
+        dismiss()
+    }
+}
+
+struct LibrarySlimmingCleanupMemberPresentation: Identifiable, Equatable {
+    let id: UUID
+    let groupNumber: Int
+    let fileName: String
+    let sourceName: String
+    let evidenceCaption: String
+    let sizeCaption: String
+    let durationCaption: String
+    let dateCaption: String
+    let isRetained: Bool
+    let reason: String
+
+    static func rows(plan: LibrarySlimmingIdenticalCleanupPlan) -> [Self] {
+        let proofs = Dictionary(plan.assetProofs.map { ($0.assetID, $0) }, uniquingKeysWith: { first, _ in first })
+        return plan.decisions.enumerated().flatMap { index, decision in
+            (decision.retainedAssetIDs + decision.assetIDsToRecycle).map { id in
+                let proof = proofs[id]
+                let retained = decision.retainedAssetIDs.contains(id)
+                var protections: [String] = []
+                if decision.favoriteRetainedAssetIDs.contains(id) { protections.append("红心保护") }
+                if decision.editProtectedRetainedAssetIDs.contains(id) { protections.append("Photos 已编辑，保留编辑结果") }
+                let reason: String
+                if !protections.isEmpty { reason = protections.joined(separator: "；") }
+                else if retained { reason = "按大小、日期、稳定顺序选为保留项" }
+                else { reason = decision.matchKind == .byteIdentical
+                    ? "原件字节相同；组内已有保留副本" : "照片视觉匹配 100%；组内已有保留项" }
+                return Self(id: id, groupNumber: index + 1,
+                    fileName: proof?.fileName ?? "媒体 \(id.uuidString.prefix(8))",
+                    sourceName: proof?.sourceDisplayName ?? "来源未记录",
+                    evidenceCaption: proof?.sourceKind == .photos ? "Photos 原始资源" : "文件夹原件",
+                    sizeCaption: proof?.encodedByteCount.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "大小未记录",
+                    durationCaption: proof?.mediaKind == .video
+                        ? (proof?.durationMs.map { VideoDurationText.format(milliseconds: $0) } ?? "时长未记录") : "照片",
+                    dateCaption: proof?.mediaDateMs.map {
+                        Date(timeIntervalSince1970: Double($0) / 1000).formatted(date: .numeric, time: .omitted)
+                    } ?? "日期未记录",
+                    isRetained: retained, reason: reason)
+            }
+        }
+    }
+}
+
+struct LibrarySlimmingCleanupComparisonView: View {
     let plan: LibrarySlimmingIdenticalCleanupPlan
+    var onInspect: (UUID) -> Void = { _ in }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("逐项核对去留").font(.headline)
+            Text("同组逐项比较来源、大小和时长。点“查看”可返回媒体预览；查看后请重新打开清理方案。")
+                .font(.caption).foregroundStyle(.secondary)
+            LazyVStack(spacing: 0) {
+                ForEach(LibrarySlimmingCleanupMemberPresentation.rows(plan: plan)) { row in
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(row.fileName).font(.callout.weight(.medium)).lineLimit(2)
+                            Text("第 \(row.groupNumber) 组 · \(row.evidenceCaption)")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Text(row.sourceName).font(.caption).lineLimit(2)
+                            .frame(width: 92, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.sizeCaption).font(.caption.weight(.medium))
+                            Text(row.durationCaption).font(.caption)
+                            Text(row.dateCaption).font(.caption2).foregroundStyle(.secondary)
+                        }.frame(width: 92, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label(row.isRetained ? "保留" : "将清理",
+                                  systemImage: row.isRetained ? "checkmark.shield" : "trash")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(row.isRetained ? .green : .orange)
+                            Text(row.reason).font(.caption2).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }.frame(width: 164, alignment: .leading)
+                        Button("查看") { onInspect(row.id) }.buttonStyle(.bordered)
+                            .accessibilityLabel("查看 \(row.fileName)")
+                    }
+                    .padding(12)
+                    .background(row.isRetained ? Color.green.opacity(0.045) : Color.orange.opacity(0.045))
+                    .accessibilityElement(children: .contain)
+                    Divider()
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
+        }
+    }
+}
+
+struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
+    let plan: LibrarySlimmingIdenticalCleanupPlan
+    var onInspect: (UUID) -> Void = { _ in }
     let onFastDelete: () -> Void
     let onRecoverableRecycle: () -> Void
     let onCancel: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var cancelButtonFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3152,9 +3346,10 @@ private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
                 VStack(alignment: .leading, spacing: 20) {
                     header
                     runtimeMetrics
-                    charts
+                    LibrarySlimmingCleanupComparisonView(plan: plan, onInspect: onInspect)
                     cleanupRules
                     notices
+                    DisclosureGroup("查看统计图") { charts }
                 }
                 .padding(24)
             }
@@ -3162,31 +3357,30 @@ private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
             Divider()
 
             HStack {
-                Text("文件夹可快速永久删除以释放空间，也可选择较慢的可恢复回收。")
+                Text("建议先可恢复回收；永久删除文件夹原件后无法恢复。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("取消") {
-                    cancel()
-                }
-                .keyboardShortcut(.cancelAction)
-                Button("可恢复回收") {
-                    recoverableRecycle()
-                }
-                .persistentHelp("文件夹媒体复制到 ImageAll 回收站；跨磁盘时可能较慢。")
-                Button(
-                    "快速清理 \(plan.assetIDsToRecycle.count.formatted()) 张",
-                    role: .destructive
-                ) {
+                Button("执行永久删除", role: .destructive) {
                     fastDelete()
                 }
-                .keyboardShortcut(.defaultAction)
                 .persistentHelp("文件夹媒体直接永久删除并释放来源空间；Photos 进入系统“最近删除”。")
+                Button("可恢复回收 \(plan.assetIDsToRecycle.count.formatted()) 项") {
+                    recoverableRecycle()
+                }
+                .persistentHelp("文件夹媒体进入 ImageAll 回收站；Photos 进入系统“最近删除”。")
+                Button("取消", role: .cancel, action: cancel)
+                    .focused($cancelButtonFocused)
+                    .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
         }
         .frame(width: 820, height: 720)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("slimmingIdenticalCleanupConfirmation")
+        .defaultFocus($cancelButtonFocused, true, priority: .userInitiated)
+        .onExitCommand(perform: cancel)
     }
 
     private var header: some View {
@@ -3199,7 +3393,9 @@ private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("一键清理重复媒体")
                     .font(.title2.weight(.semibold))
-                Text("包含原文件完全相同与视觉特征匹配 100% 的照片；这是基于当前状态生成的实际清理预览。")
+                Text(plan.assetProofs.contains(where: { $0.mediaKind == .video })
+                     ? "视频仅按已核验的完整原件字节清理；代表帧相似不在自动清理范围内。执行前会再次核对保留副本与当前状态。"
+                     : "包含原文件完全相同与视觉特征匹配 100% 的照片；这是基于当前状态生成的实际清理预览。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -3244,8 +3440,9 @@ private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
             }
             Text(
                 "普通保留 \(plan.ordinaryRetainedAssetCount) 项；"
-                    + "全组红心而安全跳过 \(plan.protectedSkippedAssetCount) 项。"
-                    + "红心资产不会进入自动删除计划。"
+                    + "全组受保护而安全跳过 \(plan.protectedSkippedAssetCount) 项。"
+                    + "编辑保留 \(plan.editProtectedRetainedAssetCount) 项。"
+                    + "红心和已编辑的 Photos 视频不会进入自动删除计划。"
             )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -3276,7 +3473,7 @@ private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
                         VStack(spacing: 2) {
                             Text(plan.verifiedAssetCount.formatted())
                                 .font(.title3.weight(.semibold))
-                            Text("张已核验")
+                            Text("项已核验")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -3346,7 +3543,7 @@ private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
             }
             .font(.callout)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text("红心照片始终保留；无红心组优先保留编码文件最大者，大小相同时保留拍摄或媒体日期最早者；缺失值后置，仍相同时使用稳定顺序。")
+            Text("红心媒体和已编辑的 Photos 视频始终保留；无保护项的组优先保留编码文件最大者，大小相同时保留拍摄或媒体日期最早者；缺失值后置，仍相同时使用稳定顺序。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.top, 6)
@@ -3365,7 +3562,7 @@ private struct LibrarySlimmingIdenticalCleanupConfirmationSheet: View {
         }
         if plan.fileAssetCount > 0 {
             Label(
-                "“快速清理”会永久删除 \(plan.fileAssetCount.formatted()) 个文件夹媒体，ImageAll 无法恢复。",
+                "“执行永久删除”会不可恢复地删除 \(plan.fileAssetCount.formatted()) 个文件夹媒体，ImageAll 无法恢复。",
                 systemImage: "externaldrive.badge.exclamationmark"
             )
             .font(.caption)
@@ -3492,6 +3689,8 @@ private struct CleanupMetricCard: View {
 
 private struct LibrarySlimmingIdenticalCleanupVerificationSheet: View {
     let report: LibrarySlimmingIdenticalCleanupPostDeleteReport
+    let mediaKind: MediaKind
+    private var countUnit: String { mediaKind == .video ? "段" : "张" }
     let onDismiss: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -3566,8 +3765,8 @@ private struct LibrarySlimmingIdenticalCleanupVerificationSheet: View {
                 Text("组重复媒体已完成去重")
                     .font(.title3.weight(.medium))
                 Text(
-                    "目标是保留全部红心资产；没有红心时每组保留 1 张，"
-                        + "共 \(verification.targetRetainedAssetCount.formatted()) 张。"
+                    "目标是保留全部红心资产；没有红心时每组保留 1 \(countUnit)，"
+                        + "共 \(verification.targetRetainedAssetCount.formatted()) \(countUnit)。"
                 )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -3604,8 +3803,8 @@ private struct LibrarySlimmingIdenticalCleanupVerificationSheet: View {
 
             if verification.isComplete {
                 Label(
-                    "核验完成：实际读取 \(verification.observedAssetCount.formatted()) 张，"
-                        + "确认已清理 \(verification.recycledRedundantAssetCount.formatted()) 张；"
+                    "核验完成：实际读取 \(verification.observedAssetCount.formatted()) \(countUnit)，"
+                        + "确认已清理 \(verification.recycledRedundantAssetCount.formatted()) \(countUnit)；"
                         + "处理范围内没有仍处于可用状态的计划删除项。",
                     systemImage: "checkmark.circle.fill"
                 )
@@ -3617,11 +3816,11 @@ private struct LibrarySlimmingIdenticalCleanupVerificationSheet: View {
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.orange)
                     Text(
-                        "本次实际读取 \(verification.observedAssetCount.formatted()) 张；"
-                            + "确认已清理 \(verification.recycledRedundantAssetCount.formatted()) 张；"
-                            + "当前实际可用 \(verification.currentAvailableAssetCount.formatted()) 张；"
+                        "本次实际读取 \(verification.observedAssetCount.formatted()) \(countUnit)；"
+                            + "确认已清理 \(verification.recycledRedundantAssetCount.formatted()) \(countUnit)；"
+                            + "当前实际可用 \(verification.currentAvailableAssetCount.formatted()) \(countUnit)；"
                             + "其中仍可用的冗余媒体 \(verification.remainingRedundantAssetCount.formatted()) 个；"
-                            + "状态无法确认 \(verification.unresolvedAssetCount.formatted()) 张。"
+                            + "状态无法确认 \(verification.unresolvedAssetCount.formatted()) \(countUnit)。"
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)

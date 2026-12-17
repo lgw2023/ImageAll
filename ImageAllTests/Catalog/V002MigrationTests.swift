@@ -166,63 +166,20 @@ final class V002MigrationTests: XCTestCase {
     }
 
     func testV001TableDDLRemainsUnchangedAfterV002Exists() throws {
-        let v001URL = try makeTempDatabaseURL()
-        let v001Only = try CatalogQueryTestSupport.openV001OnlyDatabase(at: v001URL)
-        let v001EraTables = CatalogSchemaExpectations.businessTables.filter {
-            ![
-                "catalog_scope", "derived_image_cache_entry", "feature", "tag_model_revision",
-                "tag_model_sample", "tag_model", "prediction", "personal_suggestion_model",
-                "personal_suggestion_tag", "personal_prediction",
-                "ontology_pack", "ontology_concept", "ontology_edge", "standard_model_revision",
-                "standard_tag_binding",
-                "standard_prediction",
-                "training_run",
-                "suggestion_score_threshold_default",
-                "suggestion_score_threshold_override",
-                "tag_group",
-                "asset_similarity_fingerprint",
-                "recycle_entry",
-                "source_mutation_authorization",
-                "photos_original_cache_entry",
-                "library_slimming_scan_member",
-                "library_slimming_scan_result",
-                "source_similarity_index",
-                "source_similarity_bucket_member",
-                "asset_favorite_state",
-                "asset_location",
-                "library_slimming_cluster_review",
-                "place",
-                "tag_place_binding",
-                "tag_place_candidate",
-                "training_run_sample",
-            ].contains($0)
-        }
-        let v001Dump = try v001Only.pool.read { db in
-            try DatabaseTestSupport.schemaObjects(db)
-                .filter { $0.type == "table" && v001EraTables.contains($0.name) }
-                .map(\.sql)
-        }
-
-        let fullURL = try makeTempDatabaseURL()
-        let full = try CatalogDatabase.open(at: fullURL)
-        let fullV001Tables = try full.pool.read { db in
-            try DatabaseTestSupport.schemaObjects(db)
-                .filter { $0.type == "table" && $0.name != "grdb_migrations" }
-                .filter { !($0.name == "asset" && $0.sql?.contains("file_name") == true) }
-                .filter { CatalogSchemaExpectations.businessTables.contains($0.name) || $0.name == "grdb_migrations" }
-        }
-
-        for table in v001EraTables where table != "asset" && table != "tag" {
-            let v001SQL = try v001Only.pool.read { db in
-                try String.fetchOne(db, sql: "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", arguments: [table])
+        let url = try makeTempDatabaseURL()
+        let database = try DatabaseTestSupport.historicalDatabase(at: url, through: CatalogMigrationID.v001CreateCatalogCore)
+        func tableDefinitions() throws -> [String: String] {
+            try database.pool.read { db in
+                let rows = try DatabaseTestSupport.schemaObjects(db).filter { $0.type == "table" }
+                return Dictionary(uniqueKeysWithValues: try rows.map { ($0.name, try XCTUnwrap($0.sql)) })
             }
-            let currentSQL = try full.pool.read { db in
-                try String.fetchOne(db, sql: "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", arguments: [table])
-            }
-            XCTAssertEqual(currentSQL, v001SQL, "\(table) DDL must remain unchanged")
         }
-        XCTAssertFalse(fullV001Tables.isEmpty)
-        XCTAssertEqual(v001Dump.count, v001EraTables.count)
+        let before = try tableDefinitions()
+        try CatalogDatabase.makeMigrator().migrate(database.pool, upTo: CatalogMigrationID.v002AddStage1CatalogQuerySupport)
+        let after = try tableDefinitions()
+        for (table, ddl) in before where table != "asset" {
+            XCTAssertEqual(after[table], ddl, table)
+        }
     }
 
     func testFailedV002MigrationRollsBack() throws {

@@ -269,8 +269,8 @@ struct SlimmingCluster: Sendable, Equatable, Identifiable, Codable {
     let modelIdentity: SlimmingVectorModelIdentity
 }
 
-struct LibrarySlimmingScanProgress: Sendable, Equatable {
-    enum Phase: String, Sendable, Equatable {
+struct LibrarySlimmingScanProgress: Sendable, Equatable, Codable {
+    enum Phase: String, Sendable, Equatable, Codable {
         case preparingFingerprints
         case loadingFeaturePrints
         case loadingEmbeddings
@@ -280,8 +280,24 @@ struct LibrarySlimmingScanProgress: Sendable, Equatable {
     let phase: Phase
     let completed: Int
     let total: Int
+    var completionPass: Int? = nil
+    var completedBytes: Int64? = nil
+    var totalBytes: Int64? = nil
 
     var caption: String {
+        let prefix = completionPass.map { "第 \($0) 轮 · " } ?? ""
+        if let completedBytes, let totalBytes, phase == .preparingFingerprints {
+            let completedSize = ByteCountFormatter.string(fromByteCount: completedBytes, countStyle: .file)
+            if totalBytes <= 0 {
+                return prefix + "完整视频原件已读取 \(completedSize) · 项目 \(completed + 1)/\(total)"
+            }
+            let totalSize = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            return prefix + "完整视频摘要 \(completedSize)/\(totalSize) · 项目 \(completed + 1)/\(total)"
+        }
+        return prefix + phaseCaption
+    }
+
+    private var phaseCaption: String {
         switch phase {
         case .preparingFingerprints:
             "补全内容指纹 \(completed)/\(total)"
@@ -309,7 +325,11 @@ enum LibrarySlimmingJobProgressPresentation {
     ) -> LibrarySlimmingScanProgress? {
         guard progressTotal > 0, memberCount > 0 else { return nil }
         if completed >= progressTotal - 1 {
-            return LibrarySlimmingScanProgress(phase: .clustering, completed: 1, total: 1)
+            return LibrarySlimmingScanProgress(
+                phase: .clustering,
+                completed: completed >= progressTotal ? 1 : 0,
+                total: 1
+            )
         }
         if completed < memberCount {
             return LibrarySlimmingScanProgress(
@@ -331,6 +351,21 @@ struct LibrarySlimmingScanResult: Sendable, Equatable, Codable {
     let pendingAnalysisAssetIDs: [UUID]
     let analyzedAssetCount: Int
     let policyVersion: String
+    var photosOriginalVideoSummary: PhotosOriginalVideoAnalysisSummary? = nil
+}
+
+struct PhotosOriginalVideoAnalysisSummary: Sendable, Equatable, Codable {
+    var cloudOnlyCount = 0
+    var unavailableCount = 0
+    var adjustedOriginalCount = 0
+
+    var caption: String? {
+        var parts: [String] = []
+        if cloudOnlyCount > 0 { parts.append("\(cloudOnlyCount) 个 Photos 视频原件在云端，未下载；显式获取原件后可重试") }
+        if unavailableCount > 0 { parts.append("\(unavailableCount) 个 Photos 视频原件未能核验，请检查可用性或重新扫描") }
+        if adjustedOriginalCount > 0 { parts.append("\(adjustedOriginalCount) 个视频存在编辑；原件相同不代表编辑结果相同") }
+        return parts.isEmpty ? nil : parts.joined(separator: "；")
+    }
 }
 
 protocol SlimmingBudgetResetting: Sendable {

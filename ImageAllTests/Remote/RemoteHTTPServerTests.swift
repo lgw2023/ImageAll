@@ -1,3 +1,5 @@
+@preconcurrency import AVFoundation
+import ImageAllRemoteClient
 import Darwin
 import CryptoKit
 import Foundation
@@ -9,7 +11,2221 @@ import XCTest
 @testable import ImageAll
 
 final class RemoteHTTPServerTests: XCTestCase {
+    func testWebSocketControlDecoderBoundsAndCoalescedFrames() throws {
+        var decoder = RemoteWebSocketControlDecoder()
+        let ping = Data([0x89, 0x83, 1, 2, 3, 4, 0x60, 0x60, 0x60])
+        XCTAssertTrue(try decoder.append(ping.prefix(3)).isEmpty)
+        XCTAssertEqual(try decoder.append(Data(ping.dropFirst(3)) + Data([0x88, 0x80, 1, 2, 3, 4])),
+                       [.pong(Data("abc".utf8)), .close(Data())])
+        for invalid in [Data([0x89, 0]), Data([0x09, 0x80]), Data([0x89, 0xfe]),
+                        Data([0x88, 0x81, 1, 2, 3, 4, 0]),
+                        Data([0x82, 0xff, 0, 0, 0, 0, 0, 2, 0, 0])] {
+            var fresh = RemoteWebSocketControlDecoder()
+            XCTAssertThrowsError(try fresh.append(invalid))
+        }
+    }
+
+    func testWebSocketCloseHandshakeReleasesRepeatedConnections() async throws {
+        let (server, _) = makeServer(port: 25174)
+        try await server.start()
+        defer { Task { await server.stop() } }
+        // More lifecycles than the USB bridge's eight slots, without relying on
+        // a client TCP FIN to clean up a completed WebSocket close handshake.
+        for _ in 0..<12 {
+            let connection = try await openSyntheticWebSocket(port: 25174)
+            defer { connection.cancel() }
+            try await sendWebSocketBytes(Data([0x88, 0x82, 1, 2, 3, 4, 0x02, 0xea]), on: connection)
+            let reply = try await readWebSocketBytes(on: connection)
+            XCTAssertEqual(reply.data, Data([0x88, 2, 0x03, 0xe8]))
+            if !reply.ended {
+                let eof = try await readWebSocketBytes(on: connection)
+                XCTAssertTrue(eof.ended)
+            }
+        }
+    }
+
+    func testWebSocketPingGetsPongAcrossSplitReceive() async throws {
+        let (server, _) = makeServer(port: 25175)
+        try await server.start()
+        defer { Task { await server.stop() } }
+        let connection = try await openSyntheticWebSocket(port: 25175)
+        defer { connection.cancel() }
+        try await sendWebSocketBytes(Data([0x89, 0x83, 1]), on: connection)
+        try await sendWebSocketBytes(Data([2, 3, 4, 0x60, 0x60, 0x60]), on: connection)
+        let reply = try await readWebSocketBytes(on: connection)
+        XCTAssertEqual(reply.data, Data([0x8a, 3]) + Data("abc".utf8))
+    }
+
+    func testDevicePresenceTracksAuthenticatedConnectionsAndClose() async throws {
+        let port: UInt16 = 25176
+        let (server, pairing) = makeServer(port: port)
+        let offer = await pairing.issueOffer()
+        let tokens = try await pairing.completePairing(.init(
+            pairingToken: offer.pairingToken, deviceName: "Synthetic phone",
+            devicePublicKeySPKI_SHA256: "synthetic-key"))
+        try await server.start()
+        defer { Task { await server.stop() } }
+        let debug = try await openSyntheticWebSocket(port: port)
+        defer { debug.cancel() }
+        let initial = await server.connectedDeviceIDs()
+        XCTAssertTrue(initial.isEmpty)
+        let first = try await openSyntheticWebSocket(port: port, token: tokens.accessToken)
+        let second = try await openSyntheticWebSocket(port: port, token: tokens.accessToken)
+        defer { first.cancel(); second.cancel() }
+        // Handshake completion and actor bookkeeping may resume in either order.
+        for _ in 0..<50 {
+            if await server.connectedDeviceIDs() == [tokens.deviceID] { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let connected = await server.connectedDeviceIDs()
+        XCTAssertEqual(connected, [tokens.deviceID])
+        try await sendWebSocketBytes(Data([0x88, 0x80, 1, 2, 3, 4]), on: first)
+        _ = try await readWebSocketBytes(on: first)
+        let stillConnected = await server.connectedDeviceIDs()
+        XCTAssertEqual(stillConnected, [tokens.deviceID])
+        try await sendWebSocketBytes(Data([0x88, 0x80, 1, 2, 3, 4]), on: second)
+        _ = try await readWebSocketBytes(on: second)
+        let disconnected = await server.connectedDeviceIDs()
+        XCTAssertTrue(disconnected.isEmpty)
+        let third = try await openSyntheticWebSocket(port: port, token: tokens.accessToken)
+        defer { third.cancel() }
+        await server.stop()
+        let stopped = await server.connectedDeviceIDs()
+        XCTAssertTrue(stopped.isEmpty)
+    }
+
+    private func openSyntheticWebSocket(port: UInt16, token: String? = nil) async throws -> NWConnection {
+        let connection = NWConnection(host: "127.0.0.1", port: .init(rawValue: port)!, using: .tcp)
+        connection.start(queue: .global(qos: .userInitiated))
+        let request = "GET \(RemoteHTTPPaths.eventsWebSocket) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token ?? Self.legacyDebugToken)\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        try await sendWebSocketBytes(Data(request.utf8), on: connection)
+        var response = Data()
+        while response.range(of: Data("\r\n\r\n".utf8)) == nil {
+            let part = try await readWebSocketBytes(on: connection)
+            response.append(part.data)
+            if part.ended { break }
+        }
+        XCTAssertTrue(String(decoding: response, as: UTF8.self).hasPrefix("HTTP/1.1 101"))
+        return connection
+    }
+
+    private func sendWebSocketBytes(_ data: Data, on connection: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error { c.resume(throwing: error) } else { c.resume() }
+            })
+        }
+    }
+
+    private func readWebSocketBytes(on connection: NWConnection) async throws -> (data: Data, ended: Bool) {
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            connection.cancel()
+        }
+        defer { deadline.cancel() }
+        return try await withCheckedThrowingContinuation { c in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, ended, error in
+                if let error { c.resume(throwing: error) }
+                else { c.resume(returning: (data ?? Data(), ended)) }
+            }
+        }
+    }
+
+    func testPhotoImportProcessingBudgetRequiresPairedBearerAndKeepsHeaderDeadline() {
+        let path = RemoteHTTPPaths.migrationTransfer(UUID())
+        XCTAssertEqual(RemoteHTTPServer.requestTimeout, .seconds(15))
+        XCTAssertNil(RemoteHTTPServer.photoImportProcessingSeconds(method: "POST", path: path, pairedBearer: false))
+        XCTAssertEqual(RemoteHTTPServer.photoImportProcessingSeconds(method: "POST", path: path, pairedBearer: true), 600)
+        XCTAssertEqual(RemoteHTTPServer.photoImportProcessingSeconds(method: "POST",
+            path: RemoteHTTPPaths.localLibrarySnapshotChunk, pairedBearer: true), 180)
+        XCTAssertNil(RemoteHTTPServer.photoImportProcessingSeconds(method: "GET",
+            path: RemoteHTTPPaths.capabilities, pairedBearer: true))
+    }
+
+    func testPhoneCollectionRenameIsAtomicReplayableAndRejectsStaleCursor() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("phone-rename.json")
+        let host = UUID(), device = UUID(), install = UUID(), epoch = UUID()
+        let asset = UUID(), collection = UUID()
+        let store = try RemoteLocalLibrarySyncStore(hostID: host, storageURL: url)
+        _ = try await store.submit(.init(hostID: host, installID: install, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1, selectedAssetIDs: [asset], assets: [
+                .init(id: asset, localIdentifier: "synthetic", mediaKind: .image, createdAtMs: nil,
+                      observedFavorite: false, favoriteTarget: nil, tagDecisions: [],
+                      collections: [.init(collectionID: collection, collectionName: "旧名"),
+                                    .init(collectionID: UUID(), collectionName: "已占用")])
+            ]), authenticatedDeviceID: device)
+        func request(_ old: String, _ name: String, cursor: Int64, command: UUID = UUID()) -> RemoteLocalCollectionRenameRequest {
+            .init(commandID: command, hostID: host, installID: install, sourceEpoch: epoch,
+                  scopeRevision: 1, snapshotSequence: 1, expectedChangeCursor: cursor,
+                  collectionID: collection, expectedName: old, newName: name)
+        }
+        let first = request("旧名", "新名", cursor: 0)
+        let receipt = try await store.submitCollectionRename(first, authenticatedDeviceID: device)
+        XCTAssertEqual(receipt.resultingChangeCursor, 1)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: host, storageURL: url)
+        let replay = try await reopened.submitCollectionRename(first, authenticatedDeviceID: device)
+        XCTAssertEqual(replay, receipt)
+        let page = try await reopened.collectionChanges(deviceID: device, sourceEpoch: epoch,
+                                                        scopeRevision: 1, afterCursor: 0)
+        XCTAssertEqual(page.changes.count, 1)
+        XCTAssertEqual(page.changes.first?.renamedFrom, "旧名")
+        XCTAssertEqual(page.changes.first?.fieldRevision, 1)
+        for invalid in [request("旧名", "另一名", cursor: 0, command: first.commandID),
+                        request("新名", "另一名", cursor: 0), request("新名", " ", cursor: 1),
+                        request("新名", "已占用", cursor: 1)] {
+            do {
+                _ = try await reopened.submitCollectionRename(invalid, authenticatedDeviceID: device)
+                XCTFail("changed payload, stale cursor and invalid names must reject")
+            } catch is RemoteAPIError {}
+        }
+        do {
+            _ = try await reopened.submitCollectionRename(first, authenticatedDeviceID: UUID())
+            XCTFail("a different paired device must not replay this command")
+        } catch is RemoteAPIError {}
+        _ = try await reopened.submitCollectionRename(request("新名", "旧名", cursor: 1), authenticatedDeviceID: device)
+        do {
+            _ = try await reopened.submitCollectionRename(request("旧名", "第三名", cursor: 0), authenticatedDeviceID: device)
+            XCTFail("name ABA must not revive an old command")
+        } catch is RemoteAPIError {}
+        // A frozen member edit keeps its stable collection identity across the phone rename.
+        let member = try await reopened.submitCollectionMembership(.init(hostID: host, installID: install,
+            sourceEpoch: epoch, scopeRevision: 1, operationID: UUID(), deviceSequence: 1,
+            assetID: asset, collectionID: collection, collectionName: "新名", included: false, baseRevision: 1),
+            authenticatedDeviceID: device)
+        XCTAssertEqual(member.disposition, .applied)
+        let final = try RemoteLocalLibrarySyncStore(hostID: host, storageURL: url)
+        let finalReplay = try await final.submitCollectionRename(first, authenticatedDeviceID: device)
+        XCTAssertEqual(finalReplay, receipt)
+        let projection = await final.projection(deviceID: device)
+        let fact = projection?.sharedCollectionFacts.first { $0.collectionID == collection }
+        XCTAssertEqual(fact?.collectionName, "旧名")
+        XCTAssertEqual(fact?.revision, 2)
+        XCTAssertEqual(fact?.included, false)
+    }
+
     private static let legacyDebugToken = "secret-token"
+
+    func testLargeSnapshotCommitsOnlyAfterAllChunksAndResumesAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.json")
+        let hostID = UUID(), deviceID = UUID()
+        let ids = (0..<1_100).map { _ in UUID() }
+        let request = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: UUID(), sourceEpoch: UUID(), scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: ids, assets: ids.map { .init(id: $0, localIdentifier: String(repeating: "x", count: 200),
+                mediaKind: .image, createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [], collections: []) }
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(request)
+        let lookup = try RemoteLocalLibrarySnapshotReceiptLookup(request: request)
+        let size = RemoteLocalLibrarySnapshotChunk.maximumChunkBytes
+        func chunk(_ offset: Int) -> RemoteLocalLibrarySnapshotChunk {
+            .init(snapshot: lookup, totalBytes: bytes.count, offset: offset,
+                  bytes: bytes.subdata(in: offset..<min(offset + size, bytes.count)))
+        }
+        var store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        _ = try await store.submitChunk(chunk(0), authenticatedDeviceID: deviceID)
+        _ = try await store.submitChunk(chunk(size), authenticatedDeviceID: deviceID)
+        let partial = await store.projection(deviceID: deviceID)
+        XCTAssertNil(partial)
+        store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let resumed = try await store.submitChunk(chunk(0), authenticatedDeviceID: deviceID)
+        XCTAssertEqual(resumed.receivedBytes, size * 2)
+        XCTAssertNil(resumed.snapshotReceipt)
+        var offset = resumed.receivedBytes
+        var completed: RemoteLocalLibrarySnapshotReceipt?
+        while offset < bytes.count {
+            let response = try await store.submitChunk(chunk(offset), authenticatedDeviceID: deviceID)
+            offset = response.receivedBytes
+            completed = response.snapshotReceipt
+        }
+        XCTAssertEqual(completed?.acceptedAssetCount, ids.count)
+        XCTAssertEqual(Set(completed?.importedAssetIDs ?? []), Set(ids))
+        store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let replay = try await store.submitChunk(chunk(0), authenticatedDeviceID: deviceID)
+        XCTAssertTrue(replay.snapshotReceipt?.replayed == true)
+        XCTAssertEqual(replay.receivedBytes, bytes.count)
+        let lookupResult = try await store.lookupSnapshotReceipt(lookup, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(lookupResult.receipt?.importedAssetIDs, completed?.importedAssetIDs)
+    }
+
+    func testMigrationReceiveLimitSettingsUseIsolatedDefaultsAndRejectInvalidValues() throws {
+        let suite = "MigrationReceiveLimit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(RemoteHostProcessHolder.migrationTransferMaximumBytes(defaults: defaults),
+                       ImageAllMigrationTransferStore.defaultMaximumSessionBytes)
+        try RemoteHostProcessHolder.saveMigrationTransferMaximumGiB(4096, defaults: defaults)
+        XCTAssertEqual(RemoteHostProcessHolder.migrationTransferMaximumGiB(defaults: defaults), 4096)
+        XCTAssertEqual(RemoteHostProcessHolder.migrationTransferMaximumBytes(defaults: defaults),
+                       Int64(4096) * 1_024 * 1_024 * 1_024)
+        XCTAssertThrowsError(try RemoteHostProcessHolder.saveMigrationTransferMaximumGiB(Int.max, defaults: defaults))
+        XCTAssertEqual(RemoteHostProcessHolder.migrationTransferMaximumGiB(defaults: defaults), 4096)
+        try RemoteHostProcessHolder.saveMigrationTransferMaximumGiB(128, defaults: defaults)
+        XCTAssertEqual(RemoteHostProcessHolder.migrationTransferMaximumGiB(defaults: defaults), 128)
+    }
+
+    func testImportTaskStatusUsesPairedSourceAndWorksWithoutTransferStaging() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ImportStatus-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let port = UInt16.random(in: 19_000...29_000), hostID = UUID()
+        let pairing = makePairingStore(hostID: hostID, listenPort: Int(port))
+        let sync = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: root.appendingPathComponent("sync.json"))
+        let query = RemoteImportTaskQuery(taskID: UUID(), migrationID: UUID(),
+            sourceInstallID: UUID(), sourceEpoch: UUID(), manifestSHA256: String(repeating: "a", count: 64))
+        let sourceID = UUID()
+        let (server, _) = makeServer(port: port, pairingStore: pairing, localLibrarySyncStore: sync,
+            exportCleanupReceiptProvider: { received, nonce, device in
+                .init(query: received, nonce: nonce, hostID: hostID, deviceID: device, sourceID: sourceID,
+                      itemCount: 2_866, resourceCount: 4_169, verifiedBytes: 100)
+            },
+            importTaskStatusProvider: { received in
+                XCTAssertEqual(received, query)
+                return .init(query: received, phase: .browsable, sourceID: sourceID, itemCount: 2_866)
+            })
+        try await server.start()
+        defer { Task { await server.stop() } }
+        try await Task.sleep(for: .milliseconds(150))
+        let offer = await pairing.issueOffer()
+        let tokens = try await pairing.completePairing(.init(pairingToken: offer.pairingToken,
+            deviceName: "Synthetic phone", devicePublicKeySPKI_SHA256: "status-fixture"))
+        let client = RemoteLibraryClient(endpoint: try .init(host: "127.0.0.1", port: Int(port),
+            accessToken: tokens.accessToken))
+        do { _ = try await client.importTaskStatus(query); XCTFail("unsynced source must fail") }
+        catch let error as RemoteAPIError { XCTAssertEqual(error.code, .conflict) }
+        _ = try await sync.submit(.init(hostID: hostID, installID: query.sourceInstallID,
+            sourceEpoch: query.sourceEpoch, scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [], assets: []), authenticatedDeviceID: tokens.deviceID)
+        let result = try await client.importTaskStatus(query)
+        XCTAssertEqual(result.query, query)
+        XCTAssertEqual(result.phase, .browsable)
+        XCTAssertEqual(result.sourceID, sourceID)
+        XCTAssertEqual(result.itemCount, 2_866)
+        let nonce = UUID()
+        let cleanup = try await client.exportCleanupReceipt(query, nonce: nonce, hostID: hostID, deviceID: tokens.deviceID)
+        XCTAssertEqual(cleanup.sourceID, sourceID)
+        XCTAssertThrowsError(try cleanup.validate(query: query, nonce: UUID(), hostID: hostID, deviceID: tokens.deviceID))
+        XCTAssertThrowsError(try cleanup.validate(query: query, nonce: nonce, hostID: hostID, deviceID: UUID()))
+
+        do {
+            _ = try await client.importTaskStatus(.init(taskID: query.taskID, migrationID: query.migrationID,
+                sourceInstallID: query.sourceInstallID, sourceEpoch: UUID(), manifestSHA256: query.manifestSHA256))
+            XCTFail("old source epoch must fail")
+        } catch let error as RemoteAPIError { XCTAssertEqual(error.code, .conflict) }
+        let otherOffer = await pairing.issueOffer()
+        let otherTokens = try await pairing.completePairing(.init(pairingToken: otherOffer.pairingToken,
+            deviceName: "Other phone", devicePublicKeySPKI_SHA256: "other-status-fixture"))
+        let otherClient = RemoteLibraryClient(endpoint: try .init(host: "127.0.0.1", port: Int(port),
+            accessToken: otherTokens.accessToken))
+        do { _ = try await otherClient.importTaskStatus(query); XCTFail("other phone must fail") }
+        catch let error as RemoteAPIError { XCTAssertEqual(error.code, .conflict) }
+        do {
+            _ = try await otherClient.exportCleanupReceipt(query, nonce: nonce, hostID: hostID, deviceID: otherTokens.deviceID)
+            XCTFail("other phone cleanup must fail")
+        } catch let error as RemoteAPIError { XCTAssertEqual(error.code, .conflict) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["sync.json"])
+    }
+
+    func testPairedMigrationChunkRouteStreamsBeyondJSONLimitAndSealsPackage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "RemoteMigrationTransfer-\(UUID().uuidString)", isDirectory: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let receiver = root.appendingPathComponent("receiver", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: receiver, withIntermediateDirectories: true)
+        let migrationID = UUID()
+        let resourceID = UUID()
+        let relativePath = "resources/\(resourceID.uuidString.lowercased()).bin"
+        let bytes = Data(repeating: 0x52, count: 4 * 1_024 * 1_024)
+        let resourceURL = source.appendingPathComponent(relativePath)
+        try FileManager.default.createDirectory(
+            at: resourceURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try bytes.write(to: resourceURL)
+        func hash(_ data: Data) -> String {
+            Data(SHA256.hash(data: data)).map { String(format: "%02x", $0) }.joined()
+        }
+        let port = UInt16.random(in: 19_000...29_000)
+        let hostID = UUID(), installID = UUID()
+        let pairing = makePairingStore(hostID: hostID, listenPort: Int(port))
+        let sync = try RemoteLocalLibrarySyncStore(hostID: hostID,
+            storageURL: root.appendingPathComponent("sync.json"))
+        let transfer = try ImageAllMigrationTransferStore(root: receiver)
+        let (server, _) = makeServer(
+            port: port, pairingStore: pairing, localLibrarySyncStore: sync, migrationTransferStore: transfer
+        )
+        let quotaApplied = try await server.updateMigrationTransferMaximumBytes(8 * 1_024 * 1_024)
+        XCTAssertTrue(quotaApplied)
+        try await server.start()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        defer { Task { await server.stop() } }
+        let offer = await pairing.issueOffer()
+        let tokens = try await pairing.completePairing(.init(
+            pairingToken: offer.pairingToken,
+            deviceName: "Synthetic iPhone",
+            devicePublicKeySPKI_SHA256: "migration-test-device"
+        ))
+        let header = ImageAllMigrationHeader(
+            migrationID: migrationID, sourceDeviceID: installID, sourceEpoch: UUID(),
+            scopeRevision: 1, inventoryWatermark: 1, declaredItemCount: 1
+        )
+        let item = ImageAllMigrationItem(
+            mediaID: UUID(), sourceLocalIdentifier: "synthetic-photo",
+            mediaKind: .image, createdAtMs: nil, favoriteTarget: nil,
+            observedFavorite: false, factRevision: 1,
+            tagDecisions: [], collections: [], resources: [.init(
+                id: resourceID, role: "original", version: 1,
+                uniformTypeIdentifier: "public.data", required: true,
+                status: .present, relativePath: relativePath,
+                byteCount: Int64(bytes.count), sha256: hash(bytes)
+            )]
+        )
+        try ImageAllMigrationArchive.write(header: header, items: [item], to: source)
+        let manifest = try Data(contentsOf: source.appendingPathComponent("manifest.jsonl"))
+
+        func request(_ path: String, method: String, body: Data? = nil) -> URLRequest {
+            var value = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+            value.httpMethod = method
+            value.setValue("Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization")
+            value.httpBody = body
+            return value
+        }
+        let base = RemoteHTTPPaths.migrationTransfer(migrationID)
+        var begin = request(base, method: "POST", body: Data())
+        begin.setValue(installID.uuidString, forHTTPHeaderField: "X-ImageAll-Source-Install-ID")
+        let (_, unsyncedResponse) = try await URLSession.shared.data(for: begin)
+        XCTAssertEqual(try XCTUnwrap(unsyncedResponse as? HTTPURLResponse).statusCode, 409)
+        _ = try await sync.submit(.init(hostID: hostID, installID: installID,
+            sourceEpoch: header.sourceEpoch, scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [], assets: []), authenticatedDeviceID: tokens.deviceID)
+        let (beginData, beginResponse) = try await URLSession.shared.data(
+            for: begin
+        )
+        XCTAssertEqual(try XCTUnwrap(beginResponse as? HTTPURLResponse).statusCode, 200)
+        XCTAssertEqual(try JSONDecoder().decode(
+            ImageAllMigrationTransferProgress.self, from: beginData
+        ).maximumChunkBytes, 4 * 1_024 * 1_024)
+        XCTAssertEqual(try JSONDecoder().decode(
+            ImageAllMigrationTransferProgress.self, from: beginData).maximumSessionBytes, 8 * 1_024 * 1_024)
+
+        XCTAssertEqual(try JSONDecoder().decode(ImageAllMigrationTransferProgress.self,
+            from: beginData).sourceInstallID, installID)
+        begin.setValue(UUID().uuidString, forHTTPHeaderField: "X-ImageAll-Source-Install-ID")
+        let (_, wrongSourceResponse) = try await URLSession.shared.data(for: begin)
+        XCTAssertEqual(try XCTUnwrap(wrongSourceResponse as? HTTPURLResponse).statusCode, 409)
+
+        for (path, contents) in [("manifest.jsonl", manifest), (relativePath, bytes)] {
+            var upload = request(
+                RemoteHTTPPaths.migrationTransferChunks(migrationID),
+                method: "PUT", body: contents
+            )
+            upload.setValue(path, forHTTPHeaderField: "X-ImageAll-File")
+            upload.setValue("0", forHTTPHeaderField: "X-ImageAll-Offset")
+            upload.setValue(hash(contents), forHTTPHeaderField: "X-ImageAll-SHA256")
+            upload.setValue("file", forHTTPHeaderField: "X-ImageAll-Progress-Scope")
+            let (data, response) = try await URLSession.shared.data(for: upload)
+            XCTAssertEqual(
+                try XCTUnwrap(response as? HTTPURLResponse).statusCode, 200,
+                String(decoding: data, as: UTF8.self)
+            )
+            let compact = try JSONDecoder().decode(ImageAllMigrationTransferProgress.self, from: data)
+            XCTAssertEqual(compact.files.map(\.relativePath), [path])
+            XCTAssertEqual(compact.files.first?.committedBytes, Int64(contents.count))
+            if path == relativePath {
+                // Lost ACK replay with an old client still returns the full batch.
+                upload.setValue(nil, forHTTPHeaderField: "X-ImageAll-Progress-Scope")
+                let (legacyData, legacyResponse) = try await URLSession.shared.data(for: upload)
+                XCTAssertEqual((legacyResponse as? HTTPURLResponse)?.statusCode, 200)
+                let legacy = try JSONDecoder().decode(ImageAllMigrationTransferProgress.self, from: legacyData)
+                XCTAssertEqual(legacy.files.count, 2)
+            }
+        }
+        let verifyBody = try JSONEncoder().encode(ImageAllMigrationResourceVerificationRequest(
+            relativePath: relativePath, byteCount: Int64(bytes.count), sha256: hash(bytes)))
+        let verifyPath = RemoteHTTPPaths.migrationTransferVerifyResource(migrationID)
+        let (resourceData, resourceResponse) = try await URLSession.shared.data(
+            for: request(verifyPath, method: "POST", body: verifyBody))
+        XCTAssertEqual(try XCTUnwrap(resourceResponse as? HTTPURLResponse).statusCode, 200)
+        let resourceReceipt = try JSONDecoder().decode(
+            ImageAllMigrationResourceVerificationReceipt.self, from: resourceData)
+        XCTAssertEqual(resourceReceipt.migrationID, migrationID)
+        XCTAssertEqual(resourceReceipt.deviceID, tokens.deviceID)
+        XCTAssertEqual(resourceReceipt.resource.sha256, hash(bytes))
+        let resumePath = RemoteHTTPPaths.migrationTransferResume(migrationID)
+        let (resumeData, resumeResponse) = try await URLSession.shared.data(for: request(resumePath, method: "GET"))
+        XCTAssertEqual(try XCTUnwrap(resumeResponse as? HTTPURLResponse).statusCode, 200)
+        let resume = try JSONDecoder().decode(ImageAllMigrationResumeCheckpoint.self, from: resumeData)
+        XCTAssertEqual(resume.migrationID, migrationID)
+        XCTAssertEqual(resume.sourceInstallID, installID)
+        XCTAssertEqual(resume.resources, [resourceReceipt])
+        XCTAssertFalse(resume.sealed)
+        var unauthenticatedResume = request(resumePath, method: "GET")
+        unauthenticatedResume.setValue(nil, forHTTPHeaderField: "Authorization")
+        let (_, deniedResume) = try await URLSession.shared.data(for: unauthenticatedResume)
+        XCTAssertEqual(try XCTUnwrap(deniedResume as? HTTPURLResponse).statusCode, 401)
+        var unauthenticatedVerify = request(verifyPath, method: "POST", body: verifyBody)
+        unauthenticatedVerify.setValue(nil, forHTTPHeaderField: "Authorization")
+        let (_, deniedVerify) = try await URLSession.shared.data(for: unauthenticatedVerify)
+        XCTAssertEqual(try XCTUnwrap(deniedVerify as? HTTPURLResponse).statusCode, 401)
+        let (sealedData, sealedResponse) = try await URLSession.shared.data(
+            for: request(RemoteHTTPPaths.migrationTransferSeal(migrationID),
+                         method: "POST", body: Data())
+        )
+        XCTAssertEqual(try XCTUnwrap(sealedResponse as? HTTPURLResponse).statusCode, 200)
+        let sealed = try JSONDecoder().decode(
+            ImageAllMigrationTransferSealReceipt.self, from: sealedData
+        )
+        XCTAssertEqual(sealed.verifiedBytes, Int64(bytes.count))
+        let (package, verification) = try await transfer.sealVerifiedArchive(
+            migrationID: migrationID, authenticatedDeviceID: tokens.deviceID
+        )
+        XCTAssertEqual(sealed.manifestSHA256, verification.manifestSHA256)
+        XCTAssertEqual(try Data(contentsOf: package.appendingPathComponent(relativePath)), bytes)
+
+        let factFile = root.appendingPathComponent("new-facts.imageallfacts")
+        try ImageAllMigrationFacts.write(.init(
+            sourceDeviceID: installID, sourceEpoch: header.sourceEpoch,
+            scopeRevision: header.scopeRevision, snapshotSequence: 2,
+            factWatermark: 2, items: [.init(
+                mediaID: item.mediaID, observedFavorite: true,
+                favoriteTarget: true, tagDecisions: [], collections: []
+            )]
+        ), to: factFile)
+        let publishedFact = try ImageAllMigrationFacts.publish(
+            from: factFile, into: source
+        )
+        let factBytes = try Data(contentsOf: publishedFact)
+        var factUpload = request(
+            RemoteHTTPPaths.migrationTransferChunks(migrationID),
+            method: "PUT", body: factBytes
+        )
+        factUpload.setValue(
+            "facts/\(publishedFact.lastPathComponent)", forHTTPHeaderField: "X-ImageAll-File"
+        )
+        factUpload.setValue("0", forHTTPHeaderField: "X-ImageAll-Offset")
+        factUpload.setValue(hash(factBytes), forHTTPHeaderField: "X-ImageAll-SHA256")
+        let (_, factResponse) = try await URLSession.shared.data(for: factUpload)
+        XCTAssertEqual(try XCTUnwrap(factResponse as? HTTPURLResponse).statusCode, 200)
+        let (updatedData, updatedResponse) = try await URLSession.shared.data(
+            for: request(RemoteHTTPPaths.migrationTransferSeal(migrationID),
+                         method: "POST", body: Data())
+        )
+        XCTAssertEqual(try XCTUnwrap(updatedResponse as? HTTPURLResponse).statusCode, 200)
+        XCTAssertNotNil(try JSONDecoder().decode(
+            ImageAllMigrationTransferSealReceipt.self, from: updatedData
+        ).factsSHA256)
+
+        var cookieRequest = request(base, method: "GET")
+        cookieRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+        cookieRequest.setValue(
+            "\(RemoteWebCompanionSession.accessCookieName)=\(tokens.accessToken)",
+            forHTTPHeaderField: "Cookie"
+        )
+        let (_, cookieResponse) = try await URLSession.shared.data(for: cookieRequest)
+        XCTAssertEqual(try XCTUnwrap(cookieResponse as? HTTPURLResponse).statusCode, 401)
+    }
+
+    func testLocalLibraryProjectionKeepsHiddenItemsUntilExplicitRevokeAndRejectsLateReplay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync/projections.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let visibleID = UUID()
+        let hiddenID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: visibleID, localIdentifier: "phone-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: true,
+            tagDecisions: [.init(tagID: UUID(), tagName: "family", decision: .accepted)],
+            collections: []
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let first = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [visibleID, hiddenID], assets: [asset]
+        )
+        let receipt = try await store.submit(first, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(receipt.acceptedAssetCount, 1)
+        XCTAssertEqual(receipt.importedAssetIDs, [visibleID])
+        XCTAssertFalse(receipt.replayed)
+
+        let permissionContracted = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 2,
+            selectedAssetIDs: [visibleID, hiddenID], assets: []
+        )
+        _ = try await store.submit(permissionContracted, authenticatedDeviceID: deviceID)
+        let hiddenProjection = await store.projection(deviceID: deviceID)
+        XCTAssertEqual(hiddenProjection?.assets.map(\.asset.id), [visibleID])
+        XCTAssertEqual(hiddenProjection?.assets.first?.lastVisibleSnapshotSequence, 1)
+        XCTAssertEqual(hiddenProjection?.snapshotSequence, 2)
+        XCTAssertNotNil(hiddenProjection?.acceptedAtMs)
+
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let offlineProjections = await reopened.projections()
+        XCTAssertEqual(offlineProjections.count, 1)
+        XCTAssertEqual(offlineProjections.first?.deviceID, deviceID)
+        XCTAssertEqual(offlineProjections.first?.acceptedAtMs, hiddenProjection?.acceptedAtMs)
+        let replay = try await reopened.submit(permissionContracted, authenticatedDeviceID: deviceID)
+        XCTAssertTrue(replay.replayed)
+        XCTAssertEqual(replay.importedAssetIDs, [])
+        let wrongSource = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: UUID(),
+            scopeRevision: 1, snapshotSequence: 3,
+            selectedAssetIDs: [visibleID, hiddenID], assets: []
+        )
+        do {
+            _ = try await reopened.submit(wrongSource, authenticatedDeviceID: deviceID)
+            XCTFail("source epoch change requires explicit rebind")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        do {
+            _ = try await reopened.submit(first, authenticatedDeviceID: deviceID)
+            XCTFail("late packet must not replace newer projection")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+
+        let newlyVisible = RemoteLocalLibraryAsset(
+            id: hiddenID, localIdentifier: "newly-visible", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [], collections: []
+        )
+        let expandedVisibility = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 3,
+            selectedAssetIDs: [visibleID, hiddenID], assets: [newlyVisible]
+        )
+        let expandedReceipt = try await reopened.submit(
+            expandedVisibility, authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(expandedReceipt.importedAssetIDs, [hiddenID])
+
+        let revoked = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 2, snapshotSequence: 4,
+            selectedAssetIDs: [hiddenID], assets: []
+        )
+        let revokeReceipt = try await reopened.submit(revoked, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(revokeReceipt.acceptedAssetCount, 1)
+        XCTAssertEqual(revokeReceipt.importedAssetIDs, [])
+        let finalProjection = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(finalProjection?.selectedAssetIDs, [hiddenID])
+    }
+
+    func testSharedPhoneTagDecisionUsesFieldRevisionAndDurableIdempotentReceipt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("shared-tags.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let assetID = UUID()
+        let tagID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "fixture-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [.init(tagID: tagID, tagName: "家庭", decision: .accepted)],
+            collections: []
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let snapshot = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        )
+        _ = try await store.submit(snapshot, authenticatedDeviceID: deviceID)
+        func operation(
+            id: UUID = UUID(), sequence: Int64, base: Int64,
+            decision: RemoteLocalLibraryDecision
+        ) -> RemoteLocalLibraryTagDecisionRequest {
+            .init(
+                hostID: hostID, installID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, operationID: id, deviceSequence: sequence,
+                assetID: assetID, tagID: tagID, tagName: "家庭",
+                decision: decision, baseRevision: base
+            )
+        }
+        let initial = operation(sequence: 1, base: 0, decision: .accepted)
+        let unchanged = try await store.submitTagDecision(initial, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(unchanged.disposition, .unchanged)
+        XCTAssertEqual(unchanged.fieldRevision, 1)
+        XCTAssertFalse(unchanged.replayed)
+        let replay = try await store.submitTagDecision(initial, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(replay.disposition, .unchanged)
+        XCTAssertTrue(replay.replayed)
+        do {
+            _ = try await store.submitTagDecision(
+                operation(id: initial.operationID, sequence: 1, base: 0, decision: .rejected),
+                authenticatedDeviceID: deviceID
+            )
+            XCTFail("same operation ID with a different payload must fail")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+
+        let changed = try await store.submitTagDecision(
+            operation(sequence: 2, base: 1, decision: .rejected), authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(changed.disposition, .applied)
+        XCTAssertEqual(changed.fieldRevision, 2)
+        let laterSnapshot = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 2,
+            selectedAssetIDs: [assetID], assets: [asset]
+        )
+        _ = try await store.submit(laterSnapshot, authenticatedDeviceID: deviceID)
+        let shared = await store.projection(deviceID: deviceID)
+        XCTAssertEqual(shared?.sharedTagFacts.first?.decision, .rejected)
+        XCTAssertEqual(shared?.sharedTagFacts.first?.revision, 2)
+        XCTAssertEqual(shared?.assets.first?.asset.tagDecisions.first?.decision, .accepted)
+
+        let conflict = try await store.submitTagDecision(
+            operation(sequence: 3, base: 1, decision: .accepted), authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(conflict.disposition, .conflict)
+        XCTAssertEqual(conflict.fieldRevision, 2)
+        XCTAssertEqual(conflict.currentDecision, .rejected)
+        XCTAssertEqual(conflict.conflictReason, .fieldVersion)
+        let resolved = operation(sequence: 4, base: 2, decision: .accepted)
+        let resolution = try await store.submitTagDecision(resolved, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(resolution.disposition, .applied)
+        XCTAssertEqual(resolution.fieldRevision, 3)
+
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let persisted = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(persisted?.sharedTagFacts.first?.revision, 3)
+        let persistedReplay = try await reopened.submitTagDecision(
+            resolved, authenticatedDeviceID: deviceID
+        )
+        XCTAssertTrue(persistedReplay.replayed)
+        let conflictReplay = try await reopened.submitTagDecision(
+            operation(id: conflict.operationID, sequence: 3, base: 1, decision: .accepted),
+            authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(conflictReplay.conflictReason, .fieldVersion)
+        XCTAssertTrue(conflictReplay.replayed)
+        do {
+            _ = try await reopened.submitTagDecision(
+                operation(sequence: 3, base: 3, decision: .rejected),
+                authenticatedDeviceID: deviceID
+            )
+            XCTFail("late device sequence must not replace a newer decision")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let hidden = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 3,
+            selectedAssetIDs: [assetID], assets: []
+        )
+        _ = try await reopened.submit(hidden, authenticatedDeviceID: deviceID)
+        do {
+            _ = try await reopened.submitTagDecision(
+                operation(sequence: 5, base: 3, decision: .rejected),
+                authenticatedDeviceID: deviceID
+            )
+            XCTFail("permission-hidden assets must not accept new phone edits")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let afterPermissionContraction = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(afterPermissionContraction?.sharedTagFacts.first?.revision, 3)
+    }
+
+    func testSharedFavoriteTargetSurvivesSnapshotRestartAndRejectsHiddenEdits() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("shared-favorites.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let assetID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "fixture-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: true,
+            tagDecisions: [], collections: []
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        func snapshot(sequence: Int64, assets: [RemoteLocalLibraryAsset])
+            -> RemoteLocalLibrarySnapshotRequest {
+            .init(hostID: hostID, installID: installID, sourceEpoch: epoch,
+                  scopeRevision: 1, snapshotSequence: sequence,
+                  selectedAssetIDs: [assetID], assets: assets)
+        }
+        _ = try await store.submit(snapshot(sequence: 1, assets: [asset]),
+                                   authenticatedDeviceID: deviceID)
+        let initialProjection = await store.projection(deviceID: deviceID)
+        XCTAssertEqual(initialProjection?.sharedFavoriteFacts.first?.revision, 1)
+        func operation(sequence: Int64, base: Int64, target: Bool) -> RemoteLocalLibraryFavoriteTargetRequest {
+            .init(hostID: hostID, installID: installID, sourceEpoch: epoch,
+                  scopeRevision: 1, operationID: UUID(), deviceSequence: sequence,
+                  assetID: assetID, target: target, baseRevision: base)
+        }
+        let change = operation(sequence: 1, base: 1, target: false)
+        let accepted = try await store.submitFavoriteTarget(change, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(accepted.disposition, .applied)
+        XCTAssertEqual(accepted.fieldRevision, 2)
+        XCTAssertEqual(accepted.currentTarget, false)
+        let replay = try await store.submitFavoriteTarget(change, authenticatedDeviceID: deviceID)
+        XCTAssertTrue(replay.replayed)
+
+        _ = try await store.submit(snapshot(sequence: 2, assets: [asset]),
+                                   authenticatedDeviceID: deviceID)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let projection = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(projection?.sharedFavoriteFacts.first?.target, false)
+        XCTAssertEqual(projection?.sharedFavoriteFacts.first?.revision, 2)
+        XCTAssertEqual(projection?.assets.first?.asset.favoriteTarget, true)
+        let stale = try await reopened.submitFavoriteTarget(
+            operation(sequence: 2, base: 1, target: true), authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(stale.disposition, .conflict)
+        XCTAssertEqual(stale.currentTarget, false)
+        XCTAssertEqual(stale.fieldRevision, 2)
+        _ = try await reopened.submit(snapshot(sequence: 3, assets: []),
+                                      authenticatedDeviceID: deviceID)
+        do {
+            _ = try await reopened.submitFavoriteTarget(
+                operation(sequence: 3, base: 2, target: true), authenticatedDeviceID: deviceID
+            )
+            XCTFail("permission-hidden asset must reject a new favorite edit")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+    }
+
+    func testSharedCollectionMembershipRemovalSurvivesSnapshotAndRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("shared-collections.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let assetID = UUID()
+        let collectionID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "fixture-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [],
+            collections: [.init(collectionID: collectionID, collectionName: "旅行")]
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let snapshot = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        )
+        _ = try await store.submit(snapshot, authenticatedDeviceID: deviceID)
+        func operation(
+            id: UUID = UUID(), sequence: Int64, base: Int64, included: Bool,
+            collectionID: UUID = collectionID, name: String = "旅行"
+        ) -> RemoteLocalLibraryCollectionMembershipRequest {
+            .init(
+                hostID: hostID, installID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, operationID: id, deviceSequence: sequence,
+                assetID: assetID, collectionID: collectionID,
+                collectionName: name, included: included, baseRevision: base
+            )
+        }
+        let removal = operation(sequence: 1, base: 1, included: false)
+        let applied = try await store.submitCollectionMembership(
+            removal, authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(applied.disposition, .applied)
+        XCTAssertEqual(applied.fieldRevision, 2)
+        XCTAssertEqual(applied.currentIncluded, false)
+        let replay = try await store.submitCollectionMembership(
+            removal, authenticatedDeviceID: deviceID
+        )
+        XCTAssertTrue(replay.replayed)
+        _ = try await store.submit(
+            .init(
+                hostID: hostID, installID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, snapshotSequence: 2,
+                selectedAssetIDs: [assetID], assets: [asset]
+            ), authenticatedDeviceID: deviceID
+        )
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let projection = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(projection?.sharedCollectionFacts.first?.included, false)
+        XCTAssertEqual(projection?.sharedCollectionFacts.first?.revision, 2)
+        XCTAssertEqual(projection?.assets.first?.asset.collections.count, 1)
+        let stale = try await reopened.submitCollectionMembership(
+            operation(sequence: 2, base: 1, included: true),
+            authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(stale.disposition, .conflict)
+        XCTAssertEqual(stale.conflictReason, .fieldVersion)
+        let alias = try await reopened.submitCollectionMembership(
+            operation(sequence: 3, base: 0, included: true, collectionID: UUID()),
+            authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(alias.disposition, .conflict)
+        XCTAssertEqual(alias.conflictReason, .nameAlias)
+        let renamedIdentity = try await reopened.submitCollectionMembership(
+            operation(sequence: 4, base: 2, included: true, name: "另一集合"),
+            authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(renamedIdentity.disposition, .conflict)
+        XCTAssertEqual(renamedIdentity.conflictReason, .collectionIdentity)
+        _ = try await reopened.submit(
+            .init(
+                hostID: hostID, installID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, snapshotSequence: 3,
+                selectedAssetIDs: [assetID], assets: []
+            ), authenticatedDeviceID: deviceID
+        )
+        do {
+            _ = try await reopened.submitCollectionMembership(
+                operation(sequence: 5, base: 2, included: true),
+                authenticatedDeviceID: deviceID
+            )
+            XCTFail("permission-hidden assets must not accept new membership edits")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+    }
+
+    func testMacFavoriteEditsAreVersionedPagedAndScopedAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("favorite-edits.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let firstID = UUID()
+        let secondID = UUID()
+        func asset(_ id: UUID) -> RemoteLocalLibraryAsset {
+            .init(id: id, localIdentifier: id.uuidString, mediaKind: .image,
+                  createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+                  tagDecisions: [], collections: [])
+        }
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [firstID, secondID], assets: [asset(firstID), asset(secondID)]
+        ), authenticatedDeviceID: deviceID)
+        _ = try await store.setFavoriteTargetFromMac(
+            deviceID: deviceID, assetID: firstID, target: true, expectedRevision: 0
+        )
+        _ = try await store.setFavoriteTargetFromMac(
+            deviceID: deviceID, assetID: secondID, target: false, expectedRevision: 0
+        )
+        let first = try await store.favoriteChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1,
+            afterCursor: 0, limit: 1
+        )
+        XCTAssertEqual(first.changes.map(\.assetID), [firstID])
+        XCTAssertEqual(first.changes.first?.target, true)
+        XCTAssertEqual(first.changes.first?.fieldRevision, 1)
+        XCTAssertTrue(first.hasMore)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let second = try await reopened.favoriteChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1,
+            afterCursor: first.nextCursor, limit: 1
+        )
+        XCTAssertEqual(second.changes.map(\.assetID), [secondID])
+        XCTAssertFalse(second.hasMore)
+        do {
+            _ = try await reopened.setFavoriteTargetFromMac(
+                deviceID: deviceID, assetID: firstID, target: false, expectedRevision: 0
+            )
+            XCTFail("stale Mac edit must not overwrite the shared favorite")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        _ = try await reopened.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 2, snapshotSequence: 2,
+            selectedAssetIDs: [firstID], assets: []
+        ), authenticatedDeviceID: deviceID)
+        let scoped = try await reopened.favoriteChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 2,
+            afterCursor: 0
+        )
+        XCTAssertTrue(scoped.changes.isEmpty)
+        XCTAssertEqual(scoped.nextCursor, 2)
+        do {
+            _ = try await reopened.setFavoriteTargetFromMac(
+                deviceID: deviceID, assetID: secondID, target: true, expectedRevision: 1
+            )
+            XCTFail("revoked asset must reject a new edit")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .notFound)
+        }
+    }
+
+    func testMacCollectionMemberEditsAreVersionedAndPagedAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("collection-edits.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let firstID = UUID()
+        let secondID = UUID()
+        let collectionID = UUID()
+        let first = RemoteLocalLibraryAsset(
+            id: firstID, localIdentifier: "first", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [],
+            collections: [.init(collectionID: collectionID, collectionName: "旅行")]
+        )
+        let second = RemoteLocalLibraryAsset(
+            id: secondID, localIdentifier: "second", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [], collections: []
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        _ = try await store.submit(
+            .init(
+                hostID: hostID, installID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, snapshotSequence: 1,
+                selectedAssetIDs: [firstID, secondID], assets: [first, second]
+            ), authenticatedDeviceID: deviceID
+        )
+        _ = try await store.setCollectionMembershipFromMac(
+            deviceID: deviceID, assetID: firstID, collectionID: collectionID,
+            included: false, expectedRevision: 1
+        )
+        let edited = try await store.setCollectionMembershipFromMac(
+            deviceID: deviceID, assetID: secondID, collectionID: collectionID,
+            included: true, expectedRevision: 0
+        )
+        XCTAssertEqual(edited.sharedCollectionFacts.first(where: { $0.assetID == firstID })?.included, false)
+        XCTAssertEqual(edited.sharedCollectionFacts.first(where: { $0.assetID == secondID })?.revision, 1)
+        let firstPage = try await store.collectionChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1,
+            afterCursor: 0, limit: 1
+        )
+        XCTAssertEqual(firstPage.changes.count, 1)
+        XCTAssertTrue(firstPage.hasMore)
+        XCTAssertEqual(firstPage.changes.first?.included, false)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let secondPage = try await reopened.collectionChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1,
+            afterCursor: firstPage.nextCursor, limit: 1
+        )
+        XCTAssertEqual(secondPage.changes.first?.assetID, secondID)
+        XCTAssertEqual(secondPage.changes.first?.included, true)
+        XCTAssertFalse(secondPage.hasMore)
+        do {
+            _ = try await reopened.setCollectionMembershipFromMac(
+                deviceID: deviceID, assetID: firstID, collectionID: collectionID,
+                included: true, expectedRevision: 1
+            )
+            XCTFail("stale Mac editor must not overwrite a member change")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        _ = try await reopened.submit(
+            .init(
+                hostID: hostID, installID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, snapshotSequence: 2,
+                selectedAssetIDs: [firstID, secondID], assets: [first, second]
+            ), authenticatedDeviceID: deviceID
+        )
+        let persisted = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(persisted?.sharedCollectionFacts.first(where: { $0.assetID == firstID })?.included, false)
+        XCTAssertEqual(persisted?.sharedCollectionFacts.first(where: { $0.assetID == secondID })?.included, true)
+    }
+
+    func testSnapshotReceiptLookupSurvivesHostRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.json")
+        let hostID = UUID(), deviceID = UUID(), assetID = UUID()
+        let snapshot = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [.init(
+                id: assetID, localIdentifier: "old-visible-locator", mediaKind: .image,
+                createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [], collections: []
+            )]
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let before = try await store.lookupSnapshotReceipt(
+            .init(request: snapshot), authenticatedDeviceID: deviceID
+        )
+        XCTAssertNil(before.receipt)
+        _ = try await store.submit(snapshot, authenticatedDeviceID: deviceID)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let recovered = try await reopened.lookupSnapshotReceipt(
+            .init(request: snapshot), authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(recovered.receipt?.importedAssetIDs, [assetID])
+        XCTAssertEqual(recovered.receipt?.replayed, true)
+        let hidden = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: snapshot.installID,
+            sourceEpoch: snapshot.sourceEpoch, scopeRevision: 1,
+            snapshotSequence: 2, selectedAssetIDs: [assetID], assets: []
+        )
+        let unaccepted = try await reopened.lookupSnapshotReceipt(
+            .init(request: hidden), authenticatedDeviceID: deviceID
+        )
+        XCTAssertNil(unaccepted.receipt)
+    }
+
+    func testMacRenamesPhoneOriginCollectionWithCurrentCursor() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("rename.json")
+        let host = UUID(), device = UUID(), install = UUID(), epoch = UUID(), assetID = UUID(), collection = UUID()
+        let store = try RemoteLocalLibrarySyncStore(hostID: host, storageURL: url)
+        let asset = RemoteLocalLibraryAsset(id: assetID, localIdentifier: "synthetic", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil, tagDecisions: [],
+            collections: [.init(collectionID: collection, collectionName: "Phone original")])
+        _ = try await store.submit(.init(hostID: host, installID: install, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1, selectedAssetIDs: [assetID], assets: [asset]), authenticatedDeviceID: device)
+        let renamed = try await store.renameCollectionFromMac(deviceID: device, collectionID: collection,
+            expectedName: "Phone original", newName: "Mac edited", expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, expectedSnapshotSequence: 1, expectedChangeCursor: 0)
+        XCTAssertEqual(renamed.sharedCollectionFacts.first?.collectionName, "Mac edited")
+        XCTAssertFalse(renamed.macCreatedCollectionIDs.contains(collection))
+        XCTAssertEqual(renamed.collectionChangeCursor, 1)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: host, storageURL: url)
+        do {
+            _ = try await reopened.renameCollectionFromMac(deviceID: device, collectionID: collection,
+                expectedName: "Mac edited", newName: "stale", expectedSourceEpoch: epoch,
+                expectedScopeRevision: 1, expectedSnapshotSequence: 1, expectedChangeCursor: 0)
+            XCTFail("stale window must not rename")
+        } catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let page = try await reopened.collectionChanges(deviceID: device, sourceEpoch: epoch, scopeRevision: 1, afterCursor: 0)
+        XCTAssertEqual(page.changes.first?.renamedFrom, "Phone original")
+        let offline = try await reopened.submitCollectionMembership(.init(hostID: host, installID: install,
+            sourceEpoch: epoch, scopeRevision: 1, operationID: UUID(), deviceSequence: 1,
+            assetID: assetID, collectionID: collection, collectionName: "Phone original", included: false,
+            baseRevision: renamed.sharedCollectionFacts.first!.revision), authenticatedDeviceID: device)
+        XCTAssertEqual(offline.disposition, .applied)
+        _ = try await reopened.submit(.init(hostID: host, installID: install, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 2, selectedAssetIDs: [assetID], assets: []), authenticatedDeviceID: device)
+        let hidden = await reopened.projection(deviceID: device)
+        do {
+            _ = try await reopened.renameCollectionFromMac(deviceID: device, collectionID: collection,
+                expectedName: "Mac edited", newName: "hidden", expectedSourceEpoch: epoch,
+                expectedScopeRevision: 1, expectedSnapshotSequence: 2, expectedChangeCursor: hidden!.collectionChangeCursor)
+            XCTFail("hidden source must not admit new rename")
+        } catch { XCTAssertNotNil(error as? RemoteAPIError) }
+    }
+
+    func testMacCreatesSharedPhoneCollectionWithStableIdentityAndChange() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("new-collection.json")
+        let hostID = UUID(), deviceID = UUID(), installID = UUID(), epoch = UUID()
+        let assetID = UUID(), collectionID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "shared", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [], collections: []
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        ), authenticatedDeviceID: deviceID)
+        let created = try await store.createCollectionFromMac(
+            deviceID: deviceID, assetID: assetID,
+            collectionID: collectionID, collectionName: "Journey",
+            expectedInstallID: installID, expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, expectedSnapshotSequence: 1
+        )
+        XCTAssertEqual(created.sharedCollectionFacts.first?.collectionID, collectionID)
+        XCTAssertEqual(created.sharedCollectionFacts.first?.revision, 1)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let replay = try await reopened.createCollectionFromMac(
+            deviceID: deviceID, assetID: assetID,
+            collectionID: collectionID, collectionName: "Journey",
+            expectedInstallID: installID, expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, expectedSnapshotSequence: 1
+        )
+        XCTAssertEqual(replay.sharedCollectionFacts.count, 1)
+        let page = try await reopened.collectionChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1,
+            afterCursor: 0
+        )
+        XCTAssertEqual(page.changes.count, 1)
+        XCTAssertEqual(page.changes.first?.collectionID, collectionID)
+        XCTAssertEqual(page.changes.first?.included, true)
+        XCTAssertEqual(page.changes.first?.createdCollectionID, collectionID)
+        XCTAssertTrue(replay.macCreatedCollectionIDs.contains(collectionID))
+        do {
+            _ = try await reopened.createCollectionFromMac(
+                deviceID: deviceID, assetID: assetID,
+                collectionID: UUID(), collectionName: "journey",
+                expectedInstallID: installID, expectedSourceEpoch: epoch,
+                expectedScopeRevision: 1, expectedSnapshotSequence: 1
+            )
+            XCTFail("same-name different-ID collection must not merge")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let renamed = try await reopened.renameCollectionFromMac(
+            deviceID: deviceID, collectionID: collectionID,
+            expectedName: "Journey", newName: "Trip",
+            expectedSourceEpoch: epoch, expectedScopeRevision: 1,
+            expectedSnapshotSequence: 1, expectedChangeCursor: 1
+        )
+        XCTAssertEqual(renamed.sharedCollectionFacts.first?.collectionName, "Trip")
+        XCTAssertEqual(renamed.sharedCollectionFacts.first?.revision, 1)
+        let renamePage = try await reopened.collectionChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1,
+            afterCursor: 1
+        )
+        XCTAssertEqual(renamePage.changes.first?.renamedFrom, "Journey")
+        XCTAssertEqual(renamePage.changes.first?.collectionName, "Trip")
+        let rereopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let renameReplay = try await rereopened.renameCollectionFromMac(
+            deviceID: deviceID, collectionID: collectionID,
+            expectedName: "Journey", newName: "Trip",
+            expectedSourceEpoch: epoch, expectedScopeRevision: 1,
+            expectedSnapshotSequence: 1, expectedChangeCursor: 2
+        )
+        XCTAssertEqual(renameReplay.sharedCollectionFacts.first?.collectionName, "Trip")
+        _ = try await reopened.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 2,
+            selectedAssetIDs: [assetID], assets: [asset]
+        ), authenticatedDeviceID: deviceID)
+        let persisted = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(persisted?.sharedCollectionFacts.first?.collectionID, collectionID)
+        XCTAssertEqual(persisted?.sharedCollectionFacts.first?.collectionName, "Trip")
+        // The old name can now belong to another collection. A frozen offline
+        // member request must still target its original stable identity.
+        _ = try await reopened.createCollectionFromMac(
+            deviceID: deviceID, assetID: assetID,
+            collectionID: UUID(), collectionName: "Journey",
+            expectedInstallID: installID, expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, expectedSnapshotSequence: 2
+        )
+        func member(sequence: Int64, name: String, included: Bool, base: Int64)
+            -> RemoteLocalLibraryCollectionMembershipRequest {
+            .init(hostID: hostID, installID: installID, sourceEpoch: epoch,
+                  scopeRevision: 1, operationID: UUID(), deviceSequence: sequence,
+                  assetID: assetID, collectionID: collectionID, collectionName: name,
+                  included: included, baseRevision: base)
+        }
+        let offline = member(sequence: 1, name: "Journey", included: false, base: 1)
+        let offlineReceipt = try await reopened.submitCollectionMembership(
+            offline, authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(offlineReceipt.disposition, .applied)
+        XCTAssertEqual(offlineReceipt.fieldRevision, 2)
+        let afterRestart = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let lostACKRetry = try await afterRestart.submitCollectionMembership(
+            offline, authenticatedDeviceID: deviceID
+        )
+        XCTAssertTrue(lostACKRetry.replayed)
+        XCTAssertEqual(lostACKRetry.fieldRevision, 2)
+        let finalProjection = await afterRestart.projection(deviceID: deviceID)
+        XCTAssertEqual(finalProjection?.sharedCollectionFacts.first {
+            $0.collectionID == collectionID
+        }?.collectionName, "Trip")
+        let staleMember = try await afterRestart.submitCollectionMembership(
+            member(sequence: 2, name: "Journey", included: true, base: 1),
+            authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(staleMember.conflictReason, .fieldVersion)
+        let unknownName = try await afterRestart.submitCollectionMembership(
+            member(sequence: 3, name: "Unrelated", included: true, base: 2),
+            authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(unknownName.conflictReason, .collectionIdentity)
+    }
+
+    func testMigrationCheckpointRejectsLaterMacChangesAndHiddenScope() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID(), deviceID = UUID(), installID = UUID(), epoch = UUID()
+        let assetID = UUID(), tagID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "phone-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [.init(tagID: tagID, tagName: "family", decision: .accepted)],
+            collections: []
+        )
+        let store = try RemoteLocalLibrarySyncStore(
+            hostID: hostID, storageURL: root.appendingPathComponent("sync.json")
+        )
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        ), authenticatedDeviceID: deviceID)
+        let checkpoint = ImageAllMigrationSyncCheckpoint(
+            hostID: hostID, deviceID: deviceID,
+            acknowledgedScopeRevision: 1, acknowledgedSnapshotSequence: 1,
+            tagChangeCursor: 0, collectionChangeCursor: 0, favoriteChangeCursor: 0,
+            archiveManifestSHA256: String(repeating: "a", count: 64),
+            sourceVerifiedAtMs: 1_000
+        )
+        let facts = ImageAllMigrationFactSnapshot(
+            sourceDeviceID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 2, factWatermark: 1,
+            items: [.init(
+                mediaID: assetID, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [.init(tagID: tagID, tagName: "family", decision: .accepted)],
+                collections: []
+            )], syncCheckpoint: checkpoint
+        )
+        let initiallyMatches = await store.matchesMigrationCheckpoint(
+            facts, manifestSHA256: String(repeating: "a", count: 64)
+        )
+        XCTAssertTrue(initiallyMatches)
+        let preview = PhoneArchiveSourceCleanupPreflight(completionReceiptID: UUID(), backupReceiptID: UUID(),
+            checkedAtMs: 1000, candidateMediaIDs: [assetID], favoriteProtectedMediaIDs: [],
+            integrity: .init(migrationID: UUID(), manifestSHA256: String(repeating: "a", count: 64),
+                itemCount: 1, resourceCount: 1, verifiedBytes: 10, factSnapshotSequence: 2,
+                factWatermark: 1, phoneSyncCheckpoint: checkpoint, factSnapshot: facts))
+        let published = try await store.publishCleanupRecheck(preview)
+        let replayed = try await store.publishCleanupRecheck(preview)
+        XCTAssertEqual(published, replayed)
+        let report = RemotePhoneCleanupSourceReport(id: UUID(), request: published, checkedAtMs: 2000, verifiedItemCount: 1)
+        let accepted = try await store.submitCleanupSourceReport(report, authenticatedDeviceID: deviceID)
+        let repeated = try await store.submitCleanupSourceReport(report, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(accepted, repeated)
+        do { _ = try await store.submitCleanupSourceReport(report, authenticatedDeviceID: UUID()); XCTFail("wrong device") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let changedReport = RemotePhoneCleanupSourceReport(id: report.id, request: published, checkedAtMs: 2001, verifiedItemCount: 1)
+        do { _ = try await store.submitCleanupSourceReport(changedReport, authenticatedDeviceID: deviceID); XCTFail("changed replay") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: root.appendingPathComponent("sync.json"))
+        let inbox = await reopened.cleanupRecheck(authenticatedDeviceID: deviceID)
+        XCTAssertEqual(inbox.request, published)
+        XCTAssertEqual(inbox.sourceReport, report)
+        let retirement = sourceRetirementFixture(report, candidateIDs: [assetID])
+        let initialRetirement = try await store.submitSourceRetirement(retirement, authenticatedDeviceID: deviceID)
+        let replayRetirement = try await store.submitSourceRetirement(retirement, authenticatedDeviceID: deviceID)
+        XCTAssertEqual(initialRetirement, replayRetirement)
+        do { _ = try await store.submitSourceRetirement(retirement, authenticatedDeviceID: UUID()); XCTFail("wrong retirement device") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let forged = sourceRetirementFixture(report, candidateIDs: [UUID()])
+        do { _ = try await store.submitSourceRetirement(forged, authenticatedDeviceID: deviceID); XCTFail("wrong retired assets") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let auditRequest = RemotePhoneCopyAuditRequest(id: UUID(), sourceReport: report)
+        var audit = try await store.startCopyAudit(auditRequest, authenticatedDeviceID: deviceID) { _ in
+            throw RemoteAPIError(code: .conflict, message: "synthetic damaged backup")
+        }
+        for _ in 0..<50 where audit.state == .running {
+            try await Task.sleep(for: .milliseconds(10))
+            audit = try await store.copyAudit(id: auditRequest.id, authenticatedDeviceID: deviceID)
+        }
+        XCTAssertEqual(audit.state, .failed)
+        do { _ = try await store.copyAudit(id: auditRequest.id, authenticatedDeviceID: UUID()); XCTFail("other device") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        do { _ = try await reopened.copyAudit(id: auditRequest.id, authenticatedDeviceID: deviceID); XCTFail("jobs must not persist") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        await store.invalidateCopyAudits()
+        do { _ = try await store.copyAudit(id: auditRequest.id, authenticatedDeviceID: deviceID); XCTFail("stopped host invalidates jobs") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let otherInbox = await reopened.cleanupRecheck(authenticatedDeviceID: UUID())
+        XCTAssertNil(otherInbox.request)
+
+        let wrongArchiveMatches = await store.matchesMigrationCheckpoint(
+            facts, manifestSHA256: String(repeating: "b", count: 64)
+        )
+        XCTAssertFalse(wrongArchiveMatches)
+        let replacement = try await store.publishCleanupRecheck(.init(
+            completionReceiptID: preview.completionReceiptID, backupReceiptID: UUID(), checkedAtMs: 2500,
+            candidateMediaIDs: preview.candidateMediaIDs, favoriteProtectedMediaIDs: preview.favoriteProtectedMediaIDs,
+            integrity: preview.integrity))
+        XCTAssertNotEqual(replacement.id, published.id)
+        let replacedInbox = await store.cleanupRecheck(authenticatedDeviceID: deviceID)
+        XCTAssertNil(replacedInbox.sourceReport)
+        _ = try await store.setTagDecisionFromMac(
+            deviceID: deviceID, assetID: assetID, tagID: tagID,
+            decision: .rejected, expectedRevision: 1
+        )
+        let afterMacEditMatches = await store.matchesMigrationCheckpoint(
+            facts, manifestSHA256: String(repeating: "a", count: 64)
+        )
+        XCTAssertFalse(afterMacEditMatches)
+        let staleInbox = await store.cleanupRecheck(authenticatedDeviceID: deviceID)
+        XCTAssertNil(staleInbox.request)
+        XCTAssertNil(staleInbox.sourceReport)
+        do { _ = try await store.startCopyAudit(auditRequest, authenticatedDeviceID: deviceID) { _ in }; XCTFail("stale report cannot start disk work") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        do { _ = try await store.submitCleanupSourceReport(report, authenticatedDeviceID: deviceID); XCTFail("stale report") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        do { _ = try await store.publishCleanupRecheck(preview); XCTFail("stale preview must be rejected") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        // Source results may arrive after newer facts: they are historical receipts,
+        // never authorization to perform another source or archive mutation.
+        let completedRetirement = RemotePhoneSourceRetirement(binding: retirement.binding, outcome: .completed, updatedAtMs: 4000)
+        let finalRetirement = try await store.submitSourceRetirement(completedRetirement, authenticatedDeviceID: deviceID)
+        do { _ = try await store.submitSourceRetirement(retirement, authenticatedDeviceID: deviceID); XCTFail("terminal result must not downgrade") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let uncertain = sourceRetirementFixture(report, candidateIDs: [assetID])
+        _ = try await store.submitSourceRetirement(uncertain, authenticatedDeviceID: deviceID)
+        let manualClosure = RemotePhoneSourceRetirement(binding: uncertain.binding, outcome: .closedUnknown, updatedAtMs: 5000)
+        let closureReceipt = try await store.submitSourceRetirement(manualClosure, authenticatedDeviceID: deviceID)
+        let fabricatedSuccess = RemotePhoneSourceRetirement(binding: uncertain.binding, outcome: .completed, updatedAtMs: 6000)
+        do { _ = try await store.submitSourceRetirement(fabricatedSuccess, authenticatedDeviceID: deviceID); XCTFail("manual closure is not source success") }
+        catch { XCTAssertNotNil(error as? RemoteAPIError) }
+        let restarted = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: root.appendingPathComponent("sync.json"))
+        let retirementHistory = await restarted.sourceRetirementReceipts(migrationID: published.migrationID)
+        XCTAssertEqual(retirementHistory.count, 2)
+        XCTAssertTrue(retirementHistory.contains(finalRetirement))
+        XCTAssertTrue(retirementHistory.contains(closureReceipt))
+        let retainedProjection = await restarted.projection(deviceID: deviceID)
+        XCTAssertTrue(retainedProjection?.assets.contains(where: { $0.id == assetID }) == true)
+        let restartedInbox = await restarted.cleanupRecheck(authenticatedDeviceID: deviceID)
+        XCTAssertNil(restartedInbox.request)
+
+        let updatedFacts = ImageAllMigrationFactSnapshot(
+            sourceDeviceID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 3, factWatermark: 2,
+            items: [.init(
+                mediaID: assetID, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [.init(tagID: tagID, tagName: "family", decision: .rejected)],
+                collections: []
+            )], syncCheckpoint: .init(
+                hostID: hostID, deviceID: deviceID,
+                acknowledgedScopeRevision: 1, acknowledgedSnapshotSequence: 1,
+                tagChangeCursor: 1, collectionChangeCursor: 0, favoriteChangeCursor: 0,
+                archiveManifestSHA256: String(repeating: "a", count: 64),
+                sourceVerifiedAtMs: 1_001
+            )
+        )
+        let afterReconciliationMatches = await store.matchesMigrationCheckpoint(
+            updatedFacts, manifestSHA256: String(repeating: "a", count: 64)
+        )
+        XCTAssertTrue(afterReconciliationMatches)
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 2,
+            selectedAssetIDs: [assetID], assets: []
+        ), authenticatedDeviceID: deviceID)
+        let afterHiddenScopeMatches = await store.matchesMigrationCheckpoint(
+            updatedFacts, manifestSHA256: String(repeating: "a", count: 64)
+        )
+        XCTAssertFalse(afterHiddenScopeMatches)
+    }
+
+    func testMigrationCheckpointUsesConfirmedPhoneTagAliasWithoutRewritingArchiveIdentity() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID(), deviceID = UUID(), installID = UUID(), epoch = UUID()
+        let assetID = UUID(), phoneTagID = UUID(), macTagID = UUID()
+        let manifest = String(repeating: "a", count: 64)
+        let store = try RemoteLocalLibrarySyncStore(
+            hostID: hostID, storageURL: root.appendingPathComponent("sync.json")
+        )
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "phone-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [.init(
+                tagID: macTagID, tagName: "Cafe\u{301}", decision: .accepted
+            )], collections: []
+        )
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        ), authenticatedDeviceID: deviceID)
+        func facts(_ aliases: [ImageAllMigrationTagAlias]) -> ImageAllMigrationFactSnapshot {
+            .init(
+                sourceDeviceID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, snapshotSequence: 2, factWatermark: 1,
+                items: [.init(
+                    mediaID: assetID, observedFavorite: false, favoriteTarget: nil,
+                    tagDecisions: [.init(
+                        tagID: phoneTagID, tagName: "Café", decision: .accepted
+                    )], collections: []
+                )], syncCheckpoint: .init(
+                    hostID: hostID, deviceID: deviceID,
+                    acknowledgedScopeRevision: 1, acknowledgedSnapshotSequence: 1,
+                    tagChangeCursor: 0, collectionChangeCursor: 0,
+                    favoriteChangeCursor: 0, tagAliases: aliases,
+                    archiveManifestSHA256: manifest, sourceVerifiedAtMs: 1_000
+                )
+            )
+        }
+        let alias = ImageAllMigrationTagAlias(
+            localTagID: phoneTagID, localTagName: "Café",
+            remoteTagID: macTagID, remoteTagName: "Cafe\u{301}"
+        )
+        let unmatched = await store.matchesMigrationCheckpoint(
+            facts([]), manifestSHA256: manifest
+        )
+        XCTAssertFalse(unmatched)
+        let matched = await store.matchesMigrationCheckpoint(
+            facts([alias]), manifestSHA256: manifest
+        )
+        XCTAssertTrue(matched)
+        let changedName = await store.matchesMigrationCheckpoint(
+            facts([.init(
+                localTagID: phoneTagID, localTagName: "Café",
+                remoteTagID: macTagID, remoteTagName: "different"
+            )]), manifestSHA256: manifest
+        )
+        XCTAssertFalse(changedName)
+    }
+
+    func testMigrationCheckpointUsesConfirmedPhoneCollectionAliasWithoutRewritingArchiveIdentity() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID(), deviceID = UUID(), installID = UUID(), epoch = UUID()
+        let assetID = UUID(), phoneCollectionID = UUID(), macCollectionID = UUID()
+        let manifest = String(repeating: "a", count: 64)
+        let store = try RemoteLocalLibrarySyncStore(
+            hostID: hostID, storageURL: root.appendingPathComponent("sync.json")
+        )
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "phone-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [], collections: [.init(
+                collectionID: macCollectionID, collectionName: "Cafe\u{301}"
+            )]
+        )
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        ), authenticatedDeviceID: deviceID)
+        func facts(_ aliases: [ImageAllMigrationCollectionAlias]) -> ImageAllMigrationFactSnapshot {
+            .init(
+                sourceDeviceID: installID, sourceEpoch: epoch,
+                scopeRevision: 1, snapshotSequence: 2, factWatermark: 1,
+                items: [.init(
+                    mediaID: assetID, observedFavorite: false, favoriteTarget: nil,
+                    tagDecisions: [], collections: [.init(
+                        collectionID: phoneCollectionID, collectionName: "Café", included: true
+                    )]
+                )], syncCheckpoint: .init(
+                    hostID: hostID, deviceID: deviceID,
+                    acknowledgedScopeRevision: 1, acknowledgedSnapshotSequence: 1,
+                    tagChangeCursor: 0, collectionChangeCursor: 0,
+                    favoriteChangeCursor: 0, collectionAliases: aliases,
+                    archiveManifestSHA256: manifest, sourceVerifiedAtMs: 1_000
+                )
+            )
+        }
+        let alias = ImageAllMigrationCollectionAlias(
+            localCollectionID: phoneCollectionID, localCollectionName: "Café",
+            remoteCollectionID: macCollectionID, remoteCollectionName: "Cafe\u{301}"
+        )
+        let unmatched = await store.matchesMigrationCheckpoint(facts([]), manifestSHA256: manifest)
+        let matched = await store.matchesMigrationCheckpoint(facts([alias]), manifestSHA256: manifest)
+        let changedName = await store.matchesMigrationCheckpoint(facts([.init(
+            localCollectionID: phoneCollectionID, localCollectionName: "Café",
+            remoteCollectionID: macCollectionID, remoteCollectionName: "different"
+        )]), manifestSHA256: manifest)
+        XCTAssertFalse(unmatched)
+        XCTAssertTrue(matched)
+        XCTAssertFalse(changedName)
+    }
+
+    func testSharedTagIdentityConflictsHaveDistinctReasons() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let assetID = UUID()
+        let tagID = UUID()
+        let store = try RemoteLocalLibrarySyncStore(
+            hostID: hostID, storageURL: root.appendingPathComponent("sync.json")
+        )
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1, selectedAssetIDs: [assetID],
+            assets: [.init(
+                id: assetID, localIdentifier: "phone-local", mediaKind: .image,
+                createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [.init(tagID: tagID, tagName: "family", decision: .accepted)],
+                collections: []
+            )]
+        ), authenticatedDeviceID: deviceID)
+        let mismatchedName = RemoteLocalLibraryTagDecisionRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, operationID: UUID(), deviceSequence: 1,
+            assetID: assetID, tagID: tagID, tagName: "renamed",
+            decision: .rejected, baseRevision: 1
+        )
+        let identityConflict = try await store.submitTagDecision(
+            mismatchedName, authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(identityConflict.conflictReason, .tagIdentity)
+        let duplicateName = RemoteLocalLibraryTagDecisionRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, operationID: UUID(), deviceSequence: 2,
+            assetID: assetID, tagID: UUID(), tagName: "family",
+            decision: .rejected, baseRevision: 0
+        )
+        let aliasConflict = try await store.submitTagDecision(
+            duplicateName, authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(aliasConflict.conflictReason, .nameAlias)
+        XCTAssertNil(aliasConflict.currentDecision)
+    }
+
+    func testMacSharedTagEditProducesScopedDurableChangeAndPhoneConflict() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("shared-tag-changes.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let assetID = UUID()
+        let tagID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "phone-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [.init(tagID: tagID, tagName: "family", decision: .accepted)],
+            collections: []
+        )
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let snapshot = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        )
+        _ = try await store.submit(snapshot, authenticatedDeviceID: deviceID)
+        let macOperationID = UUID()
+        do {
+            _ = try await store.setTagDecisionFromMac(
+                deviceID: deviceID, assetID: assetID, tagID: tagID,
+                decision: .rejected, expectedRevision: 1,
+                expectedInstallID: UUID(), expectedSourceEpoch: epoch,
+                expectedScopeRevision: 1
+            )
+            XCTFail("wrong phone installation must fail")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        do {
+            _ = try await store.setTagDecisionFromMac(
+                deviceID: deviceID, assetID: assetID, tagID: tagID,
+                decision: .rejected, expectedRevision: 1,
+                expectedInstallID: installID, expectedSourceEpoch: epoch,
+                expectedScopeRevision: 0
+            )
+            XCTFail("stale sharing scope must fail")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let changed = try await store.setTagDecisionFromMac(
+            deviceID: deviceID, assetID: assetID, tagID: tagID,
+            decision: .rejected, expectedRevision: 1,
+            expectedInstallID: installID, expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, operationID: macOperationID
+        )
+        XCTAssertEqual(changed.sharedTagFacts.first?.revision, 2)
+        XCTAssertEqual(changed.sharedTagFacts.first?.decision, .rejected)
+        let firstPage = try await store.tagChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1, afterCursor: 0
+        )
+        XCTAssertEqual(firstPage.changes.count, 1)
+        XCTAssertEqual(firstPage.changes.first?.fieldRevision, 2)
+        XCTAssertEqual(firstPage.nextCursor, 1)
+        XCTAssertFalse(firstPage.hasMore)
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let recordedValue = await reopened.macTagOperation(
+            deviceID: deviceID, operationID: macOperationID
+        )
+        let recorded = try XCTUnwrap(recordedValue)
+        XCTAssertEqual(recorded.resultingRevision, 2)
+        XCTAssertEqual(recorded.changeSequence, 1)
+        _ = try await reopened.setTagDecisionFromMac(
+            deviceID: deviceID, assetID: assetID, tagID: tagID,
+            decision: .rejected, expectedRevision: 1,
+            expectedInstallID: installID, expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, operationID: macOperationID
+        )
+        do {
+            _ = try await reopened.setTagDecisionFromMac(
+                deviceID: deviceID, assetID: assetID, tagID: tagID,
+                decision: .cleared, expectedRevision: 1,
+                operationID: macOperationID
+            )
+            XCTFail("operation ID must not replay with another decision")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let replayedPage = try await reopened.tagChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1, afterCursor: 0
+        )
+        XCTAssertEqual(replayedPage, firstPage)
+        do {
+            _ = try await reopened.setTagDecisionFromMac(
+                deviceID: deviceID, assetID: assetID, tagID: tagID,
+                decision: .cleared, expectedRevision: 1
+            )
+            XCTFail("stale Mac edit must fail")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let phoneEdit = RemoteLocalLibraryTagDecisionRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, operationID: UUID(), deviceSequence: 1,
+            assetID: assetID, tagID: tagID, tagName: "family",
+            decision: .cleared, baseRevision: 1
+        )
+        let conflict = try await reopened.submitTagDecision(
+            phoneEdit, authenticatedDeviceID: deviceID
+        )
+        XCTAssertEqual(conflict.disposition, .conflict)
+        XCTAssertEqual(conflict.currentDecision, .rejected)
+        XCTAssertEqual(conflict.fieldRevision, 2)
+        let revoked = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 2, snapshotSequence: 2,
+            selectedAssetIDs: [], assets: []
+        )
+        _ = try await reopened.submit(revoked, authenticatedDeviceID: deviceID)
+        let afterRevoke = try await reopened.tagChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 2, afterCursor: 0
+        )
+        XCTAssertTrue(afterRevoke.changes.isEmpty)
+        do {
+            _ = try await reopened.tagChanges(
+                deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 1, afterCursor: 0
+            )
+            XCTFail("old scope must not expose tag history")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let reselected = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 3, snapshotSequence: 3,
+            selectedAssetIDs: [assetID], assets: [asset]
+        )
+        _ = try await reopened.submit(reselected, authenticatedDeviceID: deviceID)
+        let afterReselect = try await reopened.tagChanges(
+            deviceID: deviceID, sourceEpoch: epoch, scopeRevision: 3, afterCursor: 0
+        )
+        XCTAssertTrue(afterReselect.changes.isEmpty)
+    }
+
+    func testMacCreatesSharedTagFieldWithDurableIdentityAndRejectsNameAlias() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("new-shared-tag.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let installID = UUID()
+        let epoch = UUID()
+        let assetID = UUID()
+        let tagID = UUID()
+        let store = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        _ = try await store.submit(.init(
+            hostID: hostID, installID: installID, sourceEpoch: epoch,
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [.init(
+                id: assetID, localIdentifier: "phone-local", mediaKind: .image,
+                createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [], collections: []
+            )]
+        ), authenticatedDeviceID: deviceID)
+        do {
+            _ = try await store.setTagDecisionFromMac(
+                deviceID: deviceID, assetID: assetID, tagID: tagID,
+                decision: .accepted, expectedRevision: 0,
+                tagNameForCreate: "Journey"
+            )
+            XCTFail("new fields require a durable operation ID")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        let operationID = UUID()
+        _ = try await store.setTagDecisionFromMac(
+            deviceID: deviceID, assetID: assetID, tagID: tagID,
+            decision: .accepted, expectedRevision: 0,
+            expectedInstallID: installID, expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, operationID: operationID,
+            tagNameForCreate: "Journey"
+        )
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let receipt = await reopened.macTagOperation(
+            deviceID: deviceID, operationID: operationID
+        )
+        XCTAssertEqual(receipt?.createdTagName, "Journey")
+        XCTAssertEqual(receipt?.expectedRevision, 0)
+        XCTAssertEqual(receipt?.resultingRevision, 1)
+        _ = try await reopened.setTagDecisionFromMac(
+            deviceID: deviceID, assetID: assetID, tagID: tagID,
+            decision: .accepted, expectedRevision: 0,
+            expectedInstallID: installID, expectedSourceEpoch: epoch,
+            expectedScopeRevision: 1, operationID: operationID,
+            tagNameForCreate: "Journey"
+        )
+        let page = try await reopened.tagChanges(
+            deviceID: deviceID, sourceEpoch: epoch,
+            scopeRevision: 1, afterCursor: 0
+        )
+        XCTAssertEqual(page.changes.count, 1)
+        XCTAssertEqual(page.changes.first?.tagName, "Journey")
+        XCTAssertEqual(page.changes.first?.fieldRevision, 1)
+        do {
+            _ = try await reopened.setTagDecisionFromMac(
+                deviceID: deviceID, assetID: assetID, tagID: UUID(),
+                decision: .rejected, expectedRevision: 0,
+                operationID: UUID(), tagNameForCreate: "journey"
+            )
+            XCTFail("same-name different-ID must be an identity conflict")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+        _ = try await reopened.setTagDecisionFromMac(
+            deviceID: deviceID, assetID: assetID, tagID: UUID(),
+            decision: .accepted, expectedRevision: 0,
+            operationID: UUID(), tagNameForCreate: "Café"
+        )
+        do {
+            _ = try await reopened.setTagDecisionFromMac(
+                deviceID: deviceID, assetID: assetID, tagID: UUID(),
+                decision: .accepted, expectedRevision: 0,
+                operationID: UUID(), tagNameForCreate: "Cafe\u{301}"
+            )
+            XCTFail("canonically equivalent name with another ID must conflict")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .conflict)
+        }
+    }
+
+    func testVersionedTagLedgerOpensEarlierDirectoryProjection() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("legacy-projection.json")
+        let hostID = UUID()
+        let deviceID = UUID()
+        let assetID = UUID()
+        let tagID = UUID()
+        let collectionID = UUID()
+        let asset = RemoteLocalLibraryAsset(
+            id: assetID, localIdentifier: "fixture-local", mediaKind: .image,
+            createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+            tagDecisions: [.init(tagID: tagID, tagName: "旧标签", decision: .accepted)],
+            collections: [.init(collectionID: collectionID, collectionName: "旧集合")]
+        )
+        let snapshot = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID], assets: [asset]
+        )
+        let encoder = JSONEncoder()
+        let oldRecord: [String: Any] = [
+            "deviceID": deviceID.uuidString,
+            "request": try JSONSerialization.jsonObject(with: encoder.encode(snapshot)),
+            "projectedAssets": try JSONSerialization.jsonObject(with: encoder.encode([
+                RemoteLocalLibrarySyncStore.ProjectedAsset(
+                    asset: asset, lastVisibleSnapshotSequence: 1
+                )
+            ])),
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: ["records": [oldRecord]])
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try legacyData.write(to: url)
+
+        let reopened = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let projection = await reopened.projection(deviceID: deviceID)
+        XCTAssertEqual(projection?.sharedTagFacts.first?.tagID, tagID)
+        XCTAssertEqual(projection?.sharedTagFacts.first?.decision, .accepted)
+        XCTAssertEqual(projection?.sharedTagFacts.first?.revision, 1)
+        XCTAssertEqual(projection?.sharedCollectionFacts.first?.collectionID, collectionID)
+        XCTAssertEqual(projection?.sharedCollectionFacts.first?.included, true)
+    }
+
+    func testLocalLibrarySnapshotRouteRequiresPairedDeviceAndAcceptsNativeBearer() async throws {
+        let port = UInt16.random(in: 19_000...29_000)
+        let hostID = UUID()
+        let pairing = makePairingStore(hostID: hostID, listenPort: Int(port))
+        let syncStore = try RemoteLocalLibrarySyncStore(
+            hostID: hostID, storageURL: tempStorageURL(name: "local-sync.json")
+        )
+        let (server, _) = makeServer(
+            port: port, pairingStore: pairing, localLibrarySyncStore: syncStore,
+            phoneCopyAuditor: { report in
+                guard report.isValid else { throw RemoteAPIError(code: .badRequest, message: "invalid fixture") }
+            }
+        )
+        try await server.start()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        defer { Task { await server.stop() } }
+
+        let offer = await pairing.issueOffer()
+        let tokens = try await pairing.completePairing(.init(
+            pairingToken: offer.pairingToken,
+            deviceName: "Synthetic iPhone",
+            devicePublicKeySPKI_SHA256: "fixture-key"
+        ))
+        let assetID = UUID()
+        let snapshot = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: UUID(), sourceEpoch: UUID(),
+            scopeRevision: 1, snapshotSequence: 1,
+            selectedAssetIDs: [assetID],
+            assets: [.init(
+                id: assetID, localIdentifier: "fixture-locator", mediaKind: .image,
+                createdAtMs: nil, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [], collections: []
+            )]
+        )
+        let body = try JSONEncoder().encode(snapshot)
+        func request(authorization: String?, cookie: String? = nil) -> URLRequest {
+            var request = URLRequest(url: URL(string:
+                "http://127.0.0.1:\(port)\(RemoteHTTPPaths.localLibrarySnapshot)"
+            )!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let authorization { request.setValue(authorization, forHTTPHeaderField: "Authorization") }
+            if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+            request.httpBody = body
+            return request
+        }
+        let (acceptedData, acceptedResponse) = try await URLSession.shared.data(for: request(
+            authorization: "Bearer \(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(acceptedResponse as? HTTPURLResponse).statusCode, 200)
+        let receipt = try JSONDecoder().decode(
+            RemoteLocalLibrarySnapshotReceipt.self, from: acceptedData
+        )
+        XCTAssertEqual(receipt.deviceID, tokens.deviceID)
+        XCTAssertEqual(receipt.acceptedAssetCount, 1)
+        let nativeClient = RemoteLibraryClient(endpoint: try RemoteHostEndpoint(host: "127.0.0.1",
+            port: Int(port), accessToken: tokens.accessToken))
+        let inbox = try await nativeClient.fetchPhoneCleanupRecheck()
+        XCTAssertEqual(inbox.hostID, hostID)
+        XCTAssertEqual(inbox.deviceID, tokens.deviceID)
+        XCTAssertNil(inbox.request)
+        let checkpoint = ImageAllMigrationSyncCheckpoint(hostID: hostID, deviceID: tokens.deviceID,
+            acknowledgedScopeRevision: 1, acknowledgedSnapshotSequence: 1,
+            tagChangeCursor: 0, collectionChangeCursor: 0, favoriteChangeCursor: 0,
+            archiveManifestSHA256: String(repeating: "a", count: 64), sourceVerifiedAtMs: 1000)
+        let facts = ImageAllMigrationFactSnapshot(sourceDeviceID: snapshot.installID,
+            sourceEpoch: snapshot.sourceEpoch, scopeRevision: 1, snapshotSequence: 2, factWatermark: 0,
+            items: [.init(mediaID: assetID, observedFavorite: false, favoriteTarget: nil,
+                tagDecisions: [], collections: [])], syncCheckpoint: checkpoint)
+        let recheck = try await syncStore.publishCleanupRecheck(.init(completionReceiptID: UUID(), backupReceiptID: UUID(),
+            checkedAtMs: 1000, candidateMediaIDs: [assetID], favoriteProtectedMediaIDs: [],
+            integrity: .init(migrationID: UUID(), manifestSHA256: String(repeating: "a", count: 64),
+                itemCount: 1, resourceCount: 1, verifiedBytes: 10, factSnapshotSequence: 2,
+                factWatermark: 0, phoneSyncCheckpoint: checkpoint, factSnapshot: facts)))
+        let deliveredInbox = try await nativeClient.fetchPhoneCleanupRecheck()
+        XCTAssertEqual(deliveredInbox.request, recheck)
+        let sourceReport = RemotePhoneCleanupSourceReport(id: UUID(), request: recheck,
+            checkedAtMs: 2000, verifiedItemCount: 1)
+        let reportReceipt = try await nativeClient.submitPhoneCleanupSourceReport(sourceReport)
+        XCTAssertEqual(reportReceipt, sourceReport)
+        let reportedInbox = try await nativeClient.fetchPhoneCleanupRecheck()
+        XCTAssertEqual(reportedInbox.sourceReport, sourceReport)
+        let retirement = sourceRetirementFixture(sourceReport, candidateIDs: [assetID])
+        XCTAssertLessThan(try JSONEncoder().encode(retirement).count, 2048)
+        let retirementReceipt = try await nativeClient.submitPhoneSourceRetirement(retirement)
+        XCTAssertEqual(retirementReceipt.report, retirement)
+        let retirementReplay = try await nativeClient.submitPhoneSourceRetirement(retirement)
+        XCTAssertEqual(retirementReplay, retirementReceipt)
+        var noRetirementBearer = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(RemoteHTTPPaths.phoneSourceRetirement)")!)
+        noRetirementBearer.httpMethod = "POST"
+        noRetirementBearer.httpBody = try JSONEncoder().encode(retirement)
+        let (_, deniedRetirement) = try await URLSession.shared.data(for: noRetirementBearer)
+        XCTAssertEqual((deniedRetirement as? HTTPURLResponse)?.statusCode, 401)
+        let auditRequest = RemotePhoneCopyAuditRequest(id: UUID(), sourceReport: sourceReport)
+        var audit = try await nativeClient.startPhoneCopyAudit(auditRequest)
+        for _ in 0..<50 where audit.state == .running {
+            try await Task.sleep(for: .milliseconds(10))
+            audit = try await nativeClient.fetchPhoneCopyAudit(auditRequest)
+        }
+        XCTAssertEqual(audit.state, .passed)
+        XCTAssertNotNil(audit.checkedAtMs)
+        XCTAssertEqual(audit.request, auditRequest)
+        var noAuditBearer = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(RemoteHTTPPaths.phoneCleanupCopyAudit)")!)
+        noAuditBearer.httpMethod = "POST"
+        noAuditBearer.httpBody = try JSONEncoder().encode(auditRequest)
+        let (_, deniedAudit) = try await URLSession.shared.data(for: noAuditBearer)
+        XCTAssertEqual((deniedAudit as? HTTPURLResponse)?.statusCode, 401)
+        var noReportBearer = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(RemoteHTTPPaths.phoneCleanupSourceReport)")!)
+        noReportBearer.httpMethod = "POST"
+        noReportBearer.httpBody = try JSONEncoder().encode(sourceReport)
+        let (_, deniedReport) = try await URLSession.shared.data(for: noReportBearer)
+        XCTAssertEqual((deniedReport as? HTTPURLResponse)?.statusCode, 401)
+
+        var noBearer = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(RemoteHTTPPaths.phoneCleanupRecheck)")!)
+        noBearer.httpMethod = "GET"
+        let (_, deniedInbox) = try await URLSession.shared.data(for: noBearer)
+        XCTAssertEqual((deniedInbox as? HTTPURLResponse)?.statusCode, 401)
+        let lookup = try RemoteLocalLibrarySnapshotReceiptLookup(request: snapshot)
+        let canonical = JSONEncoder()
+        canonical.outputFormatting = [.sortedKeys]
+        let snapshotBytes = try canonical.encode(snapshot)
+        var chunkRequest = request(authorization: "Bearer \(tokens.accessToken)")
+        chunkRequest.url = URL(string: "http://127.0.0.1:\(port)\(RemoteHTTPPaths.localLibrarySnapshotChunk)")!
+        chunkRequest.httpBody = try JSONEncoder().encode(RemoteLocalLibrarySnapshotChunk(
+            snapshot: lookup, totalBytes: snapshotBytes.count, offset: 0, bytes: snapshotBytes
+        ))
+        let (chunkData, chunkResponse) = try await URLSession.shared.data(for: chunkRequest)
+        XCTAssertEqual((chunkResponse as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue(try JSONDecoder().decode(RemoteLocalLibrarySnapshotChunkReceipt.self, from: chunkData)
+            .snapshotReceipt?.replayed == true)
+        chunkRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+        let (_, deniedChunk) = try await URLSession.shared.data(for: chunkRequest)
+        XCTAssertEqual((deniedChunk as? HTTPURLResponse)?.statusCode, 401)
+        func lookupRequest(_ candidate: RemoteLocalLibrarySnapshotReceiptLookup,
+                           authorization: String?) throws -> URLRequest {
+            var request = URLRequest(url: URL(string:
+                "http://127.0.0.1:\(port)\(RemoteHTTPPaths.localLibrarySnapshotReceipt)"
+            )!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let authorization {
+                request.setValue(authorization, forHTTPHeaderField: "Authorization")
+            }
+            request.httpBody = try JSONEncoder().encode(candidate)
+            return request
+        }
+        let (lookupData, lookupResponse) = try await URLSession.shared.data(for: lookupRequest(
+            lookup, authorization: "Bearer \(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(lookupResponse as? HTTPURLResponse).statusCode, 200)
+        let found = try JSONDecoder().decode(
+            RemoteLocalLibrarySnapshotReceiptLookupResult.self, from: lookupData
+        )
+        XCTAssertEqual(found.receipt?.importedAssetIDs, [assetID])
+        XCTAssertEqual(found.receipt?.replayed, true)
+        let (unpairedLookupData, unpairedLookupResponse) = try await URLSession.shared.data(
+            for: lookupRequest(lookup, authorization: nil)
+        )
+        XCTAssertEqual(try XCTUnwrap(unpairedLookupResponse as? HTTPURLResponse).statusCode, 401)
+        XCTAssertFalse(unpairedLookupData.isEmpty)
+        let different = RemoteLocalLibrarySnapshotRequest(
+            hostID: hostID, installID: snapshot.installID,
+            sourceEpoch: snapshot.sourceEpoch, scopeRevision: 1,
+            snapshotSequence: 1, selectedAssetIDs: [assetID], assets: []
+        )
+        let (_, mismatchedLookupResponse) = try await URLSession.shared.data(
+            for: lookupRequest(try .init(request: different),
+                               authorization: "Bearer \(tokens.accessToken)")
+        )
+        XCTAssertEqual(try XCTUnwrap(mismatchedLookupResponse as? HTTPURLResponse).statusCode, 409)
+        var capabilitiesRequest = URLRequest(url: URL(string:
+            "http://127.0.0.1:\(port)\(RemoteHTTPPaths.capabilities)"
+        )!)
+        capabilitiesRequest.setValue(
+            "Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization"
+        )
+        let (capabilitiesData, _) = try await URLSession.shared.data(for: capabilitiesRequest)
+        let capabilities = try JSONDecoder().decode(
+            RemoteCapabilities.self, from: capabilitiesData
+        )
+        XCTAssertTrue(capabilities.capabilities.contains(.localLibrarySnapshot))
+        XCTAssertTrue(capabilities.capabilities.contains(.localLibraryTagOperations))
+        XCTAssertTrue(capabilities.capabilities.contains(.localLibraryTagChanges))
+        XCTAssertTrue(capabilities.capabilities.contains(.localLibraryCollectionMembership))
+        XCTAssertTrue(capabilities.capabilities.contains(.localLibraryCollectionChanges))
+        XCTAssertTrue(capabilities.capabilities.contains(.localLibraryFavoriteTarget))
+        XCTAssertTrue(capabilities.capabilities.contains(.localLibraryFavoriteChanges))
+
+        let tagOperation = RemoteLocalLibraryTagDecisionRequest(
+            hostID: hostID, installID: snapshot.installID,
+            sourceEpoch: snapshot.sourceEpoch, scopeRevision: 1,
+            operationID: UUID(), deviceSequence: 1,
+            assetID: assetID, tagID: UUID(), tagName: "家庭",
+            decision: .accepted, baseRevision: 0
+        )
+        func tagRequest(authorization: String?, cookie: String? = nil) throws -> URLRequest {
+            var request = URLRequest(url: URL(string:
+                "http://127.0.0.1:\(port)\(RemoteHTTPPaths.localLibraryTagDecision)"
+            )!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let authorization { request.setValue(authorization, forHTTPHeaderField: "Authorization") }
+            if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+            request.httpBody = try JSONEncoder().encode(tagOperation)
+            return request
+        }
+        let (tagData, tagResponse) = try await URLSession.shared.data(for: tagRequest(
+            authorization: "Bearer \(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(tagResponse as? HTTPURLResponse).statusCode, 200)
+        let tagReceipt = try JSONDecoder().decode(
+            RemoteLocalLibraryTagDecisionReceipt.self, from: tagData
+        )
+        XCTAssertEqual(tagReceipt.disposition, .applied)
+        XCTAssertEqual(tagReceipt.fieldRevision, 1)
+        let collectionOperation = RemoteLocalLibraryCollectionMembershipRequest(
+            hostID: hostID, installID: snapshot.installID,
+            sourceEpoch: snapshot.sourceEpoch, scopeRevision: 1,
+            operationID: UUID(), deviceSequence: 2,
+            assetID: assetID, collectionID: UUID(), collectionName: "旅行",
+            included: true, baseRevision: 0
+        )
+        func collectionRequest(authorization: String?, cookie: String? = nil) throws -> URLRequest {
+            var request = URLRequest(url: URL(string:
+                "http://127.0.0.1:\(port)\(RemoteHTTPPaths.localLibraryCollectionMembership)"
+            )!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let authorization { request.setValue(authorization, forHTTPHeaderField: "Authorization") }
+            if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+            request.httpBody = try JSONEncoder().encode(collectionOperation)
+            return request
+        }
+        let (collectionData, collectionResponse) = try await URLSession.shared.data(for: collectionRequest(
+            authorization: "Bearer \(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(collectionResponse as? HTTPURLResponse).statusCode, 200)
+        let collectionReceipt = try JSONDecoder().decode(
+            RemoteLocalLibraryCollectionMembershipReceipt.self, from: collectionData
+        )
+        XCTAssertEqual(collectionReceipt.disposition, .applied)
+        XCTAssertEqual(collectionReceipt.fieldRevision, 1)
+        let sharedCollectionProjection = await syncStore.projection(deviceID: tokens.deviceID)
+        XCTAssertEqual(sharedCollectionProjection?.sharedCollectionFacts.first?.included, true)
+        let favoriteOperation = RemoteLocalLibraryFavoriteTargetRequest(
+            hostID: hostID, installID: snapshot.installID,
+            sourceEpoch: snapshot.sourceEpoch, scopeRevision: 1,
+            operationID: UUID(), deviceSequence: 3,
+            assetID: assetID, target: true, baseRevision: 0
+        )
+        func favoriteRequest(authorization: String?, cookie: String? = nil) throws -> URLRequest {
+            var request = URLRequest(url: URL(string:
+                "http://127.0.0.1:\(port)\(RemoteHTTPPaths.localLibraryFavoriteTarget)"
+            )!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let authorization { request.setValue(authorization, forHTTPHeaderField: "Authorization") }
+            if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+            request.httpBody = try JSONEncoder().encode(favoriteOperation)
+            return request
+        }
+        let (favoriteData, favoriteResponse) = try await URLSession.shared.data(for: favoriteRequest(
+            authorization: "Bearer \(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(favoriteResponse as? HTTPURLResponse).statusCode, 200)
+        let favoriteReceipt = try JSONDecoder().decode(
+            RemoteLocalLibraryFavoriteTargetReceipt.self, from: favoriteData
+        )
+        XCTAssertEqual(favoriteReceipt.disposition, .applied)
+        XCTAssertEqual(favoriteReceipt.fieldRevision, 1)
+        let (_, favoriteCookieResponse) = try await URLSession.shared.data(for: favoriteRequest(
+            authorization: nil, cookie: "imageall_session=fixture"
+        ))
+        XCTAssertEqual(try XCTUnwrap(favoriteCookieResponse as? HTTPURLResponse).statusCode, 401)
+        _ = try await syncStore.setTagDecisionFromMac(
+            deviceID: tokens.deviceID, assetID: assetID, tagID: tagOperation.tagID,
+            decision: .rejected, expectedRevision: 1
+        )
+        var changesURL = URLComponents()
+        changesURL.scheme = "http"
+        changesURL.host = "127.0.0.1"
+        changesURL.port = Int(port)
+        changesURL.path = RemoteHTTPPaths.localLibraryTagChanges
+        changesURL.queryItems = [
+            .init(name: "sourceEpoch", value: snapshot.sourceEpoch.uuidString),
+            .init(name: "scopeRevision", value: "1"),
+            .init(name: "afterCursor", value: "0")
+        ]
+        var changesRequest = URLRequest(url: try XCTUnwrap(changesURL.url))
+        changesRequest.setValue("Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization")
+        let (changesData, changesResponse) = try await URLSession.shared.data(for: changesRequest)
+        XCTAssertEqual(try XCTUnwrap(changesResponse as? HTTPURLResponse).statusCode, 200)
+        let changes = try JSONDecoder().decode(
+            RemoteLocalLibraryTagChangesPage.self, from: changesData
+        )
+        XCTAssertEqual(changes.deviceID, tokens.deviceID)
+        XCTAssertEqual(changes.changes.first?.decision, .rejected)
+        _ = try await syncStore.setCollectionMembershipFromMac(
+            deviceID: tokens.deviceID, assetID: assetID,
+            collectionID: collectionOperation.collectionID,
+            included: false, expectedRevision: 1
+        )
+        var collectionChangesURL = changesURL
+        collectionChangesURL.path = RemoteHTTPPaths.localLibraryCollectionChanges
+        var collectionChangesRequest = URLRequest(url: try XCTUnwrap(collectionChangesURL.url))
+        collectionChangesRequest.setValue(
+            "Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization"
+        )
+        let (collectionChangesData, collectionChangesResponse) = try await URLSession.shared.data(
+            for: collectionChangesRequest
+        )
+        XCTAssertEqual(try XCTUnwrap(collectionChangesResponse as? HTTPURLResponse).statusCode, 200)
+        let collectionChanges = try JSONDecoder().decode(
+            RemoteLocalLibraryCollectionChangesPage.self, from: collectionChangesData
+        )
+        XCTAssertEqual(collectionChanges.deviceID, tokens.deviceID)
+        XCTAssertEqual(collectionChanges.changes.first?.included, false)
+        _ = try await syncStore.setFavoriteTargetFromMac(
+            deviceID: tokens.deviceID, assetID: assetID,
+            target: false, expectedRevision: 1
+        )
+        var favoriteChangesURL = changesURL
+        favoriteChangesURL.path = RemoteHTTPPaths.localLibraryFavoriteChanges
+        var favoriteChangesRequest = URLRequest(url: try XCTUnwrap(favoriteChangesURL.url))
+        favoriteChangesRequest.setValue(
+            "Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization"
+        )
+        let (favoriteChangesData, favoriteChangesResponse) = try await URLSession.shared.data(
+            for: favoriteChangesRequest
+        )
+        XCTAssertEqual(try XCTUnwrap(favoriteChangesResponse as? HTTPURLResponse).statusCode, 200)
+        let favoriteChanges = try JSONDecoder().decode(
+            RemoteLocalLibraryFavoriteChangesPage.self, from: favoriteChangesData
+        )
+        XCTAssertEqual(favoriteChanges.deviceID, tokens.deviceID)
+        XCTAssertEqual(favoriteChanges.changes.first?.target, false)
+        favoriteChangesRequest.setValue(
+            "Bearer \(Self.legacyDebugToken)", forHTTPHeaderField: "Authorization"
+        )
+        let (_, unpairedFavoriteChanges) = try await URLSession.shared.data(
+            for: favoriteChangesRequest
+        )
+        XCTAssertEqual(try XCTUnwrap(unpairedFavoriteChanges as? HTTPURLResponse).statusCode, 401)
+        collectionChangesRequest.setValue(
+            "Bearer \(Self.legacyDebugToken)", forHTTPHeaderField: "Authorization"
+        )
+        let (_, unpairedCollectionChanges) = try await URLSession.shared.data(
+            for: collectionChangesRequest
+        )
+        XCTAssertEqual(try XCTUnwrap(unpairedCollectionChanges as? HTTPURLResponse).statusCode, 401)
+        changesRequest.setValue(
+            "Bearer \(Self.legacyDebugToken)", forHTTPHeaderField: "Authorization"
+        )
+        let (_, unpairedChanges) = try await URLSession.shared.data(for: changesRequest)
+        XCTAssertEqual(try XCTUnwrap(unpairedChanges as? HTTPURLResponse).statusCode, 401)
+        let (_, untrustedTagResponse) = try await URLSession.shared.data(for: tagRequest(
+            authorization: nil,
+            cookie: "\(RemoteWebCompanionSession.accessCookieName)=\(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(untrustedTagResponse as? HTTPURLResponse).statusCode, 403)
+        let (_, untrustedCollectionResponse) = try await URLSession.shared.data(for: collectionRequest(
+            authorization: nil,
+            cookie: "\(RemoteWebCompanionSession.accessCookieName)=\(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(untrustedCollectionResponse as? HTTPURLResponse).statusCode, 403)
+
+        let (_, cookieResponse) = try await URLSession.shared.data(for: request(
+            authorization: nil,
+            cookie: "\(RemoteWebCompanionSession.accessCookieName)=\(tokens.accessToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(cookieResponse as? HTTPURLResponse).statusCode, 403)
+        let (_, debugResponse) = try await URLSession.shared.data(for: request(
+            authorization: "Bearer \(Self.legacyDebugToken)"
+        ))
+        XCTAssertEqual(try XCTUnwrap(debugResponse as? HTTPURLResponse).statusCode, 401)
+    }
 
     func testReviewSourceQueryDistinguishesAllPartialAndExplicitEmptyScopes() throws {
         let sourceID = UUID(uuidString: "77777777-7777-4777-8777-777777777777")!
@@ -820,10 +3036,28 @@ final class RemoteHTTPServerTests: XCTestCase {
         )
     }
 
-    private func makeServer(
+    private func sourceRetirementFixture(_ source: RemotePhoneCleanupSourceReport, candidateIDs: [UUID]) -> RemotePhoneSourceRetirement {
+        let r = source.request
+        let binding = RemotePhoneSourceRetirementBinding(operationID: UUID(), hostID: r.hostID, deviceID: r.deviceID,
+            requestID: r.id, sourceReportID: source.id, migrationID: r.migrationID,
+            sourceInstallID: r.sourceInstallID, sourceEpoch: r.sourceEpoch, scopeRevision: r.scopeRevision,
+            completionReceiptID: r.completionReceiptID, backupReceiptID: r.backupReceiptID,
+            manifestSHA256: r.manifestSHA256, factSnapshotSHA256: r.factSnapshotSHA256!, candidateAssetIDs: candidateIDs)
+        return .init(binding: binding, outcome: .outcomeUnknown, updatedAtMs: 3000)
+    }
+
+    // Shared by the isolated mobile-task/HTTP/catalog integration scenario.
+    func makeServer(
         port: UInt16,
         catalog: any RemoteCatalogServing = RemoteHTTPServerTestCatalog(),
         pairingStore: RemotePairingStore? = nil,
+        localLibrarySyncStore: RemoteLocalLibrarySyncStore? = nil,
+        phoneCopyAuditor: (@Sendable (RemotePhoneCleanupSourceReport) async throws -> Void)? = nil,
+        migrationTransferStore: ImageAllMigrationTransferStore? = nil,
+        migrationHandoffAccepted: (@Sendable () async -> Void)? = nil,
+        automaticCleanupProvider: (@Sendable (RemoteImportTaskQuery, UUID, UUID) async throws -> RemoteExportCleanupReceipt)? = nil,
+        exportCleanupReceiptProvider: (@Sendable (RemoteImportTaskQuery, UUID, UUID) async throws -> RemoteExportCleanupReceipt)? = nil,
+        importTaskStatusProvider: (@Sendable (RemoteImportTaskQuery) async throws -> RemoteImportTaskStatus?)? = nil,
         accessAccountStore: RemoteAccessAccountStore? = nil,
         trainingWorkspace: (any TrainingWorkspacePort)? = nil,
         trainingCommands: (any RemoteTrainingCommandPort)? = nil,
@@ -835,7 +3069,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         hostAppVersion: String = "1.0.0",
         webAssetStore: RemoteWebCompanionAssetStore = RemoteWebCompanionAssetStore(),
         mediaResources: any RemoteMediaResourceProviding = UnavailableRemoteMediaResourceProvider(),
-        originalAssetOpener: (any LibraryOriginalAssetOpening)? = nil
+        originalAssetOpener: (any LibraryOriginalAssetOpening)? = nil,
+        hostID: UUID? = nil
     ) -> (RemoteHTTPServer, RemotePairingStore) {
         let store = pairingStore ?? makePairingStore(listenPort: Int(port))
         let facade = RemoteCatalogFacade(
@@ -850,18 +3085,27 @@ final class RemoteHTTPServerTests: XCTestCase {
             workspaceNotices: workspaceNotices,
             idempotency: makeIdempotencyStore(),
             hostAppVersion: hostAppVersion,
-            listenPort: Int(port)
+            listenPort: Int(port),
+            hostID: hostID
         )
         let server = RemoteHTTPServer(
             facade: facade,
             pairingStore: store,
+            localLibrarySyncStore: localLibrarySyncStore,
+            phoneCopyAuditor: phoneCopyAuditor,
+            migrationTransferStore: migrationTransferStore,
+            migrationHandoffAccepted: migrationHandoffAccepted,
+            automaticCleanupProvider: automaticCleanupProvider,
+            exportCleanupReceiptProvider: exportCleanupReceiptProvider,
+            importTaskStatusProvider: importTaskStatusProvider,
             accessAccountStore: accessAccountStore ?? makeAccessAccountStore(),
             eventBroker: RemoteEventBroker(),
             mediaResources: mediaResources,
             originalAssetOpener: originalAssetOpener,
             webAssetStore: webAssetStore,
-            secIdentity: nil,
-            port: port
+            port: port,
+            advertisementName: hostID == nil ? RemoteHTTPServer.defaultAdvertisementName() : "ImageAll USB task acceptance",
+            hostID: hostID
         )
         return (server, store)
     }
@@ -1212,12 +3456,15 @@ final class RemoteHTTPServerTests: XCTestCase {
 
         let (snapshotData, snapshotResponse) = try await URLSession.shared.data(
             for: authorizedRequest(
-                path: "\(RemoteHTTPPaths.worldMapSnapshot)?west=118&south=30&east=123&north=33"
+                path: "\(RemoteHTTPPaths.worldMapSnapshot)?west=118&south=30&east=123&north=33&mediaScope=videos"
             )
         )
         XCTAssertEqual(try XCTUnwrap(snapshotResponse as? HTTPURLResponse).statusCode, 200)
         let snapshot = try JSONDecoder().decode(RemoteWorldMapSnapshot.self, from: snapshotData)
         XCTAssertTrue(snapshot.clusters.isEmpty)
+        let (_, invalidScope) = try await URLSession.shared.data(for: authorizedRequest(
+            path: "\(RemoteHTTPPaths.worldMapSnapshot)?mediaScope=future"))
+        XCTAssertEqual((invalidScope as? HTTPURLResponse)?.statusCode, 400)
 
         let (overviewData, overviewResponse) = try await URLSession.shared.data(
             for: authorizedRequest(path: RemoteHTTPPaths.galleryOverview)
@@ -1254,6 +3501,19 @@ final class RemoteHTTPServerTests: XCTestCase {
             from: backfillData
         )
         XCTAssertEqual(backfills.first?.sourceDisplayName, "Synthetic Folder")
+        XCTAssertNil(backfills.first?.mediaScope)
+        let (mixedData, mixedResponse) = try await URLSession.shared.data(
+            for: authorizedRequest(path: RemoteHTTPPaths.worldMapLocationBackfill + "?mediaScope=all")
+        )
+        XCTAssertEqual(try XCTUnwrap(mixedResponse as? HTTPURLResponse).statusCode, 200)
+        let mixed = try JSONDecoder().decode([RemoteWorldMapLocationBackfillSnapshot].self, from: mixedData)
+        XCTAssertEqual(mixed.first?.mediaScope, .all)
+        XCTAssertEqual(catalog.backfillScopes.last, .all)
+        let (_, invalidScopeResponse) = try await URLSession.shared.data(
+            for: authorizedRequest(path: RemoteHTTPPaths.worldMapLocationBackfill + "?mediaScope=audio")
+        )
+        XCTAssertEqual(try XCTUnwrap(invalidScopeResponse as? HTTPURLResponse).statusCode, 400)
+
 
         var backfillCommand = authorizedRequest(
             path: RemoteHTTPPaths.worldMapLocationBackfillRequests,
@@ -1263,7 +3523,8 @@ final class RemoteHTTPServerTests: XCTestCase {
             RemoteWorldMapLocationBackfillCommandRequest(
                 operationID: UUID(),
                 sourceID: sourceID,
-                action: .start
+                action: .start,
+                mediaScope: .videos
             )
         )
         let (commandData, commandResponse) = try await URLSession.shared.data(for: backfillCommand)
@@ -1273,6 +3534,8 @@ final class RemoteHTTPServerTests: XCTestCase {
             from: commandData
         )
         XCTAssertEqual(command.snapshot.sourceID, sourceID)
+        XCTAssertEqual(command.snapshot.mediaScope, .videos)
+        XCTAssertEqual(Array(catalog.backfillScopes.suffix(2)), [.videos, .videos])
         XCTAssertEqual(catalog.worldMapLocationBackfillStartCount, 1)
 
         let (placeData, placeResponse) = try await URLSession.shared.data(
@@ -1782,7 +4045,7 @@ final class RemoteHTTPServerTests: XCTestCase {
             from: snapshotData
         )
         XCTAssertTrue(snapshot.isAvailable)
-        XCTAssertEqual(snapshot.maximumSampleCount, 500)
+        XCTAssertEqual(snapshot.maximumSampleCount, AppPersonalSampleSuggestionLimits.defaultSampleCount)
         XCTAssertEqual(snapshot.activities.first?.availableActions, [.cancel])
 
         var submitRequest = URLRequest(
@@ -2168,33 +4431,86 @@ final class RemoteHTTPServerTests: XCTestCase {
         )
     }
 
-    func testPairingCompleteRequiresNoBearerTokenAndIssuesSessionTokens() async throws {
+    func testPairingRefreshRecoversLostHTTPResponseAcrossHostRestart() async throws {
         let port = UInt16.random(in: 19_000...29_000)
-        let pairingStore = makePairingStore(listenPort: Int(port))
-        let (server, store) = makeServer(port: port, pairingStore: pairingStore)
+        let restartedPort = UInt16.random(in: 29_001...39_000)
+        let storageURL = tempStorageURL(name: "pairing.json")
+        let context = RemotePairingStore.HostContext(
+            hostID: UUID(), hostDisplayName: "Synthetic Host", listenPort: Int(port),
+            usesTLS: false, certificateFingerprintSHA256: ""
+        )
+        let pairingStore = RemotePairingStore(hostContext: context, storageURL: storageURL)
+        let (server, store) = makeServer(port: port, pairingStore: pairingStore, hostID: context.hostID)
         try await server.start()
-        try await Task.sleep(nanoseconds: 150_000_000)
+        defer { Task { await server.stop() } }
+        try await Task.sleep(for: .milliseconds(150))
 
         let offer = await store.issueOffer()
-
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/pairing/complete")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(
-            RemotePairingCompleteRequest(
-                pairingToken: offer.pairingToken,
-                deviceName: "iPhone",
-                devicePublicKeySPKI_SHA256: "abc123"
-            )
-        )
-        let (data, response) = try await URLSession.shared.data(for: request)
-        await server.stop()
-
-        let http = try XCTUnwrap(response as? HTTPURLResponse)
-        XCTAssertEqual(http.statusCode, 200)
-        let tokens = try JSONDecoder().decode(RemoteSessionTokens.self, from: data)
+        let endpoint = try RemoteHostEndpoint(host: "127.0.0.1", port: Int(port), accessToken: "")
+        let mobile = RemoteLibraryClient(endpoint: endpoint)
+        let tokens = try await mobile.completePairing(.init(
+            pairingToken: offer.pairingToken, deviceName: "Synthetic iPhone", devicePublicKeySPKI_SHA256: "synthetic-key"
+        ))
         XCTAssertFalse(tokens.accessToken.isEmpty)
         XCTAssertFalse(tokens.refreshToken.isEmpty)
+
+        let vault = RemoteSessionCredentialVault.syntheticInMemory()
+        try vault.saveRefreshToken(tokens.refreshToken)
+        let refresh = try vault.prepareRefresh(deviceID: tokens.deviceID, refreshToken: tokens.refreshToken)
+        let interrupted = RemoteLibraryClient(endpoint: endpoint, transport: DiscardSuccessfulHTTPResponse())
+        do {
+            _ = try await interrupted.refreshSession(refresh)
+            XCTFail("Expected the committed response to be lost before the client can save it")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost)
+        }
+        await server.stop()
+
+        let restartedContext = RemotePairingStore.HostContext(
+            hostID: context.hostID, hostDisplayName: context.hostDisplayName, listenPort: Int(restartedPort),
+            usesTLS: context.usesTLS, certificateFingerprintSHA256: context.certificateFingerprintSHA256
+        )
+        let restartedStore = RemotePairingStore(hostContext: restartedContext, storageURL: storageURL)
+        let (restartedServer, _) = makeServer(port: restartedPort, pairingStore: restartedStore, hostID: context.hostID)
+        try await restartedServer.start()
+        defer { Task { await restartedServer.stop() } }
+        try await Task.sleep(for: .milliseconds(150))
+        let restartedEndpoint = try RemoteHostEndpoint(host: "127.0.0.1", port: Int(restartedPort), accessToken: "")
+        let reconnected = RemoteLibraryClient(endpoint: restartedEndpoint)
+        let savedToken = try XCTUnwrap(vault.loadRefreshToken())
+        do {
+            _ = try await reconnected.refreshSession(.init(deviceID: tokens.deviceID, refreshToken: savedToken))
+            XCTFail("Expected the prior credential alone to fail after the committed rotation")
+        } catch let error as RemoteAPIError {
+            XCTAssertEqual(error.code, .unauthorized)
+            XCTAssertEqual(error.message, "invalidRefreshToken")
+        }
+        let retry = try vault.prepareRefresh(deviceID: tokens.deviceID, refreshToken: savedToken)
+        XCTAssertEqual(retry, refresh)
+        let replay = try await reconnected.refreshSession(retry)
+        XCTAssertEqual(replay.deviceID, tokens.deviceID)
+        XCTAssertEqual(replay.refreshToken, try XCTUnwrap(refresh.replacementRefreshToken))
+        try RemoteSessionIdentityValidator.validate(
+            replay, expectedHostID: context.hostID, expectedUsesTLS: false,
+            expectedCertificateFingerprintSHA256: "", expectedPublicBaseURL: nil
+        )
+        try vault.saveRefreshToken(replay.refreshToken)
+        XCTAssertEqual(try vault.loadRefreshToken(), replay.refreshToken)
+        let resumed = RemoteLibraryClient(endpoint: .init(baseURL: restartedEndpoint.baseURL, accessToken: replay.accessToken))
+        _ = try await resumed.fetchCapabilities()
+        let devices = await restartedStore.listDevices()
+        XCTAssertEqual(devices.map(\.deviceID), [tokens.deviceID])
+        await restartedServer.stop()
+    }
+
+    private struct DiscardSuccessfulHTTPResponse: RemoteHTTPTransporting {
+        let underlying = URLSessionRemoteHTTPTransport()
+
+        func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+            let result = try await underlying.data(for: request)
+            guard (result.1 as? HTTPURLResponse)?.statusCode == 200 else { return result }
+            throw URLError(.networkConnectionLost)
+        }
     }
 
     func testWebPairingURLKeepsOneTimeTokenInFragment() throws {
@@ -5485,6 +7801,83 @@ final class RemoteHTTPServerTests: XCTestCase {
         )
     }
 
+    func testCloudVideoReasonSurvivesHostHTTPAndSmallRangeClientRequest() async throws {
+        let failure = ProductionRemoteMediaResourceProvider.mapPhotosMediaError(
+            PhotosLibraryError.cloudOnly, mediaKind: .video, purpose: "video"
+        )
+        XCTAssertEqual(failure.mediaFailureReason, .cloudVideoOriginalRequired)
+        XCTAssertEqual(ProductionRemoteMediaResourceProvider.mapPhotosMediaError(
+            PhotosVideoResourceError.unsupportedAssetRepresentation, mediaKind: .video, purpose: "video"
+        ).mediaFailureReason, .unsupportedVideoRepresentation)
+        XCTAssertNil(ProductionRemoteMediaResourceProvider.mapPhotosMediaError(
+            PhotosLibraryError.cloudOnly, mediaKind: .image, purpose: "original"
+        ).mediaFailureReason)
+        let port = UInt16.random(in: 19_000...29_000)
+        let (server, _) = makeServer(port: port, mediaResources: RemoteHTTPServerTestMediaProvider(
+            url: URL(fileURLWithPath: "/synthetic-unused"), failure: failure
+        ))
+        try await server.start()
+        defer { Task { await server.stop() } }
+        var diagnostic = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/assets/\(UUID().uuidString.lowercased())/media?revision=1")!)
+        diagnostic.setValue("Bearer \(Self.legacyDebugToken)", forHTTPHeaderField: "Authorization")
+        diagnostic.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        let (body, response) = try await URLSession.shared.data(for: diagnostic)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 404)
+        let decoded = try JSONDecoder().decode(RemoteAPIError.self, from: body)
+        XCTAssertEqual(decoded.mediaFailureReason, .cloudVideoOriginalRequired, String(decoding: body, as: UTF8.self))
+        let client = RemoteLibraryClient(endpoint: try RemoteHostEndpoint(
+            host: "127.0.0.1", port: Int(port), accessToken: Self.legacyDebugToken
+        ))
+        do {
+            _ = try await client.readVideoRange(assetID: UUID(), contentRevision: 1, offset: 0, count: 2)
+            XCTFail("Expected cloud original recovery reason")
+        } catch let error as RemoteVideoError { XCTAssertEqual(error, .cloudOriginalRequired) }
+    }
+
+    @MainActor
+    func testVideoClientDecodesAndSeeksThroughAuthenticatedSwiftHost() async throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let port = UInt16.random(in: 19_000...29_000)
+        let (server, _) = makeServer(port: port,
+                                    mediaResources: RemoteHTTPServerTestMediaProvider(url: fixture))
+        try await server.start()
+        defer { Task { await server.stop() } }
+        let client = RemoteLibraryClient(endpoint: try RemoteHostEndpoint(
+            host: "127.0.0.1", port: Int(port), accessToken: Self.legacyDebugToken))
+        let playback = RemoteVideoPlayback()
+        defer { playback.stop() }
+        let assetID = UUID()
+        let loading = Task { await playback.load(assetID: assetID, contentRevision: 1, client: client) }
+        defer { loading.cancel() }
+        for _ in 0..<500 where playback.state == .idle || playback.state == .loading {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(playback.state, .ready)
+        guard playback.state == .ready else { return }
+        let item = try XCTUnwrap(playback.player.currentItem)
+        for _ in 0..<500 where item.status == .unknown { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(item.status, .readyToPlay)
+        let sought = await playback.player.seek(to: CMTime(seconds: 0.5, preferredTimescale: 600),
+                                               toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(sought)
+        XCTAssertEqual(playback.player.currentTime().seconds, 0.5, accuracy: 0.1)
+        playback.stop()
+        XCTAssertNil(playback.player.currentItem)
+        do {
+            _ = try await client.readVideoRange(assetID: assetID, contentRevision: 2, offset: 0, count: 2)
+            XCTFail("Changed Host revision must be rejected")
+        } catch let error as RemoteVideoError { XCTAssertEqual(error, .contentChanged) }
+        let unauthorized = RemoteLibraryClient(endpoint: try RemoteHostEndpoint(
+            host: "127.0.0.1", port: Int(port), accessToken: "invalid-synthetic-token"))
+        do {
+            _ = try await unauthorized.readVideoRange(assetID: assetID, contentRevision: 1, offset: 0, count: 2)
+            XCTFail("Media requires authentication")
+        } catch let error as RemoteVideoError { XCTAssertEqual(error, .authorizationRequired) }
+        await server.stop()
+    }
+
     func testMediaRouteStreamsRealMIMEAndSingleByteRange() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("RemoteHTTPServerTests-Media-\(UUID().uuidString)")
@@ -5508,9 +7901,11 @@ final class RemoteHTTPServerTests: XCTestCase {
         )
         func request(
             method: String = "GET",
-            range: String? = nil
+            range: String? = nil,
+            revision: Int? = nil
         ) async throws -> (Data, HTTPURLResponse) {
-            var request = URLRequest(url: endpointURL)
+            let url = revision.map { URL(string: endpointURL.absoluteString + "?revision=\($0)")! } ?? endpointURL
+            var request = URLRequest(url: url)
             request.httpMethod = method
             request.setValue(
                 "Bearer \(Self.legacyDebugToken)",
@@ -5526,6 +7921,11 @@ final class RemoteHTTPServerTests: XCTestCase {
         let (data, http) = try await request(range: "bytes=2-5")
         XCTAssertEqual(http.statusCode, 206)
         XCTAssertEqual(data, Data("2345".utf8))
+        let (revisionBytes, revisionResponse) = try await request(range: "bytes=0-1", revision: 1)
+        XCTAssertEqual(revisionBytes, Data("01".utf8))
+        XCTAssertEqual(revisionResponse.value(forHTTPHeaderField: "X-ImageAll-Content-Revision"), "1")
+        let (_, staleResponse) = try await request(range: "bytes=0-1", revision: 2)
+        XCTAssertEqual(staleResponse.statusCode, 409)
         XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Type"), "video/mp4")
         XCTAssertEqual(http.value(forHTTPHeaderField: "Accept-Ranges"), "bytes")
         XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Range"), "bytes 2-5/10")
@@ -5640,7 +8040,7 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(openedAssetIDs, [assetID])
     }
 
-    func testLoopbackWebPortServesTheSameCompanionWithoutChangingPrimaryPort() async throws {
+    func testLoopbackWebPortServesTheSameLegacyCompanionWithoutChangingPrimaryPort() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(
                 "RemoteHTTPServerTests-LoopbackWeb-\(UUID().uuidString)",
@@ -5684,7 +8084,7 @@ final class RemoteHTTPServerTests: XCTestCase {
 
         for port in [primaryPort, localWebPort] {
             let (data, response) = try await URLSession.shared.data(
-                from: URL(string: "http://127.0.0.1:\(port)/")!
+                from: URL(string: "http://127.0.0.1:\(port)/legacy/")!
             )
             XCTAssertEqual(
                 try XCTUnwrap(response as? HTTPURLResponse).statusCode,
@@ -5844,6 +8244,9 @@ final class RemoteHTTPServerTests: XCTestCase {
             URLQueryItem(name: "availabilities", value: "available,missing"),
             URLQueryItem(name: "mediaKinds", value: "video"),
             URLQueryItem(name: "mediaTypes", value: "public.mpeg-4"),
+            URLQueryItem(name: "videoDuration", value: "underMinute"),
+            URLQueryItem(name: "videoOrientation", value: "landscape"),
+            URLQueryItem(name: "sort", value: "fileSizeLargest"),
             URLQueryItem(name: "tagPresence", value: "tagged"),
             URLQueryItem(name: "favorite", value: "favorited"),
             URLQueryItem(name: "worldMapCellDegrees", value: "0.25"),
@@ -5854,6 +8257,7 @@ final class RemoteHTTPServerTests: XCTestCase {
             URLQueryItem(name: "worldMapEast", value: "123"),
             URLQueryItem(name: "worldMapNorth", value: "33"),
             URLQueryItem(name: "worldMapMaximumAssets", value: "36"),
+            URLQueryItem(name: "worldMapMediaScope", value: "videos"),
         ]
         var request = URLRequest(url: try XCTUnwrap(components.url))
         request.setValue(
@@ -5878,6 +8282,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(filter.availabilities, [.available, .missing])
         XCTAssertEqual(filter.mediaKinds, [.video])
         XCTAssertEqual(filter.mediaTypes, ["public.mpeg-4"])
+        XCTAssertEqual(filter.videoDuration, .underMinute)
+        XCTAssertEqual(filter.videoOrientation, .landscape)
         XCTAssertEqual(filter.tagPresence, .tagged)
         XCTAssertEqual(filter.favorite, .favorited)
         XCTAssertEqual(
@@ -5892,10 +8298,11 @@ final class RemoteHTTPServerTests: XCTestCase {
                     east: 123,
                     north: 33
                 ),
-                maximumAssets: 36
+                maximumAssets: 36,
+                mediaScope: .videos
             )
         )
-        XCTAssertEqual(catalog.lastRequestedSort, .fileNameAscending)
+        XCTAssertEqual(catalog.lastRequestedSort, .fileSizeLargest)
 
         var invalidRequest = URLRequest(
             url: URL(
@@ -5911,6 +8318,13 @@ final class RemoteHTTPServerTests: XCTestCase {
             try XCTUnwrap(invalidResponse as? HTTPURLResponse).statusCode,
             400
         )
+        for query in ["videoDuration=future", "videoOrientation=diagonal", "sort=future", "worldMapMediaScope=all", "worldMapCellDegrees=1&worldMapLongitudeBucket=1&worldMapLatitudeBucket=1&worldMapMediaScope=future"] {
+            var invalid = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/assets?\(query)")!)
+            invalid.setValue("Bearer \(Self.legacyDebugToken)", forHTTPHeaderField: "Authorization")
+            let (_, result) = try await URLSession.shared.data(for: invalid)
+            XCTAssertEqual((result as? HTTPURLResponse)?.statusCode, 400)
+        }
+
     }
 
     func testPreviewRouteConvertsPhotoKitTIFFIntoBrowserCompatibleImage() async throws {
@@ -6568,6 +8982,8 @@ private final class RemoteHTTPServerTestCatalog: RemoteCatalogServing, @unchecke
     private var storedOriginalAspectThumbnailCallCount = 0
     private var storedPresetInstallCallCount = 0
     private var storedWorldMapLocationBackfillStartCount = 0
+    private var storedBackfillScopes: [WorldMapMediaScope] = []
+    var backfillScopes: [WorldMapMediaScope] { lock.withLock { storedBackfillScopes } }
     private var storedWorldMapPlaceSearchCount = 0
     private var storedFavoriteMutationCallCount = 0
     private var storedFavoriteRetryCallCount = 0
@@ -6812,6 +9228,18 @@ private final class RemoteHTTPServerTestCatalog: RemoteCatalogServing, @unchecke
         -> [WorldMapLocationBackfillSnapshot]
     {
         worldMapLocationBackfills
+    }
+
+    func fetchWorldMapLocationBackfillSnapshots(mediaScope: WorldMapMediaScope) throws
+        -> [WorldMapLocationBackfillSnapshot]
+    {
+        lock.withLock { storedBackfillScopes.append(mediaScope) }
+        return worldMapLocationBackfills
+    }
+
+    func startWorldMapLocationBackfill(sourceID: UUID, mediaScope: WorldMapMediaScope) throws {
+        lock.withLock { storedBackfillScopes.append(mediaScope) }
+        try startWorldMapLocationBackfill(sourceID: sourceID)
     }
 
     func startWorldMapLocationBackfill(sourceID: UUID) throws {
@@ -7362,17 +9790,21 @@ private final class RemoteHTTPNoRedirectDelegate: NSObject, URLSessionTaskDelega
 }
 
 private struct RemoteHTTPServerTestMediaProvider: RemoteMediaResourceProviding {
+    var supportsRevisionedVideoRanges: Bool { true }
     let url: URL
     var contentType = "video/mp4"
+    var failure: RemoteAPIError? = nil
 
     func openMediaResource(assetID _: UUID) async throws -> RemoteMediaResource {
+        if let failure { throw failure }
         let descriptor = try DerivedImageSecureIO.openReadOnlyNoFollow(at: url)
         do {
             let facts = try DerivedImageSecureIO.fstatRegularFile(fd: descriptor)
             return RemoteMediaResource(
                 descriptor: descriptor,
                 contentType: contentType,
-                contentLength: facts.sizeBytes
+                contentLength: facts.sizeBytes,
+                contentRevision: 1
             ) {
                 Darwin.close(descriptor)
             }

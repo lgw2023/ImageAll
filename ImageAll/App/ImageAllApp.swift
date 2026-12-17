@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct ImageAllApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    @State private var settingsSection: AppModelSettingsSection = .general
     @StateObject private var startupModel: CatalogStartupModel
     @StateObject private var modelSettingsModel: AppModelSettingsModel
     @StateObject private var idlePrewarmSettingsModel: IdleThumbnailPrewarmSettingsModel
@@ -36,6 +37,34 @@ struct ImageAllApp: App {
 
     var body: some Scene {
         WindowGroup {
+#if DEBUG
+            if let trialRoot = ProcessInfo.processInfo.environment["IMAGEALL_TIME_STORY_TRIAL_ROOT"] {
+                TimeStoryTrialContainer(rootPath: trialRoot)
+            } else if ProcessInfo.processInfo.environment["IMAGEALL_TIME_STORY_UI_VERIFICATION"] == "1" {
+                TimeStoryVerificationContainer()
+            } else {
+                productionRoot
+            }
+#else
+            productionRoot
+#endif
+        }
+        Settings {
+            AppModelSettingsView(
+                model: modelSettingsModel,
+                idlePrewarmSettings: idlePrewarmSettingsModel,
+                toolbarDisplayModeSettings: toolbarDisplayModeSettingsModel,
+                photosOriginalStorageSettings: photosOriginalStorageSettingsModel,
+                selectedSection: $settingsSection
+            )
+            .onAppear { attachSettingsPortsIfReady() }
+            .onChange(of: startupModel.workspaceModel != nil) { _, _ in
+                attachSettingsPortsIfReady()
+            }
+        }
+    }
+
+    private var productionRoot: some View {
             RootView(
                 presentation: startupModel.presentation,
                 workspaceModel: startupModel.workspaceModel,
@@ -44,7 +73,8 @@ struct ImageAllApp: App {
                 },
                 onRetryBootstrap: {
                     startupModel.retryBootstrap()
-                }
+                },
+                selectPhoneImportSettings: { settingsSection = .devicesAndImport }
             )
             .environmentObject(toolbarDisplayModeSettingsModel)
             .task { await modelSettingsModel.start() }
@@ -61,19 +91,6 @@ struct ImageAllApp: App {
                     await startupModel.workspaceModel?.applicationDidBecomeActive()
                 }
             }
-        }
-        Settings {
-            AppModelSettingsView(
-                model: modelSettingsModel,
-                idlePrewarmSettings: idlePrewarmSettingsModel,
-                toolbarDisplayModeSettings: toolbarDisplayModeSettingsModel,
-                photosOriginalStorageSettings: photosOriginalStorageSettingsModel
-            )
-            .onAppear { attachSettingsPortsIfReady() }
-            .onChange(of: startupModel.workspaceModel != nil) { _, _ in
-                attachSettingsPortsIfReady()
-            }
-        }
     }
 
     private func attachSettingsPortsIfReady() {

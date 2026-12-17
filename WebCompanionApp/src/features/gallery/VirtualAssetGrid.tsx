@@ -301,6 +301,15 @@ export function VirtualAssetGrid({
     }, 0);
   }
 
+  function cancelBoxSelection(event: PointerEvent<HTMLDivElement>) {
+    if (dragStart.current?.pointerID !== event.pointerId) return;
+    // An interrupted gesture must not select anything or swallow the next click.
+    // Native lostpointercapture after a normal pointerup is ignored: the drag has ended.
+    dragStart.current = null;
+    suppressClick.current = false;
+    setSelectionRectangle(null);
+  }
+
   const rows = useMemo(
     () =>
       virtualRows.map((row) => {
@@ -318,6 +327,8 @@ export function VirtualAssetGrid({
       className="asset-grid-scroll"
       data-box-selection={boxSelectionMode}
       data-density={density}
+      onLostPointerCapture={cancelBoxSelection}
+      onPointerCancel={cancelBoxSelection}
       onPointerDownCapture={startBoxSelection}
       onPointerMove={updateBoxSelection}
       onPointerUp={finishBoxSelection}

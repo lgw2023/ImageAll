@@ -52,7 +52,7 @@ struct PortableExportSourceIsolationValidator: Sendable {
     let bookmarkPort: any SecurityScopedBookmarkPort
     let relationshipChecker: any FolderRootRelationshipChecking
 
-    func validate(parentDirectoryURL: URL) throws {
+    func validate(parentDirectoryURL: URL, includeManagedPhoneSources: Bool = true) throws {
         let didAccessDestination = parentDirectoryURL.startAccessingSecurityScopedResource()
         defer {
             if didAccessDestination {
@@ -61,7 +61,7 @@ struct PortableExportSourceIsolationValidator: Sendable {
         }
         let sources: [StoredFolderSourceRecord]
         do {
-            sources = try sourceRepository.fetchAllFolderSources()
+            sources = try sourceRepository.fetchAllFolderSources(includeManagedPhoneSources: includeManagedPhoneSources)
         } catch {
             throw PortableCatalogExportError.destinationIsolationIndeterminate
         }
@@ -152,6 +152,7 @@ struct NoPortableExportFaultInjector: PortableExportFaultInjecting {
 
 struct PortableCatalogExporter: Sendable {
     static let currentFormatVersion = 3
+    private static let bufferSize = 65_536
 
     let database: CatalogDatabase
 
@@ -189,18 +190,19 @@ struct PortableCatalogExporter: Sendable {
             }
 
             let specs = PortableExportFileSpec.all.sorted { $0.filename < $1.filename }
-            var writtenCounts: [String: Int] = [:]
+            var manifestFiles: [PortableExportManifestFile] = []
             var appliedMigrations: [String] = []
             do {
                 try database.pool.read { db in
                     appliedMigrations = try CatalogDatabase.readAppliedMigrationIDs(from: db)
+                    let useSQLiteEncoding = PortableExportFileSpec.sqliteEncodingMatchesFoundation(in: db)
                     for spec in specs {
                         do {
                             try faultInjector.beforeWritingFile(filename: spec.filename)
                         } catch {
                             throw PortableCatalogExportError.writeFailed
                         }
-                        writtenCounts[spec.filename] = try write(spec, from: db, to: tempURL)
+                        manifestFiles.append(try write(spec, from: db, to: tempURL, useSQLiteEncoding: useSQLiteEncoding))
                     }
                 }
             } catch let error as PortableCatalogExportError {
@@ -209,17 +211,8 @@ struct PortableCatalogExporter: Sendable {
                 throw PortableCatalogExportError.databaseReadFailed
             }
 
-            var manifestFiles: [PortableExportManifestFile] = []
-            for spec in specs {
-                guard let expectedCount = writtenCounts[spec.filename] else {
-                    throw PortableCatalogExportError.validationFailed
-                }
-                let descriptor = try PortableExportFileValidator.validate(
-                    tempURL.appendingPathComponent(spec.filename),
-                    filename: spec.filename,
-                    expectedRecordCount: expectedCount
-                )
-                manifestFiles.append(descriptor)
+            for file in manifestFiles {
+                try validateWrittenFile(file, in: tempURL)
             }
 
             let manifest = PortableExportManifest(
@@ -310,7 +303,9 @@ private extension PortableCatalogExporter {
         }
     }
 
-    func write(_ spec: PortableExportFileSpec, from db: Database, to directoryURL: URL) throws -> Int {
+    func write(
+        _ spec: PortableExportFileSpec, from db: Database, to directoryURL: URL, useSQLiteEncoding: Bool
+    ) throws -> PortableExportManifestFile {
         let fileURL = directoryURL.appendingPathComponent(spec.filename)
         guard FileManager.default.createFile(atPath: fileURL.path, contents: nil) else {
             throw PortableCatalogExportError.writeFailed
@@ -323,22 +318,55 @@ private extension PortableCatalogExporter {
             throw PortableCatalogExportError.writeFailed
         }
 
-        var count = 0
+        var recordCount = 0
+        var byteCount: Int64 = 0
+        var hasher = SHA256()
+        func emit(_ data: Data) throws {
+            guard byteCount <= Int64.max - Int64(data.count) else {
+                throw PortableCatalogExportError.validationFailed
+            }
+            try autoreleasepool { try handle.write(contentsOf: data) }
+            hasher.update(data: data)
+            byteCount += Int64(data.count)
+        }
+
         do {
-            let cursor = try Row.fetchCursor(db, sql: spec.sql)
+            var buffer = Data(capacity: Self.bufferSize)
+            let lineBreak = Data([0x0a])
+            let encodedRowSQL = useSQLiteEncoding ? spec.encodedRowSQL : nil
+            let cursor = try Row.fetchCursor(db, sql: encodedRowSQL ?? spec.sql)
             while let row = try cursor.next() {
-                let object = try spec.jsonObject(from: row)
-                guard JSONSerialization.isValidJSONObject(object) else {
-                    throw PortableCatalogExportError.validationFailed
+                let data = try autoreleasepool {
+                    if encodedRowSQL != nil, let encoded: Data = row[spec.fields.count],
+                       String(data: encoded, encoding: .utf8) != nil {
+                        return encoded
+                    }
+                    let object = try spec.jsonObject(from: row)
+                    guard JSONSerialization.isValidJSONObject(object) else {
+                        throw PortableCatalogExportError.validationFailed
+                    }
+                    return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
                 }
-                let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-                try handle.write(contentsOf: data)
-                try handle.write(contentsOf: Data([0x0a]))
-                count += 1
+                if data.count >= Self.bufferSize - buffer.count, !buffer.isEmpty {
+                    try emit(buffer)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                if data.count >= Self.bufferSize {
+                    try emit(data)
+                    try emit(lineBreak)
+                } else {
+                    buffer.append(data)
+                    buffer.append(0x0a)
+                }
+                recordCount += 1
+            }
+            if !buffer.isEmpty {
+                try emit(buffer)
             }
             try handle.synchronize()
             try handle.close()
-            return count
+            return PortableExportManifestFile(filename: spec.filename, recordCount: recordCount,
+                byteCount: byteCount, sha256: hasher.finalize().map { String(format: "%02x", $0) }.joined())
         } catch let error as PortableCatalogExportError {
             try? handle.close()
             throw error
@@ -347,72 +375,25 @@ private extension PortableCatalogExporter {
             throw PortableCatalogExportError.writeFailed
         }
     }
+
+    func validateWrittenFile(_ file: PortableExportManifestFile, in directoryURL: URL) throws {
+        let url = directoryURL.appendingPathComponent(file.filename)
+        // The encoder supplies one JSON object per record. A second read proves the
+        // complete file, including every delimiter, matches the bytes we emitted.
+        do {
+            guard try CatalogSnapshotHashing.fileSize(of: url) == file.byteCount,
+                  try CatalogSnapshotHashing.sha256Hex(of: url) == file.sha256 else {
+                throw PortableCatalogExportError.validationFailed
+            }
+        } catch {
+            throw PortableCatalogExportError.validationFailed
+        }
+    }
 }
 
 enum PortableExportHashing {
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-private enum PortableExportFileValidator {
-    static func validate(
-        _ url: URL,
-        filename: String,
-        expectedRecordCount: Int
-    ) throws -> PortableExportManifestFile {
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: url)
-        } catch {
-            throw PortableCatalogExportError.validationFailed
-        }
-
-        var hasher = SHA256()
-        var buffer = Data()
-        var byteCount: Int64 = 0
-        var recordCount = 0
-        do {
-            while true {
-                let chunk = try handle.read(upToCount: 65_536) ?? Data()
-                if chunk.isEmpty { break }
-                guard byteCount <= Int64.max - Int64(chunk.count) else {
-                    throw PortableCatalogExportError.validationFailed
-                }
-                byteCount += Int64(chunk.count)
-                hasher.update(data: chunk)
-                buffer.append(chunk)
-
-                while let newline = buffer.firstIndex(of: 0x0a) {
-                    let line = Data(buffer[..<newline])
-                    buffer.removeSubrange(...newline)
-                    guard !line.isEmpty,
-                          (try JSONSerialization.jsonObject(with: line)) is [String: Any]
-                    else {
-                        throw PortableCatalogExportError.validationFailed
-                    }
-                    recordCount += 1
-                }
-            }
-            try handle.close()
-        } catch let error as PortableCatalogExportError {
-            try? handle.close()
-            throw error
-        } catch {
-            try? handle.close()
-            throw PortableCatalogExportError.validationFailed
-        }
-
-        guard buffer.isEmpty, recordCount == expectedRecordCount else {
-            throw PortableCatalogExportError.validationFailed
-        }
-        let sha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        return PortableExportManifestFile(
-            filename: filename,
-            recordCount: recordCount,
-            byteCount: byteCount,
-            sha256: sha256
-        )
     }
 }
 
@@ -429,11 +410,74 @@ private struct PortableExportFileSpec {
     struct Field {
         let name: String
         let kind: FieldKind
+
+        var sqliteTypeCheck: String? {
+            // Bound SQLite's temporary JSON string even when a catalog contains oversized text.
+            let text = "(typeof(\(name)) = 'text' AND length(CAST(\(name) AS BLOB)) <= 65536 AND instr(\(name), char(0)) = 0)"
+            let integer = "typeof(\(name)) = 'integer'"
+            switch kind {
+            case .requiredString: return text
+            case .optionalString: return "(\(name) IS NULL OR \(text))"
+            case .requiredInteger: return integer
+            case .optionalInteger: return "(\(name) IS NULL OR \(integer))"
+            case .requiredNumber, .requiredJSONObject: return nil
+            }
+        }
     }
 
     let filename: String
     let sql: String
     let fields: [Field]
+    let encodedRowSQL: String?
+
+    init(filename: String, sql: String, fields: [Field]) {
+        self.filename = filename
+        self.sql = sql
+        self.fields = fields
+        encodedRowSQL = nil
+    }
+
+    init(filename: String, from relation: String, orderBy: String, fields: [Field]) {
+        self.filename = filename
+        self.fields = fields
+        let columns = fields.map(\.name).joined(separator: ", ")
+        let source = "FROM \(relation) ORDER BY \(orderBy)"
+        sql = "SELECT \(columns) \(source)"
+
+        let checks = fields.compactMap(\.sqliteTypeCheck)
+        let names = fields.map(\.name).sorted()
+        let keysAndNulls = names.map { "\"\($0)\":null" }.joined(separator: ",")
+        let emptyRecord = Dictionary(uniqueKeysWithValues: names.map { ($0, NSNull()) })
+        guard checks.count == fields.count,
+              let encodedKeys = try? JSONSerialization.data(withJSONObject: emptyRecord, options: [.sortedKeys]),
+              encodedKeys == Data("{\(keysAndNulls)}".utf8)
+        else {
+            encodedRowSQL = nil
+            return
+        }
+
+        // Keep SQLite's row order explicit. NULL selects the original encoder
+        // for legacy type coercions and text that GRDB truncates at a NUL.
+        let arguments = names.map { "'\($0)', \($0)" }.joined(separator: ", ")
+        let condition = checks.joined(separator: " AND ")
+        encodedRowSQL = "SELECT \(columns), CASE WHEN \(condition) THEN \(Self.sqliteJSON(arguments)) END \(source)"
+    }
+
+    private static func sqliteJSON(_ arguments: String) -> String {
+        "CAST(replace(json_object(\(arguments)), '/', char(92) || '/') AS BLOB)"
+    }
+
+    static func sqliteEncodingMatchesFoundation(in db: Database) -> Bool {
+        let controls = String(String.UnicodeScalarView((1...31).compactMap(Unicode.Scalar.init)))
+        let value = controls + "/\\\"\u{2028}\u{2029}照片📷"
+        let expected: [String: Any] = ["maximum": Int64.max, "minimum": Int64.min, "missing": NSNull(), "text": value]
+        guard let foundation = try? JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys]),
+              let sqlite = try? Data.fetchOne(
+                db, sql: "SELECT \(sqliteJSON("'maximum', ?, 'minimum', ?, 'missing', NULL, 'text', ?"))",
+                arguments: [Int64.max, Int64.min, value]
+              ) else { return false }
+        return sqlite == foundation
+    }
 
     func jsonObject(from row: Row) throws -> [String: Any] {
         var object: [String: Any] = [:]
@@ -483,22 +527,13 @@ private struct PortableExportFileSpec {
     static let all: [PortableExportFileSpec] = [
         PortableExportFileSpec(
             filename: "sources.jsonl",
-            sql: """
-                SELECT id, kind, display_name, state, created_at_ms, updated_at_ms
-                FROM source ORDER BY id
-                """,
+            from: "source", orderBy: "id",
             fields: strings("id", "kind", "display_name", "state")
                 + integers("created_at_ms", "updated_at_ms")
         ),
         PortableExportFileSpec(
             filename: "assets.jsonl",
-            sql: """
-                SELECT id, source_id, locator_kind, relative_path, photos_local_identifier,
-                       locator_state, file_name, media_kind, media_type, width, height, duration_ms,
-                       media_created_at_ms, media_modified_at_ms, file_modified_at_ms, content_revision,
-                       availability, record_created_at_ms, record_updated_at_ms
-                FROM asset ORDER BY id
-                """,
+            from: "asset", orderBy: "id",
             fields: strings("id", "source_id", "locator_kind")
                 + [Field(name: "relative_path", kind: .optionalString)]
                 + [Field(name: "photos_local_identifier", kind: .optionalString)]
@@ -517,25 +552,25 @@ private struct PortableExportFileSpec {
         ),
         PortableExportFileSpec(
             filename: "file_fingerprints.jsonl",
-            sql: """
-                SELECT asset_id, size_bytes, modified_at_ns,
-                       CASE WHEN sha256 IS NULL THEN NULL ELSE lower(hex(sha256)) END AS sha256
-                FROM file_fingerprint ORDER BY asset_id
+            from: """
+                (SELECT asset_id, size_bytes, modified_at_ns,
+                        CASE WHEN sha256 IS NULL THEN NULL ELSE lower(hex(sha256)) END AS sha256
+                 FROM file_fingerprint)
                 """,
+            orderBy: "asset_id",
             fields: strings("asset_id")
                 + integers("size_bytes", "modified_at_ns")
                 + [Field(name: "sha256", kind: .optionalString)]
         ),
         PortableExportFileSpec(
             filename: "tags.jsonl",
-            sql: """
-                SELECT tag.id, tag.name, tag.normalized_name,
-                       CASE WHEN binding.tag_id IS NULL THEN 'personal' ELSE 'standard' END AS kind,
-                       tag.group_id, tag.state, tag.created_at_ms, tag.updated_at_ms
-                FROM tag
-                LEFT JOIN standard_tag_binding AS binding ON binding.tag_id = tag.id
-                ORDER BY tag.id
+            from: """
+                (SELECT tag.id, tag.name, tag.normalized_name,
+                        CASE WHEN binding.tag_id IS NULL THEN 'personal' ELSE 'standard' END AS kind,
+                        tag.group_id, tag.state, tag.created_at_ms, tag.updated_at_ms
+                 FROM tag LEFT JOIN standard_tag_binding AS binding ON binding.tag_id = tag.id)
                 """,
+            orderBy: "id",
             fields: strings("id", "name", "normalized_name", "kind")
                 + [Field(name: "group_id", kind: .optionalString)]
                 + strings("state")
@@ -543,37 +578,23 @@ private struct PortableExportFileSpec {
         ),
         PortableExportFileSpec(
             filename: "tag_groups.jsonl",
-            sql: """
-                SELECT id, name, sort_order, is_system, created_at_ms, updated_at_ms
-                FROM tag_group ORDER BY sort_order, id
-                """,
+            from: "tag_group", orderBy: "sort_order, id",
             fields: strings("id", "name")
                 + integers("sort_order", "is_system", "created_at_ms", "updated_at_ms")
         ),
         PortableExportFileSpec(
             filename: "standard_tag_bindings.jsonl",
-            sql: """
-                SELECT tag_id, ontology_id, ontology_revision, concept_id
-                FROM standard_tag_binding ORDER BY tag_id
-                """,
+            from: "standard_tag_binding", orderBy: "tag_id",
             fields: strings("tag_id", "ontology_id", "ontology_revision", "concept_id")
         ),
         PortableExportFileSpec(
             filename: "decisions.jsonl",
-            sql: """
-                SELECT asset_id, tag_id, decision, updated_at_ms
-                FROM asset_tag_decision ORDER BY asset_id, tag_id
-                """,
+            from: "asset_tag_decision", orderBy: "asset_id, tag_id",
             fields: strings("asset_id", "tag_id", "decision") + integers("updated_at_ms")
         ),
         PortableExportFileSpec(
             filename: "favorites.jsonl",
-            sql: """
-                SELECT asset_id, desired_value, photos_observed_value,
-                       sync_status, intent_revision, requested_at_ms,
-                       photos_observed_modified_at_ms, last_error_code, updated_at_ms
-                FROM asset_favorite_state ORDER BY asset_id
-                """,
+            from: "asset_favorite_state", orderBy: "asset_id",
             fields: strings("asset_id")
                 + integers("desired_value")
                 + [Field(name: "photos_observed_value", kind: .optionalInteger)]
@@ -585,10 +606,7 @@ private struct PortableExportFileSpec {
         ),
         PortableExportFileSpec(
             filename: "tag_models.jsonl",
-            sql: """
-                SELECT media_kind, tag_id, current_revision, updated_at_ms
-                FROM tag_model ORDER BY media_kind, tag_id
-                """,
+            from: "tag_model", orderBy: "media_kind, tag_id",
             fields: strings("media_kind", "tag_id")
                 + integers("current_revision", "updated_at_ms")
         ),
@@ -612,12 +630,7 @@ private struct PortableExportFileSpec {
         ),
         PortableExportFileSpec(
             filename: "model_samples.jsonl",
-            sql: """
-                SELECT media_kind, tag_id, model_revision, asset_id, content_revision, role, rank,
-                       provider, request_revision, preprocessing_revision
-                FROM tag_model_sample
-                ORDER BY media_kind, tag_id, model_revision, role, rank, asset_id
-                """,
+            from: "tag_model_sample", orderBy: "media_kind, tag_id, model_revision, role, rank, asset_id",
             fields: strings("media_kind", "tag_id")
                 + integers("model_revision")
                 + strings("asset_id")
@@ -649,13 +662,7 @@ private struct PortableExportFileSpec {
         ),
         PortableExportFileSpec(
             filename: "personal_models.jsonl",
-            sql: """
-                SELECT media_kind, method, tag_id, catalog_scope_id, bundle_id,
-                       bundle_revision, provider, model_id, model_revision,
-                       preprocessing_revision, element_count, label_vocabulary_revision,
-                       weights_sha256, policy_revision, activated_at_ms, published_run_id
-                FROM personal_suggestion_model ORDER BY media_kind, method, tag_id
-                """,
+            from: "personal_suggestion_model", orderBy: "media_kind, method, tag_id",
             fields: strings(
                 "media_kind", "method", "tag_id", "catalog_scope_id", "bundle_id",
                 "bundle_revision", "provider", "model_id", "model_revision",
@@ -694,11 +701,7 @@ private struct PortableExportFileSpec {
         ),
         PortableExportFileSpec(
             filename: "training_run_samples.jsonl",
-            sql: """
-                SELECT training_run_id, tag_id, asset_id, content_revision, role, rank
-                FROM training_run_sample
-                ORDER BY training_run_id, tag_id, role, rank, asset_id, content_revision
-                """,
+            from: "training_run_sample", orderBy: "training_run_id, tag_id, role, rank, asset_id, content_revision",
             fields: strings("training_run_id", "tag_id", "asset_id")
                 + integers("content_revision")
                 + strings("role")

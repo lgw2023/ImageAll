@@ -1,4 +1,3 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { lazy } from 'react';
 
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
@@ -51,52 +50,38 @@ const SlimmingRoute = lazy(() =>
   import('@/features/slimming/SlimmingRoute').then((module) => ({ default: module.SlimmingRoute })),
 );
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 30_000,
-      gcTime: 5 * 60_000,
-      retry: 1,
-      refetchOnWindowFocus: false,
-    },
-    mutations: { retry: false },
-  },
-});
-
 export function App() {
   return (
     <AppErrorBoundary>
       <ThemeProvider>
-        <QueryClientProvider client={queryClient}>
-          <SessionProvider>
-            <SessionGate>
-              <ConnectionProvider>
-                <BrowserRouter basename="/web-v2">
-                  <Routes>
-                    <Route element={<AppShell />}>
-                      <Route index element={<Navigate replace to="gallery" />} />
-                      <Route path="gallery" element={<GalleryRoute />} />
-                      <Route path="gallery/favorites" element={<GalleryRoute />} />
-                      <Route path="gallery/overview" element={<GalleryOverviewRoute />} />
-                      <Route path="assets/:assetId" element={<GalleryRoute />} />
-                      <Route path="review" element={<ReviewRoute />} />
-                      <Route path="review/queue" element={<ReviewRoute />} />
-                      <Route path="map" element={<WorldMapRoute />} />
-                      <Route path="tags" element={<TagLibraryRoute />} />
-                      <Route path="sources" element={<SourcesRoute />} />
-                      <Route path="storage" element={<StorageRoute />} />
-                      <Route path="activity" element={<ActivityRoute />} />
-                      <Route path="settings" element={<SettingsRoute />} />
-                      <Route path="training" element={<TrainingRoute />} />
-                      <Route path="slimming" element={<SlimmingRoute />} />
-                      <Route path="*" element={<Navigate replace to="gallery" />} />
-                    </Route>
-                  </Routes>
-                </BrowserRouter>
-              </ConnectionProvider>
-            </SessionGate>
-          </SessionProvider>
-        </QueryClientProvider>
+        <SessionProvider>
+          <SessionGate>
+            <ConnectionProvider>
+              <BrowserRouter basename="/web-v2">
+                <Routes>
+                  <Route element={<AppShell />}>
+                    <Route index element={<Navigate replace to="gallery" />} />
+                    <Route path="gallery" element={<GalleryRoute />} />
+                    <Route path="gallery/favorites" element={<GalleryRoute />} />
+                    <Route path="gallery/overview" element={<GalleryOverviewRoute />} />
+                    <Route path="assets/:assetId" element={<GalleryRoute />} />
+                    <Route path="review" element={<ReviewRoute />} />
+                    <Route path="review/queue" element={<ReviewRoute />} />
+                    <Route path="map" element={<WorldMapRoute />} />
+                    <Route path="tags" element={<TagLibraryRoute />} />
+                    <Route path="sources" element={<SourcesRoute />} />
+                    <Route path="storage" element={<StorageRoute />} />
+                    <Route path="activity" element={<ActivityRoute />} />
+                    <Route path="settings" element={<SettingsRoute />} />
+                    <Route path="training" element={<TrainingRoute />} />
+                    <Route path="slimming" element={<SlimmingRoute />} />
+                    <Route path="*" element={<Navigate replace to="gallery" />} />
+                  </Route>
+                </Routes>
+              </BrowserRouter>
+            </ConnectionProvider>
+          </SessionGate>
+        </SessionProvider>
       </ThemeProvider>
     </AppErrorBoundary>
   );

@@ -13,7 +13,7 @@ struct NearDuplicateSceneClusterService: Sendable {
     ) -> [SlimmingCluster] {
         let ids = featurePrints.keys
             .filter { embeddings[$0] != nil }
-            .sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
+            .sorted()
         guard ids.count >= 2 else { return [] }
 
         let effective = thresholds.clamped()
@@ -21,7 +21,7 @@ struct NearDuplicateSceneClusterService: Sendable {
             ? Int.max
             : effective.featurePrintRecallTopK
 
-        let recallEdges: Set<EdgeKey>
+        var recallEdges: Set<EdgeKey>
         if effective.usesExhaustiveFeaturePrintRecall
             || ids.count <= NearDuplicateScenePolicy.largeBucketActivationAssetCount
         {
@@ -44,7 +44,7 @@ struct NearDuplicateSceneClusterService: Sendable {
             )
         }
 
-        var adjacency: [UUID: Set<UUID>] = Dictionary(uniqueKeysWithValues: ids.map { ($0, []) })
+        var adjacency: [UUID: Set<UUID>] = [:]
         for edge in recallEdges {
             guard let leftEmb = embeddings[edge.a],
                   let rightEmb = embeddings[edge.b],
@@ -54,8 +54,10 @@ struct NearDuplicateSceneClusterService: Sendable {
             adjacency[edge.a, default: []].insert(edge.b)
             adjacency[edge.b, default: []].insert(edge.a)
         }
+        recallEdges.removeAll()
 
         let cliques = Self.nonOverlappingMaximalCliques(ids: ids, adjacency: adjacency)
+        adjacency.removeAll()
         var clusters: [SlimmingCluster] = []
         for members in cliques {
             var minCosineInCluster = 1.0
@@ -93,6 +95,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         onFeatureDistanceEvaluation: (() -> Void)?
     ) -> Set<EdgeKey> {
         var recallEdges: Set<EdgeKey> = []
+        let pruningLimit = Self.featurePrintPruningLimit(thresholds)
         onProgress?(0, ids.count)
         for i in 0..<ids.count {
             let leftID = ids[i]
@@ -103,7 +106,7 @@ struct NearDuplicateSceneClusterService: Sendable {
                 let rightID = ids[j]
                 guard let rightFP = featurePrints[rightID] else { continue }
                 onFeatureDistanceEvaluation?()
-                guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP),
+                guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP, pruningLimit: pruningLimit),
                       thresholds.acceptsFeaturePrintDistance(distance)
                 else { continue }
                 neighbors.append((rightID, distance))
@@ -128,6 +131,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         onFeatureDistanceEvaluation: (() -> Void)?
     ) -> Set<EdgeKey> {
         var recallEdges: Set<EdgeKey> = []
+        let pruningLimit = Self.featurePrintPruningLimit(thresholds)
         var idsByDimension: [Int: [UUID]] = [:]
         for id in ids {
             guard let vector = featurePrints[id], !vector.isEmpty else { continue }
@@ -137,10 +141,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         var completed = 0
         onProgress?(0, ids.count)
         for dimension in idsByDimension.keys.sorted() {
-            guard let dimensionIDs = idsByDimension[dimension] else { continue }
-            let sortedIDs = dimensionIDs.sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            }
+            guard let sortedIDs = idsByDimension[dimension] else { continue }
             let seed = "\(NearDuplicateScenePolicy.policyVersion)|lsh|bits="
                 + "\(NearDuplicateScenePolicy.largeBucketLSHBitCount)|dim=\(dimension)"
             let planes = FeaturePrintLSH.generatePlanes(
@@ -148,49 +149,35 @@ struct NearDuplicateSceneClusterService: Sendable {
                 bitCount: NearDuplicateScenePolicy.largeBucketLSHBitCount,
                 dimension: dimension
             )
-            var keyByID: [UUID: UInt64] = [:]
+            var bucketLocationByID: [UUID: (key: UInt64, position: Int)] = [:]
             var idsByKey: [UInt64: [UUID]] = [:]
             for id in sortedIDs {
                 guard let vector = featurePrints[id] else { continue }
                 let key = FeaturePrintLSH.bucketKey(vector: vector, planes: planes)
-                keyByID[id] = key
+                // The input and each dimension are already in stable UUID order.
+                bucketLocationByID[id] = (key, idsByKey[key]?.count ?? 0)
                 idsByKey[key, default: []].append(id)
             }
-            for key in idsByKey.keys {
-                idsByKey[key]?.sort {
-                    $0.uuidString.lowercased() < $1.uuidString.lowercased()
-                }
-            }
-            let positionByID = Dictionary(
-                uniqueKeysWithValues: idsByKey.values.flatMap { bucket in
-                    bucket.enumerated().map { ($0.element, $0.offset) }
-                }
-            )
 
             for id in sortedIDs {
                 defer {
                     completed += 1
                     Self.reportProgress(completed, total: ids.count, onProgress: onProgress)
                 }
-                guard let leftFP = featurePrints[id],
-                      let key = keyByID[id]
+                guard let leftFP = featurePrints[id], let location = bucketLocationByID[id]
                 else { continue }
                 let neighborKeys = FeaturePrintLSH.neighborKeys(
-                    key: key,
+                    key: location.key,
                     bitCount: NearDuplicateScenePolicy.largeBucketLSHBitCount,
-                    maxHamming: NearDuplicateScenePolicy.largeBucketNeighborMaxHamming
-                ).sorted {
-                    let leftDistance = ($0 ^ key).nonzeroBitCount
-                    let rightDistance = ($1 ^ key).nonzeroBitCount
-                    if leftDistance != rightDistance { return leftDistance < rightDistance }
-                    return $0 < $1
-                }
+                    maxHamming: NearDuplicateScenePolicy.largeBucketNeighborMaxHamming,
+                    orderByDistance: true
+                )
                 let candidates = Self.boundedCandidates(
                     for: id,
-                    ownKey: key,
+                    ownKey: location.key,
+                    ownPosition: location.position,
                     neighborKeys: neighborKeys,
                     idsByKey: idsByKey,
-                    positionByID: positionByID,
                     limit: NearDuplicateScenePolicy.largeBucketCandidateLimit
                 )
                 var neighbors: [(id: UUID, distance: Double)] = []
@@ -198,7 +185,7 @@ struct NearDuplicateSceneClusterService: Sendable {
                 for candidate in candidates {
                     guard let rightFP = featurePrints[candidate] else { continue }
                     onFeatureDistanceEvaluation?()
-                    guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP),
+                    guard let distance = SimilarityVectorMath.l2Distance(leftFP, rightFP, pruningLimit: pruningLimit),
                           thresholds.acceptsFeaturePrintDistance(distance)
                     else { continue }
                     neighbors.append((candidate, distance))
@@ -215,12 +202,18 @@ struct NearDuplicateSceneClusterService: Sendable {
         return recallEdges
     }
 
+    private static func featurePrintPruningLimit(_ thresholds: NearDuplicateSceneThresholds) -> Double {
+        thresholds.featurePrintL2Mode == .radius
+            ? SimilarityVectorMath.l2PruningLimit(radius: thresholds.featurePrintMaxL2Distance)
+            : .infinity
+    }
+
     private static func boundedCandidates(
         for id: UUID,
         ownKey: UInt64,
+        ownPosition: Int,
         neighborKeys: [UInt64],
         idsByKey: [UInt64: [UUID]],
-        positionByID: [UUID: Int],
         limit: Int
     ) -> [UUID] {
         guard limit > 0 else { return [] }
@@ -233,7 +226,7 @@ struct NearDuplicateSceneClusterService: Sendable {
                   !bucket.isEmpty
             else { continue }
             let start: Int
-            if neighborKey == ownKey, let ownPosition = positionByID[id] {
+            if neighborKey == ownKey {
                 start = (ownPosition + 1) % bucket.count
             } else {
                 start = stableOffset(id: id, key: neighborKey, count: bucket.count)
@@ -250,8 +243,7 @@ struct NearDuplicateSceneClusterService: Sendable {
 
     private static func stableOffset(id: UUID, key: UInt64, count: Int) -> Int {
         guard count > 1 else { return 0 }
-        let prefix = id.uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
-        let value = UInt64(prefix, radix: 16) ?? 0
+        let value = withUnsafeBytes(of: id.uuid) { UInt64(bigEndian: $0.loadUnaligned(as: UInt64.self)) }
         return Int((value ^ key) % UInt64(count))
     }
 
@@ -263,7 +255,7 @@ struct NearDuplicateSceneClusterService: Sendable {
     ) {
         let sorted = neighbors.sorted {
             if $0.distance != $1.distance { return $0.distance < $1.distance }
-            return $0.id.uuidString.lowercased() < $1.id.uuidString.lowercased()
+            return $0.id < $1.id
         }
         for neighbor in sorted.prefix(topK) {
             edges.insert(EdgeKey(id, neighbor.id))
@@ -291,14 +283,15 @@ struct NearDuplicateSceneClusterService: Sendable {
     ) -> [SlimmingCluster] {
         let seeds = Array(Set(seedAssetIDs))
             .filter { featurePrints[$0] != nil && embeddings[$0] != nil }
-            .sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
+            .sorted()
         let seedSet = Set(seeds)
         let candidates = featurePrints.keys
             .filter { embeddings[$0] != nil && !seedSet.contains($0) }
-            .sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
+            .sorted()
         guard !seeds.isEmpty, !candidates.isEmpty else { return [] }
 
         let effective = thresholds.clamped()
+        let pruningLimit = Self.featurePrintPruningLimit(effective)
         let topK = effective.featurePrintRecallMode == .allCandidates
             ? Int.max
             : effective.featurePrintRecallTopK
@@ -314,7 +307,7 @@ struct NearDuplicateSceneClusterService: Sendable {
             var neighbors: [(id: UUID, distance: Double, cosine: Double)] = []
             for candidate in candidates where !claimedCandidates.contains(candidate) {
                 guard let candidateFP = featurePrints[candidate],
-                      let distance = SimilarityVectorMath.l2Distance(seedFP, candidateFP),
+                      let distance = SimilarityVectorMath.l2Distance(seedFP, candidateFP, pruningLimit: pruningLimit),
                       effective.acceptsFeaturePrintDistance(distance),
                       let candidateEmb = embeddings[candidate],
                       let cosine = SimilarityVectorMath.cosineSimilarity(seedEmb, candidateEmb),
@@ -325,53 +318,47 @@ struct NearDuplicateSceneClusterService: Sendable {
             neighbors.sort {
                 if $0.distance != $1.distance { return $0.distance < $1.distance }
                 if $0.cosine != $1.cosine { return $0.cosine > $1.cosine }
-                return $0.id.uuidString.lowercased() < $1.id.uuidString.lowercased()
+                return $0.id < $1.id
             }
             var hits: [UUID] = []
+            // Complete-link checks already compute every accepted pair's cosine.
+            var score = 1.0
             for neighbor in neighbors {
                 if hits.count == topK {
                     break
                 }
+                guard let candidateFP = featurePrints[neighbor.id],
+                      let candidateEmbedding = embeddings[neighbor.id] else { continue }
+                var minimumCosine = neighbor.cosine
                 let isCompleteLink = hits.allSatisfy { existingID in
                     guard let existingFP = featurePrints[existingID],
-                          let candidateFP = featurePrints[neighbor.id],
                           let distance = SimilarityVectorMath.l2Distance(
                               existingFP,
-                              candidateFP
+                              candidateFP,
+                              pruningLimit: pruningLimit
                           ),
                           effective.acceptsFeaturePrintDistance(distance),
                           let existingEmbedding = embeddings[existingID],
-                          let candidateEmbedding = embeddings[neighbor.id],
                           let cosine = SimilarityVectorMath.cosineSimilarity(
                               existingEmbedding,
                               candidateEmbedding
-                          )
+                          ),
+                          effective.acceptsDINOCosine(cosine)
                     else {
                         return false
                     }
-                    return effective.acceptsDINOCosine(cosine)
+                    minimumCosine = min(minimumCosine, cosine)
+                    return true
                 }
                 if isCompleteLink {
                     hits.append(neighbor.id)
+                    score = min(score, minimumCosine)
                 }
             }
             guard !hits.isEmpty else { continue }
             claimedCandidates.formUnion(hits)
 
-            let members = ([seed] + hits).sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            }
-            var score = 1.0
-            for i in 0 ..< members.count {
-                for j in (i + 1) ..< members.count {
-                    if let left = embeddings[members[i]],
-                       let right = embeddings[members[j]],
-                       let cosine = SimilarityVectorMath.cosineSimilarity(left, right)
-                    {
-                        score = min(score, cosine)
-                    }
-                }
-            }
+            let members = ([seed] + hits).sorted()
             clusters.append(
                 SlimmingCluster(
                     id: Self.stableClusterID(kind: .nearDuplicateScene, members: members),
@@ -391,17 +378,33 @@ struct NearDuplicateSceneClusterService: Sendable {
         ids: [UUID],
         adjacency: [UUID: Set<UUID>]
     ) -> [[UUID]] {
-        var remaining = ids
+        var unvisited = Set(ids.lazy.filter { adjacency[$0]?.isEmpty == false })
         var cliques: [[UUID]] = []
-        while true {
-            guard let clique = Self.largestClique(in: remaining, adjacency: adjacency),
-                  clique.count >= 2
-            else {
-                break
+        for start in ids where unvisited.remove(start) != nil {
+            var remaining = [start]
+            var cursor = 0
+            while cursor < remaining.count {
+                for neighbor in adjacency[remaining[cursor]] ?? [] where unvisited.remove(neighbor) != nil {
+                    remaining.append(neighbor)
+                }
+                cursor += 1
             }
-            cliques.append(clique)
-            let cliqueSet = Set(clique)
-            remaining.removeAll { cliqueSet.contains($0) }
+            if unvisited.isEmpty { unvisited.removeAll() }
+            guard remaining.count >= 2 else { continue }
+
+            // Accepted pairs cannot join vertices in separate components.
+            // Restore the caller's stable UUID order before the greedy search.
+            if remaining.count == ids.count {
+                remaining = ids
+            } else {
+                remaining.sort()
+            }
+            while let clique = Self.largestClique(in: remaining, adjacency: adjacency), clique.count >= 2 {
+                cliques.append(clique)
+                if clique.count == remaining.count { break }
+                let cliqueSet = Set(clique)
+                remaining.removeAll { cliqueSet.contains($0) }
+            }
         }
         return cliques
     }
@@ -410,38 +413,41 @@ struct NearDuplicateSceneClusterService: Sendable {
         var best: [UUID] = []
         let allowed = Set(ids)
         for seed in ids {
+            let neighbors = adjacency[seed] ?? []
+            guard neighbors.count >= best.count else { continue }
+            let eligible = neighbors.intersection(allowed)
+            // A tie keeps the earlier seed, even if all its neighbors could join.
+            guard eligible.count >= best.count else { continue }
             var clique = [seed]
-            let candidates = (adjacency[seed] ?? [])
-                .intersection(allowed)
-                .sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
+            let candidates = eligible.sorted()
             for candidate in candidates {
                 if clique.allSatisfy({ adjacency[$0]?.contains(candidate) == true }) {
                     clique.append(candidate)
                 }
             }
-            let sorted = clique.sorted {
-                $0.uuidString.lowercased() < $1.uuidString.lowercased()
-            }
-            if sorted.count > best.count {
-                best = sorted
+            if clique.count > best.count {
+                best = clique.sorted()
+                if best.count == ids.count { break }
             }
         }
         return best.isEmpty ? nil : best
     }
 
     static func stableClusterID(kind: SlimmingClusterKind, members: [UUID]) -> UUID {
-        let material = ([kind.rawValue] + members.map { $0.uuidString.lowercased() })
-            .joined(separator: "|")
-        let digest = SHA256.hash(data: Data(material.utf8))
-        let bytes = Array(digest)
-        return UUID(
-            uuid: (
-                bytes[0], bytes[1], bytes[2], bytes[3],
-                bytes[4], bytes[5], bytes[6], bytes[7],
-                bytes[8], bytes[9], bytes[10], bytes[11],
-                bytes[12], bytes[13], bytes[14], bytes[15]
+        autoreleasepool {
+            let material = ([kind.rawValue] + members.map { $0.uuidString.lowercased() })
+                .joined(separator: "|")
+            let digest = SHA256.hash(data: Data(material.utf8))
+            let bytes = Array(digest)
+            return UUID(
+                uuid: (
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                    bytes[4], bytes[5], bytes[6], bytes[7],
+                    bytes[8], bytes[9], bytes[10], bytes[11],
+                    bytes[12], bytes[13], bytes[14], bytes[15]
+                )
             )
-        )
+        }
     }
 
     private static func clusterSort(_ lhs: SlimmingCluster, _ rhs: SlimmingCluster) -> Bool {
@@ -451,8 +457,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         if lhs.score != rhs.score {
             return lhs.score > rhs.score
         }
-        return lhs.representativeAssetID.uuidString.lowercased()
-            < rhs.representativeAssetID.uuidString.lowercased()
+        return lhs.representativeAssetID < rhs.representativeAssetID
     }
 
     private struct EdgeKey: Hashable {
@@ -460,7 +465,7 @@ struct NearDuplicateSceneClusterService: Sendable {
         let b: UUID
 
         init(_ left: UUID, _ right: UUID) {
-            if left.uuidString.lowercased() <= right.uuidString.lowercased() {
+            if left <= right {
                 a = left
                 b = right
             } else {

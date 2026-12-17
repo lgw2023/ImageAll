@@ -4,6 +4,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
@@ -89,6 +90,13 @@ private struct ReviewMutationUndoRecord {
     let appliedDecision: TagDecisionQueryState
     let tagDisplayName: String
     let affectedCount: Int
+    let tagID: UUID
+    let mediaKind: MediaKind
+    let sourceIDs: [UUID]?
+    let queueBefore: [ReviewQueueItemProjection]
+    let selection: Set<UUID>
+    let selectedRow: ReviewQueueItemID?
+    let wasPreviewing: Bool
 }
 
 private struct ContextualTagFeedMutationUndoRecord {
@@ -273,7 +281,7 @@ struct LibraryGridDensityPicker: View {
 
     init(
         selection: Binding<LibraryGridDensity>,
-        help: String = "调整照片网格缩略图大小",
+        help: String = "调整媒体网格缩略图大小",
         displayMode: LibraryToolbarDisplayMode = .iconOnly
     ) {
         _selection = selection
@@ -566,10 +574,10 @@ enum LibraryAssetDetailText {
 
     private static func reviewOriginText(_ origin: ReviewQueueSuggestionOrigin) -> String {
         switch origin {
-        case .featurePrint: "特征向量"
+        case .featurePrint: "正反对比"
         case .standardModel: "标准模型"
-        case .personalModel: "个人模型"
-        case .personalAdamW: "超级个人"
+        case .personalModel: "样本匹配模型"
+        case .personalAdamW: "学习识别"
         }
     }
 }
@@ -1211,7 +1219,7 @@ struct LibraryWorkspaceCommandItem: Identifiable, Equatable {
 
 /// Optional bounded test seam for thumbnail loads. Production runs without an
 /// app-level ceiling and lets Swift plus the image frameworks schedule work.
-private actor LibraryThumbnailLoadGate {
+actor LibraryThumbnailLoadGate {
     private var available: Int
     private var waiters: [Waiter] = []
 
@@ -1291,12 +1299,13 @@ private struct LibraryThumbnailLoadScheduler: Sendable {
 private actor LibraryThumbnailLoadInFlightCoordinator {
     private struct Key: Hashable, Sendable {
         let assetID: UUID
+        let contentRevision: Int?
         let epoch: Int
     }
 
     private struct Waiter {
         let id: UUID
-        let continuation: CheckedContinuation<Data, Error>
+        let continuation: CheckedContinuation<LibraryImagePayload, Error>
     }
 
     private struct Entry {
@@ -1307,12 +1316,28 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
 
     private var entries: [Key: Entry] = [:]
 
-    func run(
+    func loadSquare(
         assetID: UUID,
+        contentRevision: Int?,
         epoch: Int,
-        operation: @Sendable @escaping () async throws -> Data
-    ) async throws -> Data {
-        let key = Key(assetID: assetID, epoch: epoch)
+        service: any LibraryWorkspacePort,
+        scheduler: LibraryThumbnailLoadScheduler
+    ) async throws -> LibraryImagePayload {
+        try await run(assetID: assetID, contentRevision: contentRevision, epoch: epoch) {
+            try await scheduler.withPermit {
+                try Task.checkCancellation()
+                return try await service.loadThumbnailPayload(assetID: assetID, contentRevision: contentRevision)
+            }
+        }
+    }
+
+    private func run(
+        assetID: UUID,
+        contentRevision: Int?,
+        epoch: Int,
+        operation: @Sendable @escaping () async throws -> LibraryImagePayload
+    ) async throws -> LibraryImagePayload {
+        let key = Key(assetID: assetID, contentRevision: contentRevision, epoch: epoch)
         try Task.checkCancellation()
         let waiterID = UUID()
         return try await withTaskCancellationHandler {
@@ -1335,7 +1360,7 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
     private func register(
         waiter: Waiter,
         key: Key,
-        operation: @Sendable @escaping () async throws -> Data
+        operation: @Sendable @escaping () async throws -> LibraryImagePayload
     ) {
         if entries[key] != nil {
             entries[key]?.waiters.append(waiter)
@@ -1367,7 +1392,7 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
         }
     }
 
-    private func finish(key: Key, entryID: UUID, result: Result<Data, Error>) {
+    private func finish(key: Key, entryID: UUID, result: Result<LibraryImagePayload, Error>) {
         guard entries[key]?.id == entryID,
               let entry = entries.removeValue(forKey: key)
         else { return }
@@ -1377,53 +1402,87 @@ private actor LibraryThumbnailLoadInFlightCoordinator {
     }
 }
 
-/// Main-actor thumbnail bytes with a true least-recently-used eviction order.
+/// Thumbnail bytes with a true least-recently-used eviction order.
 /// Generation-stamped records keep both reads and writes O(1) in the common
 /// path while avoiding `removeAll` and `removeFirst` work during scrolling.
-struct LibraryThumbnailMemoryCache {
+struct LibraryThumbnailMemoryCache: Sendable {
+    private struct Entry {
+        let payload: LibraryImagePayload
+        let version: Int
+    }
+
     private struct OrderRecord {
         let assetID: UUID
         let generation: UInt64
     }
 
     private let capacity: Int
-    private var dataByAssetID: [UUID: Data] = [:]
-    private var versionsByAssetID: [UUID: Int] = [:]
+    private let byteCapacity: Int
+    private(set) var totalBytes = 0
+    private var entries: [UUID: Entry] = [:]
     private var latestGenerationByAssetID: [UUID: UInt64] = [:]
     private var order: [OrderRecord] = []
     private var orderHead = 0
     private var nextGeneration: UInt64 = 0
 
-    init(capacity: Int) {
-        precondition(capacity > 0)
+    init(capacity: Int, byteCapacity: Int = 64 * 1_024 * 1_024) {
+        precondition(capacity > 0 && byteCapacity > 0)
         self.capacity = capacity
-        dataByAssetID.reserveCapacity(capacity)
-        versionsByAssetID.reserveCapacity(capacity)
+        self.byteCapacity = byteCapacity
+        entries.reserveCapacity(capacity)
         latestGenerationByAssetID.reserveCapacity(capacity)
         order.reserveCapacity(capacity)
     }
 
-    var count: Int { dataByAssetID.count }
+    var count: Int { entries.count }
 
-    mutating func data(for assetID: UUID) -> Data? {
-        guard let data = dataByAssetID[assetID] else { return nil }
+    mutating func data(for assetID: UUID, contentRevision: Int? = nil) -> Data? {
+        payload(for: assetID, contentRevision: contentRevision)?.data
+    }
+
+    mutating func payload(for assetID: UUID, contentRevision: Int?) -> LibraryImagePayload? {
+        guard let entry = entries[assetID],
+              contentRevision == nil || entry.payload.contentRevision == contentRevision
+        else { return nil }
         recordAccess(for: assetID)
         compactOrderIfNeeded()
-        return data
+        return entry.payload
     }
 
     func version(for assetID: UUID) -> Int {
-        versionsByAssetID[assetID, default: 0]
+        entries[assetID]?.version ?? 0
+    }
+
+    func containsNewerRevision(assetID: UUID, than contentRevision: Int?) -> Bool {
+        guard let cachedRevision = entries[assetID]?.payload.contentRevision else { return false }
+        return contentRevision.map { cachedRevision > $0 } ?? true
     }
 
     @discardableResult
-    mutating func store(_ data: Data, for assetID: UUID) -> Bool {
-        guard !data.isEmpty else { return false }
-        if dataByAssetID[assetID] == data { return false }
+    mutating func store(_ data: Data, for assetID: UUID, contentRevision: Int? = nil) -> Bool {
+        guard !data.isEmpty, !containsNewerRevision(assetID: assetID, than: contentRevision) else { return false }
+        let previous = entries[assetID]
+        if let previous,
+           previous.payload.contentRevision == contentRevision,
+           previous.payload.data == data
+        {
+            return false
+        }
 
+        // Oversized values remain usable by the caller, but must not retain an
+        // obsolete cached version or evict every other thumbnail.
+        guard data.count <= byteCapacity else {
+            let removed = removeValue(for: assetID)
+            compactOrderIfNeeded()
+            return removed
+        }
+        totalBytes -= previous?.payload.data.count ?? 0
+        totalBytes += data.count
         nextGeneration &+= 1
-        dataByAssetID[assetID] = data
-        versionsByAssetID[assetID, default: 0] &+= 1
+        entries[assetID] = Entry(
+            payload: LibraryImagePayload(data: data, contentRevision: contentRevision),
+            version: (previous?.version ?? 0) &+ 1
+        )
         latestGenerationByAssetID[assetID] = nextGeneration
         order.append(OrderRecord(assetID: assetID, generation: nextGeneration))
 
@@ -1433,8 +1492,8 @@ struct LibraryThumbnailMemoryCache {
     }
 
     mutating func removeAll() {
-        dataByAssetID.removeAll(keepingCapacity: true)
-        versionsByAssetID.removeAll(keepingCapacity: true)
+        totalBytes = 0
+        entries.removeAll(keepingCapacity: true)
         latestGenerationByAssetID.removeAll(keepingCapacity: true)
         order.removeAll(keepingCapacity: true)
         orderHead = 0
@@ -1447,20 +1506,26 @@ struct LibraryThumbnailMemoryCache {
     }
 
     private mutating func evictIfNeeded() {
-        while dataByAssetID.count > capacity, orderHead < order.count {
+        while entries.count > capacity || totalBytes > byteCapacity, orderHead < order.count {
             let candidate = order[orderHead]
             orderHead += 1
             guard latestGenerationByAssetID[candidate.assetID] == candidate.generation else {
                 continue
             }
-            dataByAssetID.removeValue(forKey: candidate.assetID)
-            versionsByAssetID.removeValue(forKey: candidate.assetID)
-            latestGenerationByAssetID.removeValue(forKey: candidate.assetID)
+            removeValue(for: candidate.assetID)
         }
     }
 
+    @discardableResult
+    private mutating func removeValue(for assetID: UUID) -> Bool {
+        let removed = entries.removeValue(forKey: assetID)
+        totalBytes -= removed?.payload.data.count ?? 0
+        latestGenerationByAssetID.removeValue(forKey: assetID)
+        return removed != nil
+    }
+
     private mutating func compactOrderIfNeeded() {
-        let liveCount = max(dataByAssetID.count, 1)
+        let liveCount = max(entries.count, 1)
         let maximumRecords = max(capacity * 2, liveCount * 4)
         guard orderHead > capacity || order.count > maximumRecords else { return }
         order = order[orderHead...].filter { record in
@@ -1470,12 +1535,27 @@ struct LibraryThumbnailMemoryCache {
     }
 }
 
+private struct LibraryThumbnailLoadState: Sendable {
+    var epoch = 0
+    var cache = LibraryThumbnailMemoryCache(capacity: 3_000)
+}
+
+private enum LibraryPreferredThumbnailPayload: Sendable {
+    case original(LibraryImagePayload)
+    case square(LibraryImagePayload)
+    case cachedSquare(LibraryImagePayload)
+}
+
 @MainActor
 final class LibraryDecodedThumbnailCache {
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache: NSCache<NSString, NSImage>
     let totalCostLimit: Int
 
-    init(physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) {
+    init(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        cache: NSCache<NSString, NSImage> = NSCache()
+    ) {
+        self.cache = cache
         let proportionalBudget = physicalMemoryBytes / 128
         totalCostLimit = proportionalBudget > UInt64(Int.max)
             ? Int.max
@@ -1485,6 +1565,7 @@ final class LibraryDecodedThumbnailCache {
 
     func image(
         assetID: UUID,
+        contentRevision: Int?,
         cacheVersion: Int,
         aspectMode: LibraryThumbnailAspectMode,
         originalAspectGeneration: Int
@@ -1492,6 +1573,7 @@ final class LibraryDecodedThumbnailCache {
         cache.object(
             forKey: key(
                 assetID: assetID,
+                contentRevision: contentRevision,
                 cacheVersion: cacheVersion,
                 aspectMode: aspectMode,
                 originalAspectGeneration: originalAspectGeneration
@@ -1502,6 +1584,7 @@ final class LibraryDecodedThumbnailCache {
     func store(
         _ image: NSImage,
         assetID: UUID,
+        contentRevision: Int?,
         cacheVersion: Int,
         aspectMode: LibraryThumbnailAspectMode,
         originalAspectGeneration: Int
@@ -1515,6 +1598,7 @@ final class LibraryDecodedThumbnailCache {
             image,
             forKey: key(
                 assetID: assetID,
+                contentRevision: contentRevision,
                 cacheVersion: cacheVersion,
                 aspectMode: aspectMode,
                 originalAspectGeneration: originalAspectGeneration
@@ -1529,11 +1613,13 @@ final class LibraryDecodedThumbnailCache {
 
     private func key(
         assetID: UUID,
+        contentRevision: Int?,
         cacheVersion: Int,
         aspectMode: LibraryThumbnailAspectMode,
         originalAspectGeneration: Int
     ) -> NSString {
-        let rawKey = "\(assetID.uuidString.lowercased())|\(cacheVersion)"
+        let revision = contentRevision.map(String.init) ?? ""
+        let rawKey = "\(assetID.uuidString.lowercased())|\(revision)|\(cacheVersion)"
             + "|\(aspectMode.rawValue)|\(originalAspectGeneration)"
         return rawKey as NSString
     }
@@ -1583,6 +1669,8 @@ final class LibraryWorkspaceModel: ObservableObject {
     @Published private(set) var items: [AssetGridItemProjection] = []
     @Published private(set) var selectedAssetIDs: Set<UUID> = []
     @Published private(set) var isSinglePhotoPresented = false
+    private var inspectorSelection: Set<UUID> = []
+    private var inspectorRequestID = UUID()
     @Published private(set) var inspectorDetail: AssetInspectorDetail?
     @Published private(set) var inspectorTags: [LibraryInspectorTagPresentation] = []
     @Published private(set) var tags: [TagListItem] = []
@@ -1594,8 +1682,19 @@ final class LibraryWorkspaceModel: ObservableObject {
     @Published private(set) var tagMatchMode: TagMatchMode = .all
     @Published private(set) var tagPresence: TagPresenceFilter = .any
     @Published private(set) var selectedAvailabilities: [AssetAvailability] = []
-    @Published private(set) var selectedMediaKind: MediaKind = .image
+    @Published private(set) var selectedMediaKind: MediaKind = .image {
+        didSet {
+            guard oldValue != selectedMediaKind else { return }
+            videoDurationFilter = .any
+            videoOrientationFilter = .any
+            if selectedMediaKind == .image && (sort == .durationShortest || sort == .durationLongest) {
+                sort = .fileNameAscending
+            }
+        }
+    }
     @Published private(set) var selectedMediaTypes: [String] = []
+    @Published private(set) var videoDurationFilter: VideoDurationFilter = .any
+    @Published private(set) var videoOrientationFilter: VideoOrientationFilter = .any
     @Published private(set) var worldMapGalleryScope: WorldMapGalleryScope?
     @Published private(set) var sort: AssetPageSort = .fileNameAscending
     @Published private(set) var gridDensity: LibraryGridDensity = .default
@@ -1619,12 +1718,21 @@ final class LibraryWorkspaceModel: ObservableObject {
     @Published private(set) var contextualTagFeedAnchorTargetDecision: LibraryInspectorTagDecisionState = .unknown
     @Published private(set) var isLoadingContextualTagFeed = false
     @Published private(set) var contextualTagFeedStatusMessage: String?
-    @Published private(set) var isCatalogScanning = false
+    private(set) var isCatalogScanning = false
+    @Published private(set) var isCatalogScanProgressVisible = false
     @Published private(set) var catalogReconcileProgress: CatalogReconcileProgress?
     @Published private(set) var assetGridRevision = 0
     @Published private(set) var suggestionOverviews: [SuggestionTagOverview] = []
     @Published private(set) var reviewMode: ReviewWorkspaceMode?
     @Published private(set) var reviewQueueItems: [ReviewQueueItemProjection] = []
+    @Published var expandedReviewTagIDs: Set<UUID> = []
+    @Published var reviewGroupsPhotos = true
+    @Published private(set) var isLoadingReviewQueue = false
+    @Published private(set) var reviewQueueError: String?
+    @Published private(set) var reviewOverviewError: String?
+    @Published private(set) var isApplyingReviewDecision = false
+    @Published private(set) var reviewFeedback: String?
+    @Published private(set) var reviewRestoreAnchorID: ReviewQueueItemID?
     @Published private(set) var selectedReviewItemID: ReviewQueueItemID?
     @Published fileprivate(set) var reviewNextCursor: ReviewQueueCursor?
     /// `nil` = all active sources; otherwise only the selected subset (may be empty).
@@ -1743,6 +1851,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     private let librarySlimmingThresholds: (any NearDuplicateSceneThresholdWriting)?
     private let librarySlimmingMutationAuthorization: (any FolderMutationAuthorizationPort)?
     private let photosLibraryMutation: (any PhotosLibraryMutationPort)?
+    private let standardModelSuggestions: LocalModelSuggestionRuntime?
     private let localModelSuggestions: LocalModelSuggestionRuntime?
     private let appPersonalModelRebuilder: (any AppPersonalModelRebuilding)?
     private let appPersonalAdamWModelRebuilder: (any AppPersonalModelRebuilding)?
@@ -1755,7 +1864,10 @@ final class LibraryWorkspaceModel: ObservableObject {
     private let assetAbsolutePathResolver: any LibraryAssetAbsolutePathResolving
     private let assetPathClipboard: any LibraryAssetPathClipboardWriting
     private let originalAssetOpener: any LibraryOriginalAssetOpening
+    let videoViewingSession = LibraryVideoViewingSession()
+    var videoAnalysisService: FolderVideoAnalysisService?
     private let videoPlaybackProvider: any LibraryVideoPlaybackProviding
+    private let timeStoryRuntime: TimeStoryFeatureRuntime?
     private let sourceOrderPreferences: LibrarySourceOrderPreferences
     private let tagOrderPreferences: LibraryTagOrderPreferences
     private let tagGroupCollapsePreferences: LibraryTagGroupCollapsePreferences
@@ -1772,6 +1884,8 @@ final class LibraryWorkspaceModel: ObservableObject {
     private var librarySlimmingSourceLoadTask: Task<Void, Never>?
     private var sourceSimilarityIndexRunnerTask: Task<Void, Never>?
     private var catalogReconcileTask: Task<Void, Never>?
+    private var catalogReconcileRetryTask: Task<Void, Never>?
+    private var catalogReconcileRetryScheduleID: UUID?
     private var catalogReconcileRunRequested = false
     private var isLibrarySlimmingWorkspaceActive = false
     private var librarySlimmingCatalogRefreshPendingAfterExit = false
@@ -1787,15 +1901,22 @@ final class LibraryWorkspaceModel: ObservableObject {
     private var pendingVideoHoverAssetID: UUID?
     private var pendingFavoriteStateLoadAssetIDs: Set<UUID> = []
     private var favoriteStateLoadInFlightAssetIDs: Set<UUID> = []
+    @Published private var optimisticFavorites: [UUID: (intent: UUID, state: MediaFavoriteState)] = [:]
+    // A write can commit even if its verification read fails. Keep that display
+    // separate from the revisioned rows returned by the catalog.
+    private var unverifiedFavoriteStates: [UUID: MediaFavoriteState] = [:]
+    private var favoriteWriteTask: Task<Void, Never>?
     private var favoriteStateLoadTask: Task<Void, Never>?
     private var assetPageRequestID: UUID?
     private var reviewPageRequestID: UUID?
+    private var needsReviewQueueRefreshAfterRead = false
+    private var hasAppPersonalSampleSuggestionResult = false
     private var hiddenRecycledAssetIDs: Set<UUID> = []
-    private var thumbnailMemoryCache = LibraryThumbnailMemoryCache(capacity: 3_000)
+    private let thumbnailLoads = OSAllocatedUnfairLock(initialState: LibraryThumbnailLoadState())
     private let decodedThumbnailCache = LibraryDecodedThumbnailCache()
     private let thumbnailLoadGate: LibraryThumbnailLoadScheduler
     private let thumbnailLoadInFlight = LibraryThumbnailLoadInFlightCoordinator()
-    private var thumbnailLoadEpoch = 0
+    private var thumbnailLoadEpoch: Int { thumbnailLoads.withLock { $0.epoch } }
     private var thumbnailSystemicFailureAssetIDs: Set<UUID> = []
     private var thumbnailSystemicFailureWindowStartedAtNanoseconds: UInt64?
     private var thumbnailRecoveryTask: Task<Void, Never>?
@@ -1822,6 +1943,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     private var contextualTagFeedSelectionAnchorID: UUID?
     private var contextualTagFeedInspectorRequestID: UUID?
     private var librarySlimmingSelectionAnchorID: UUID?
+    private var keepsFastDeleteMembersVisible = false
     private struct LibrarySlimmingOptimisticRecycleSnapshot {
         let clusters: [LibrarySlimmingClusterPresentation]
         let selectedClusterID: UUID?
@@ -1866,6 +1988,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         photosLibraryMutation: (any PhotosLibraryMutationPort)? = nil,
         librarySlimmingThresholds: (any NearDuplicateSceneThresholdWriting)? = nil,
         localModelSuggestions: LocalModelSuggestionRuntime? = nil,
+        standardModelSuggestions: LocalModelSuggestionRuntime? = nil,
         appPersonalModelRebuilder: (any AppPersonalModelRebuilding)? = nil,
         appPersonalAdamWModelRebuilder: (any AppPersonalModelRebuilding)? = nil,
         selectedAssetEmbeddingCache: (any AppSelectedAssetEmbeddingCaching)? = nil,
@@ -1881,6 +2004,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         originalAssetOpener: any LibraryOriginalAssetOpening = UnavailableLibraryOriginalAssetOpener(),
         videoPlaybackProvider: any LibraryVideoPlaybackProviding =
             UnavailableLibraryVideoPlaybackProvider(),
+        timeStoryRuntime: TimeStoryFeatureRuntime? = nil,
         sourceOrderPreferences: LibrarySourceOrderPreferences = LibrarySourceOrderPreferences(),
         tagOrderPreferences: LibraryTagOrderPreferences = LibraryTagOrderPreferences(),
         tagGroupCollapsePreferences: LibraryTagGroupCollapsePreferences = LibraryTagGroupCollapsePreferences(),
@@ -1919,6 +2043,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         self.librarySlimmingThresholds = librarySlimmingThresholds
         librarySlimmingSceneThresholds = librarySlimmingThresholds?.thresholds() ?? .factory
         self.localModelSuggestions = localModelSuggestions
+        self.standardModelSuggestions = standardModelSuggestions ?? localModelSuggestions
         self.appPersonalModelRebuilder = appPersonalModelRebuilder
         self.appPersonalAdamWModelRebuilder = appPersonalAdamWModelRebuilder
         self.idleThumbnailPrewarmPreferenceStore = idleThumbnailPrewarmPreferenceStore
@@ -1937,6 +2062,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         self.assetPathClipboard = assetPathClipboard
         self.originalAssetOpener = originalAssetOpener
         self.videoPlaybackProvider = videoPlaybackProvider
+        self.timeStoryRuntime = timeStoryRuntime
         self.sourceOrderPreferences = sourceOrderPreferences
         self.tagOrderPreferences = tagOrderPreferences
         self.tagGroupCollapsePreferences = tagGroupCollapsePreferences
@@ -1965,6 +2091,21 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     var suggestionThresholdPortForSettings: (any SuggestionThresholdPort)? {
         suggestionThresholds
+    }
+
+    func makeTimeStoryWorkspaceModel(for tag: TagListItem) -> TimeStoryWorkspaceModel? {
+        guard let timeStoryRuntime else { return nil }
+        return TimeStoryWorkspaceModel(runtime: timeStoryRuntime, tag: tag)
+    }
+
+    func loadTimeStoryHome() async throws -> ([TimeStoryProjectSummary], [StoryStyleTemplate]) {
+        guard let timeStoryRuntime else { throw TimeStoryError.projectNotFound }
+        let store = timeStoryRuntime.store
+        return try await Task.detached(priority: .userInitiated) {
+            let templates = StoryStyleCatalog(directory: store.rootDirectory.deletingLastPathComponent()
+                .appendingPathComponent("StyleTemplates/v1"))
+            return (try store.list(), try templates.load())
+        }.value
     }
 
     var selectedTrainingRun: TrainingRunRecord? {
@@ -2321,6 +2462,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func selectLibrarySlimmingCluster(_ clusterID: UUID?) {
+        videoViewingSession.stop()
         librarySlimmingPreviewAssetID = nil
         selectedLibrarySlimmingClusterID = clusterID
         selectedLibrarySlimmingMemberIDs = []
@@ -2353,6 +2495,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func closeLibrarySlimmingPreview() {
+        videoViewingSession.stop()
         librarySlimmingPreviewAssetID = nil
     }
 
@@ -2519,7 +2662,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let jobs = try await Self.offMain {
                 try analysis.listJobs(mediaKind: mediaKind)
             }
-            librarySlimmingAnalysisJobs = jobs.map(LibrarySlimmingAnalysisJobPresentation.init)
+            publishSlimmingValue(\.librarySlimmingAnalysisJobs, jobs.map(LibrarySlimmingAnalysisJobPresentation.init))
             if let selected = librarySlimmingAnalysisJobID,
                !librarySlimmingAnalysisJobs.contains(where: { $0.id == selected })
             {
@@ -2573,8 +2716,8 @@ final class LibraryWorkspaceModel: ObservableObject {
             if forceSelect, librarySlimmingAnalysisJobID != jobID {
                 librarySlimmingClusterQueueScope = .pending
             }
-            librarySlimmingClusterReviewDispositions = loaded.1
-            librarySlimmingClusterReviewPendingIDs = []
+            publishSlimmingValue(\.librarySlimmingClusterReviewDispositions, loaded.1)
+            publishSlimmingValue(\.librarySlimmingClusterReviewPendingIDs, [])
             applyLibrarySlimmingJobSnapshot(loaded.0, forceSelect: forceSelect)
             ensureLibrarySlimmingClusterSelection()
         } catch {
@@ -2646,6 +2789,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             || hasActiveTagFilters
             || !selectedAvailabilities.isEmpty
             || !selectedMediaTypes.isEmpty
+            || videoDurationFilter != .any || videoOrientationFilter != .any
             || !TagNameNormalizer.trimUnicodeWhiteSpace(searchText).isEmpty
     }
 
@@ -2667,6 +2811,8 @@ final class LibraryWorkspaceModel: ObservableObject {
         if !selectedMediaTypes.isEmpty {
             parts.append("格式筛选")
         }
+        if videoDurationFilter != .any { parts.append(videoDurationFilter.title) }
+        if videoOrientationFilter != .any { parts.append(videoOrientationFilter.title) }
         return parts.joined(separator: " · ")
     }
 
@@ -3122,17 +3268,19 @@ final class LibraryWorkspaceModel: ObservableObject {
             isMutatingLibrarySlimmingRecycle = true
         }
         let pendingAssetIDs = Set(assetIDs)
+        keepsFastDeleteMembersVisible = removalMode == .releaseSourceSpace
         let optimisticSnapshot = beginOptimisticLibrarySlimmingRecycle(
             assetIDs: pendingAssetIDs
         )
         librarySlimmingRecyclePendingAssetIDs.formUnion(pendingAssetIDs)
         librarySlimmingRecycleActionMessage = nil
         librarySlimmingStatusMessage = removalMode == .releaseSourceSpace
-            ? "已从结果中隐藏，正在准备快速释放来源空间…"
+            ? "正在核验并删除所选照片，完成后将从结果中移除…"
             : "已从结果中隐藏，正在等待后台磁盘任务暂停…"
         await suspendBackgroundThumbnailWorkForRecycle()
         defer {
             librarySlimmingRecyclePendingAssetIDs.subtract(pendingAssetIDs)
+            keepsFastDeleteMembersVisible = false
             resumeBackgroundThumbnailWorkAfterRecycle()
             if !mutationStateAlreadyHeld {
                 isMutatingLibrarySlimmingRecycle = false
@@ -3361,7 +3509,9 @@ final class LibraryWorkspaceModel: ObservableObject {
                    outcome.photosMutationFailedAssetIDs.isEmpty
                 {
                     parts.append(
-                        "失败 \(outcome.failedAssetIDs.count) 张（来源已变化；请立即刷新照片来源，等待完成后重新分析，再重试）"
+                        removalMode == .releaseSourceSpace
+                            ? "未删除 \(outcome.failedAssetIDs.count) 张，照片已保留（文件校验未通过；请刷新该来源后重试）"
+                            : "失败 \(outcome.failedAssetIDs.count) 张（来源已变化；请立即刷新照片来源，等待完成后重新分析，再重试）"
                     )
                 } else if outcome.hasOnlyMutationAuthorizationInvalidFailures,
                    outcome.recycledEntryIDs.isEmpty,
@@ -3464,11 +3614,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 librarySlimmingRecycleActionMessage = message
                 return false
             }
-            favoriteStates.merge(refreshed) { current, latestRead in
-                current.intentRevision > latestRead.intentRevision
-                    ? current
-                    : latestRead
-            }
+            mergeFavoriteStates(refreshed)
             return true
         } catch {
             let message = "无法核验红心保护，未删除或回收任何项目"
@@ -3550,6 +3696,9 @@ final class LibraryWorkspaceModel: ObservableObject {
             previewAssetID: librarySlimmingPreviewAssetID,
             attemptedAssetIDs: assetIDs
         )
+        // A fast-delete request is not a committed deletion. Keep its cards and
+        // selection stable until the service confirms the outcome.
+        guard !keepsFastDeleteMembersVisible else { return snapshot }
         librarySlimmingClusters = filterLibrarySlimmingClustersRemoving(
             assetIDs: assetIDs,
             from: librarySlimmingClusters
@@ -3583,6 +3732,12 @@ final class LibraryWorkspaceModel: ObservableObject {
         snapshot: LibrarySlimmingOptimisticRecycleSnapshot,
         recycledAssetIDs: Set<UUID>
     ) {
+        if keepsFastDeleteMembersVisible {
+            // Once the outcome is known, later async refreshes must use durable
+            // visibility, not the temporary keep-visible exception.
+            librarySlimmingRecyclePendingAssetIDs.subtract(snapshot.attemptedAssetIDs)
+            keepsFastDeleteMembersVisible = false
+        }
         let failedAssetIDs = snapshot.attemptedAssetIDs.subtracting(recycledAssetIDs)
         librarySlimmingClusters = snapshot.clusters.compactMap { cluster in
             let remaining = cluster.memberAssetIDs.filter { !recycledAssetIDs.contains($0) }
@@ -3808,6 +3963,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         recycle: any LibrarySlimmingRecyclePort,
         removalMode: LibrarySlimmingRemovalMode
     ) async {
+        let countUnit = selectedMediaKind == .video ? "段" : "张"
         do {
             let verification = try await Self.offMain {
                 try recycle.verifyIdenticalCleanup(plan: plan)
@@ -3816,17 +3972,17 @@ final class LibraryWorkspaceModel: ObservableObject {
             var parts = [
                 "已完成去重 \(verification.verifiedGroupCount)/\(verification.targetGroupCount) 组",
                 removalMode == .releaseSourceSpace
-                    ? "已从活动图库永久移除 \(verification.recycledRedundantAssetCount) 张"
-                    : "已移入回收站 \(verification.recycledRedundantAssetCount) 张",
+                    ? "已从活动图库永久移除 \(verification.recycledRedundantAssetCount) \(countUnit)"
+                    : "已移入回收站 \(verification.recycledRedundantAssetCount) \(countUnit)",
             ]
             if verification.unresolvedGroupCount > 0 {
                 parts.append("尚未完成 \(verification.unresolvedGroupCount) 组")
             }
             if verification.remainingRedundantAssetCount > 0 {
-                parts.append("仍有冗余 \(verification.remainingRedundantAssetCount) 张")
+                parts.append("仍有冗余 \(verification.remainingRedundantAssetCount) \(countUnit)")
             }
             if verification.unresolvedAssetCount > 0 {
-                parts.append("状态待确认 \(verification.unresolvedAssetCount) 张")
+                parts.append("状态待确认 \(verification.unresolvedAssetCount) \(countUnit)")
             }
             let message = parts.joined(separator: " · ")
             librarySlimmingStatusMessage = message
@@ -3994,6 +4150,8 @@ final class LibraryWorkspaceModel: ObservableObject {
             "文件操作尚未开始，原文件没有修改。请更新来源回收权限后回到分析结果重试；也可以移除这条失败记录。"
         case .sourceAuthorizationInvalid:
             "已保存的来源回收权限失效。请重新选择原来源更新权限，再回到分析结果重试。"
+        case .migrationProtected:
+            "迁移归档、恢复副本或备份受保护，原文件未删除。重复分析不会解除保护。"
         case .sourceChanged:
             "目录中的文件与分析时记录不一致，ImageAll 已停止删除以避免误删。请刷新来源、等待完成、重新分析后再试。"
         case .photosAuthorizationRequired:
@@ -4103,8 +4261,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     mediaKinds: [mediaKind]
                 )
                 result = try await Self.offMain {
-                    let assetIDs = try Self.listAllAssetIDs(
-                        service: workspaceService,
+                    let assetIDs = try workspaceService.fetchLibrarySlimmingAssetIDs(
                         filter: filter,
                         sort: .newest
                     )
@@ -4118,8 +4275,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 let filter = currentFilter
                 let pageSort = sort
                 result = try await Self.offMain {
-                    let assetIDs = try Self.listAllAssetIDs(
-                        service: workspaceService,
+                    let assetIDs = try workspaceService.fetchLibrarySlimmingAssetIDs(
                         filter: filter,
                         sort: pageSort
                     )
@@ -4141,8 +4297,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     : AssetPageFilter(availabilities: [.available], mediaKinds: [mediaKind])
                 let pageSort = narrowed ? sort : AssetPageSort.newest
                 result = try await Self.offMain {
-                    let universe = try Self.listAllAssetIDs(
-                        service: workspaceService,
+                    let universe = try workspaceService.fetchLibrarySlimmingAssetIDs(
                         filter: filter,
                         sort: pageSort
                     )
@@ -4210,8 +4365,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 pageSort = narrowed ? sort : .newest
             }
             let assetIDs = try await Self.offMain {
-                try Self.listAllAssetIDs(
-                    service: workspaceService,
+                try workspaceService.fetchLibrarySlimmingAssetIDs(
                     filter: filter,
                     sort: pageSort
                 )
@@ -4310,35 +4464,41 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
+    private func publishSlimmingValue<Value: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<LibraryWorkspaceModel, Value>, _ value: Value
+    ) {
+        if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
+    }
+
     private func applyLibrarySlimmingJobSnapshot(
         _ snapshot: LibrarySlimmingAnalysisJobSnapshot,
         forceSelect: Bool
     ) {
-        librarySlimmingSeedAssetIDs = snapshot.seedAssetIDs
+        publishSlimmingValue(\.librarySlimmingSeedAssetIDs, snapshot.seedAssetIDs)
         let wasAlreadySelected = librarySlimmingAnalysisJobID == snapshot.jobID
         if forceSelect || librarySlimmingAnalysisJobID == nil {
-            librarySlimmingAnalysisJobID = snapshot.jobID
+            publishSlimmingValue(\.librarySlimmingAnalysisJobID, snapshot.jobID)
         }
         let isSelected = librarySlimmingAnalysisJobID == snapshot.jobID
         if let summary = librarySlimmingAnalysisJobs.first(where: { $0.id == snapshot.jobID }) {
-            librarySlimmingAnalyzeMode = summary.mode
+            publishSlimmingValue(\.librarySlimmingAnalyzeMode, summary.mode)
         }
         if isSelected {
-            librarySlimmingAnalysisJobState = snapshot.state
-            librarySlimmingAnalysisControlRequest = snapshot.controlRequest
+            publishSlimmingValue(\.librarySlimmingAnalysisJobState, snapshot.state)
+            publishSlimmingValue(\.librarySlimmingAnalysisControlRequest, snapshot.controlRequest)
             let memberCount = librarySlimmingAnalysisJobs
                 .first(where: { $0.id == snapshot.jobID })?.memberCount ?? 0
-            if let mapped = LibrarySlimmingJobProgressPresentation.scanProgress(
+            if let mapped = snapshot.scanProgress ?? LibrarySlimmingJobProgressPresentation.scanProgress(
                 completed: snapshot.progress.completed,
                 progressTotal: snapshot.progress.total ?? 0,
                 memberCount: memberCount
             ) {
-                librarySlimmingScanProgress = mapped
+                publishSlimmingValue(\.librarySlimmingScanProgress, mapped)
                 if snapshot.state == .running || snapshot.state == .pending {
-                    librarySlimmingStatusMessage = mapped.caption
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, mapped.caption)
                 }
             } else if snapshot.state != .running && snapshot.state != .pending {
-                librarySlimmingScanProgress = nil
+                publishSlimmingValue(\.librarySlimmingScanProgress, nil)
             }
             if let result = snapshot.result {
                 applyLibrarySlimmingResult(
@@ -4346,33 +4506,33 @@ final class LibraryWorkspaceModel: ObservableObject {
                     preserveSelection: !forceSelect && wasAlreadySelected
                 )
             } else if forceSelect {
-                librarySlimmingClusters = []
-                librarySlimmingMemberSourceNames = [:]
-                librarySlimmingPendingCount = 0
-                hasCompletedLibrarySlimmingScan = false
-                selectedLibrarySlimmingClusterID = nil
-                selectedLibrarySlimmingMemberIDs = []
-                librarySlimmingSelectionAnchorID = nil
+                publishSlimmingValue(\.librarySlimmingClusters, [])
+                publishSlimmingValue(\.librarySlimmingMemberSourceNames, [:])
+                publishSlimmingValue(\.librarySlimmingPendingCount, 0)
+                publishSlimmingValue(\.hasCompletedLibrarySlimmingScan, false)
+                publishSlimmingValue(\.selectedLibrarySlimmingClusterID, nil)
+                publishSlimmingValue(\.selectedLibrarySlimmingMemberIDs, [])
+                publishSlimmingValue(\.librarySlimmingSelectionAnchorID, nil)
                 switch snapshot.state {
                 case .paused:
-                    librarySlimmingStatusMessage = "分析已暂停，可稍后继续。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析已暂停，可稍后继续。")
                 case .retryableFailed:
-                    librarySlimmingStatusMessage = "分析会在条件恢复后自动续跑，也可现在继续。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析会在条件恢复后自动续跑，也可现在继续。")
                 case .terminalFailed:
-                    librarySlimmingStatusMessage = "分析未完成，请重新发起。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析未完成，请重新发起。")
                 case .cancelled:
-                    librarySlimmingStatusMessage = "分析已取消。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析已取消。")
                 case .pending, .running:
                     break
                 case .completed:
-                    librarySlimmingStatusMessage = "分析任务已完成。"
+                    publishSlimmingValue(\.librarySlimmingStatusMessage, "分析任务已完成。")
                 }
             }
         }
         let anyActive = librarySlimmingAnalysisJobs.contains {
             $0.state == .pending || $0.state == .running
         } || snapshot.state == .pending || snapshot.state == .running
-        isAnalyzingLibrarySlimming = anyActive
+        publishSlimmingValue(\.isAnalyzingLibrarySlimming, anyActive)
     }
 
     private func applyLibrarySlimmingResult(
@@ -4383,16 +4543,12 @@ final class LibraryWorkspaceModel: ObservableObject {
         let previousMemberIDs = selectedLibrarySlimmingMemberIDs
         let resolvedClusters = resolveRestoredLibrarySlimmingMembers(result.clusters)
         let hiddenAssetIDs = librarySlimmingHiddenAssetIDs(in: resolvedClusters)
-        let originalMemberCounts = Dictionary(
-            uniqueKeysWithValues: result.clusters.map { ($0.id, $0.memberAssetIDs.count) }
-        )
-        var filteredClusters: [SlimmingCluster] = []
-        var presentations = resolvedClusters.compactMap { cluster in
-            let availableMembers = cluster.memberAssetIDs.filter {
+        var availableCount = 0
+        var presentations = resolvedClusters.enumerated().compactMap { index, cluster in
+            let availableMembers = hiddenAssetIDs.isEmpty ? cluster.memberAssetIDs : cluster.memberAssetIDs.filter {
                 !hiddenAssetIDs.contains($0)
             }
-            let originalMemberCount = originalMemberCounts[cluster.id]
-                ?? cluster.memberAssetIDs.count
+            let originalMemberCount = result.clusters[index].memberAssetIDs.count
             if availableMembers.count >= 2 {
                 let availableCluster = SlimmingCluster(
                     id: cluster.id,
@@ -4404,7 +4560,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                     score: cluster.score,
                     modelIdentity: cluster.modelIdentity
                 )
-                filteredClusters.append(availableCluster)
+                availableCount += 1
                 if librarySlimmingClusterReviewDispositions[cluster.id] != nil,
                    availableMembers.count < originalMemberCount
                 {
@@ -4430,10 +4586,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 mediaKind: selectedMediaKind
             )
         }
-        let clusteredAssetIDs = Set(filteredClusters.flatMap(\.memberAssetIDs))
-        let seedOnlyAssetIDs = filteredClusters.isEmpty
+        let seedOnlyAssetIDs = availableCount == 0
             ? visibleUnclusteredLibrarySlimmingSeedAssetIDs(
-                excluding: clusteredAssetIDs,
                 pending: Set(result.pendingAnalysisAssetIDs)
             )
             : []
@@ -4445,51 +4599,57 @@ final class LibraryWorkspaceModel: ObservableObject {
                 )
             )
         }
-        librarySlimmingClusters = presentations
-        librarySlimmingPendingCount = result.pendingAnalysisAssetIDs.count
-        hasCompletedLibrarySlimmingScan = true
+        publishSlimmingValue(\.librarySlimmingClusters, presentations)
+        publishSlimmingValue(\.librarySlimmingPendingCount, result.pendingAnalysisAssetIDs.count)
+        publishSlimmingValue(\.hasCompletedLibrarySlimmingScan, true)
         if preserveSelection,
            let previousClusterID,
            let refreshedCluster = librarySlimmingClusters.first(where: {
                $0.id == previousClusterID
            })
         {
-            selectedLibrarySlimmingClusterID = previousClusterID
-            selectedLibrarySlimmingMemberIDs = previousMemberIDs.intersection(
+            publishSlimmingValue(\.selectedLibrarySlimmingClusterID, previousClusterID)
+            publishSlimmingValue(\.selectedLibrarySlimmingMemberIDs, previousMemberIDs.intersection(
                 refreshedCluster.memberAssetIDs
-            )
+            ))
             if let anchorID = librarySlimmingSelectionAnchorID,
                !refreshedCluster.memberAssetIDs.contains(anchorID)
             {
-                librarySlimmingSelectionAnchorID = nil
+                publishSlimmingValue(\.librarySlimmingSelectionAnchorID, nil)
             }
         } else {
-            selectedLibrarySlimmingClusterID = librarySlimmingClusters.first?.id
-            selectedLibrarySlimmingMemberIDs = []
-            librarySlimmingSelectionAnchorID = nil
+            publishSlimmingValue(\.selectedLibrarySlimmingClusterID, librarySlimmingClusters.first?.id)
+            publishSlimmingValue(\.selectedLibrarySlimmingMemberIDs, [])
+            publishSlimmingValue(\.librarySlimmingSelectionAnchorID, nil)
         }
         refreshSelectedLibrarySlimmingMemberSources()
-        if filteredClusters.isEmpty, !seedOnlyAssetIDs.isEmpty,
+        let unit = selectedMediaKind == .video ? "段" : "张"
+        let mediaName = selectedMediaKind == .video ? "视频" : "照片"
+        var status: String
+        if availableCount == 0, !seedOnlyAssetIDs.isEmpty,
            result.pendingAnalysisAssetIDs.isEmpty
         {
-            librarySlimmingStatusMessage =
-                "未发现相似项；已保留 \(seedOnlyAssetIDs.count) 张种子照片，可继续选择操作。"
-        } else if filteredClusters.isEmpty, result.pendingAnalysisAssetIDs.isEmpty {
-            librarySlimmingStatusMessage = "已分析 \(result.analyzedAssetCount) 张，未发现相同或相似簇。"
-        } else if filteredClusters.isEmpty {
-            librarySlimmingStatusMessage =
-                "已分析 \(result.analyzedAssetCount) 张，暂无成簇结果；\(result.pendingAnalysisAssetIDs.count) 张因不可读取或格式问题待处理。"
+            status =
+                "未发现相似项；已保留 \(seedOnlyAssetIDs.count) \(unit)种子\(mediaName)，可继续选择操作。"
+        } else if availableCount == 0, result.pendingAnalysisAssetIDs.isEmpty {
+            status = "已分析 \(result.analyzedAssetCount) \(unit)，未发现相同或相似簇。"
+        } else if availableCount == 0 {
+            status =
+                "已分析 \(result.analyzedAssetCount) \(unit)，暂无成簇结果；\(result.pendingAnalysisAssetIDs.count) \(unit)因不可读取或格式问题待处理。"
         } else if result.pendingAnalysisAssetIDs.isEmpty {
-            librarySlimmingStatusMessage =
-                "完成：\(filteredClusters.count) 个簇 · 已分析 \(result.analyzedAssetCount) 张。"
+            status =
+                "完成：\(availableCount) 个簇 · 已分析 \(result.analyzedAssetCount) \(unit)。"
         } else {
-            librarySlimmingStatusMessage =
-                "完成：\(filteredClusters.count) 个簇 · \(result.pendingAnalysisAssetIDs.count) 张因不可读取或格式问题待处理。"
+            status =
+                "完成：\(availableCount) 个簇 · \(result.pendingAnalysisAssetIDs.count) \(unit)因不可读取或格式问题待处理。"
         }
+        if let notice = result.photosOriginalVideoSummary?.caption {
+            status = status + " " + notice
+        }
+        publishSlimmingValue(\.librarySlimmingStatusMessage, status)
     }
 
     private func visibleUnclusteredLibrarySlimmingSeedAssetIDs(
-        excluding clusteredAssetIDs: Set<UUID>,
         pending: Set<UUID>
     ) -> [UUID] {
         guard librarySlimmingAnalyzeMode == .seeds,
@@ -4505,7 +4665,6 @@ final class LibraryWorkspaceModel: ObservableObject {
         var seen = Set<UUID>()
         seeds = seeds.filter {
             seen.insert($0).inserted
-                && !clusteredAssetIDs.contains($0)
                 && !pending.contains($0)
         }
         if let recycle = librarySlimmingRecycle,
@@ -4528,13 +4687,14 @@ final class LibraryWorkspaceModel: ObservableObject {
         else {
             return clusters
         }
-        return clusters.compactMap { cluster in
+        // Restoration preserves the original index for historical member counts.
+        return clusters.map { cluster in
             var seen = Set<UUID>()
             let members = cluster.memberAssetIDs.compactMap { assetID -> UUID? in
                 let resolved = replacements[assetID] ?? assetID
                 return seen.insert(resolved).inserted ? resolved : nil
             }
-            guard !members.isEmpty else { return nil }
+            guard !members.isEmpty else { return cluster }
             let representative = replacements[cluster.representativeAssetID]
                 ?? cluster.representativeAssetID
             return SlimmingCluster(
@@ -4553,13 +4713,16 @@ final class LibraryWorkspaceModel: ObservableObject {
     private func librarySlimmingHiddenAssetIDs(
         in clusters: [SlimmingCluster]
     ) -> Set<UUID> {
-        let memberIDs = clusters.flatMap(\.memberAssetIDs)
-        guard !memberIDs.isEmpty else { return [] }
         var hidden = librarySlimmingRecyclePendingAssetIDs
         if let recycle = librarySlimmingRecycle {
+            let memberIDs = clusters.flatMap(\.memberAssetIDs)
+            guard !memberIDs.isEmpty else { return [] }
             hidden.formUnion(
                 (try? recycle.slimmingHiddenAssetIDs(from: memberIDs)) ?? []
             )
+        }
+        if keepsFastDeleteMembersVisible {
+            hidden.subtract(librarySlimmingRecyclePendingAssetIDs)
         }
         return hidden
     }
@@ -4580,7 +4743,9 @@ final class LibraryWorkspaceModel: ObservableObject {
 
         let memberIDs = Set(cluster.memberAssetIDs)
         for item in items where memberIDs.contains(item.assetID) {
-            librarySlimmingMemberSourceNames[item.assetID] = item.sourceDisplayName
+            if librarySlimmingMemberSourceNames[item.assetID] != item.sourceDisplayName {
+                librarySlimmingMemberSourceNames[item.assetID] = item.sourceDisplayName
+            }
         }
         let missingAssetIDs = cluster.memberAssetIDs.filter {
             librarySlimmingMemberSourceNames[$0] == nil
@@ -4588,20 +4753,38 @@ final class LibraryWorkspaceModel: ObservableObject {
         guard !missingAssetIDs.isEmpty else { return }
 
         let workspaceService = service
+        let clusterID = cluster.id
         librarySlimmingSourceLoadTask = Task { @MainActor [weak self] in
-            for assetID in missingAssetIDs {
+            var offset = 0
+            while offset < missingAssetIDs.count {
                 guard !Task.isCancelled else { return }
-                let sourceName: String
+                let end = min(offset + (offset == 0 ? 16 : 128), missingAssetIDs.count)
+                let ids = Array(missingAssetIDs[offset..<end])
+                let names: [UUID: String]
                 do {
-                    sourceName = try await Self.offMain(priority: .utility) {
-                        try workspaceService.fetchInspectorDetail(assetID: assetID)
-                            .sourceDisplayName
+                    names = try await Self.cancellableOffMain {
+                        try workspaceService.fetchSlimmingMemberSourceNames(assetIDs: ids)
                     }
                 } catch {
-                    sourceName = "来源不可用"
+                    guard !Task.isCancelled else { return }
+                    var recovered: [UUID: String] = [:]
+                    for id in ids {
+                        guard !Task.isCancelled else { return }
+                        recovered[id] = try? await Self.cancellableOffMain {
+                            try workspaceService.fetchInspectorDetail(assetID: id).sourceDisplayName
+                        }
+                    }
+                    names = recovered
                 }
-                guard !Task.isCancelled else { return }
-                self?.librarySlimmingMemberSourceNames[assetID] = sourceName
+                guard !Task.isCancelled, let self, selectedLibrarySlimmingClusterID == clusterID else { return }
+                var additions: [UUID: String] = [:]
+                for id in ids where librarySlimmingMemberSourceNames[id] == nil {
+                    additions[id] = names[id] ?? "来源不可用"
+                }
+                if !additions.isEmpty {
+                    librarySlimmingMemberSourceNames.merge(additions) { current, _ in current }
+                }
+                offset = end
             }
         }
     }
@@ -4684,21 +4867,6 @@ final class LibraryWorkspaceModel: ObservableObject {
                 }
             }
         }
-    }
-
-    nonisolated private static func listAllAssetIDs(
-        service: any LibraryWorkspacePort,
-        filter: AssetPageFilter,
-        sort: AssetPageSort
-    ) throws -> [UUID] {
-        var ids: [UUID] = []
-        var cursor: AssetPageCursor?
-        repeat {
-            let page = try service.fetchAssetPage(filter: filter, sort: sort, cursor: cursor)
-            ids.append(contentsOf: page.items.map(\.assetID))
-            cursor = page.nextCursor
-        } while cursor != nil
-        return ids
     }
 
     func refreshTrainingWorkspace(
@@ -5111,12 +5279,16 @@ final class LibraryWorkspaceModel: ObservableObject {
         videoHoverTask?.cancel()
         thumbnailRecoveryTask?.cancel()
         librarySlimmingSourceLoadTask?.cancel()
+        catalogReconcileRetryTask?.cancel()
         catalogSourceMonitoringTask?.cancel()
         service.stopCatalogSourceMonitoring()
     }
 
+    var selectedMediaImportSource: LibrarySourceSummary? { sources.first { $0.id == selectedSourceID } }
+    @Published private(set) var isImportingMedia = false
+
     var isBusy: Bool {
-        phase == .loading
+        isImportingMedia || phase == .loading
             || phase == .scanning
             || isCatalogScanning
             || isBatchAuthorizingSources
@@ -5187,8 +5359,49 @@ final class LibraryWorkspaceModel: ObservableObject {
             && !isGeneratingStandardLibrarySuggestions
     }
 
+    func reviewGenerationDisabledReason(
+        for overview: SuggestionTagOverview,
+        method: SuggestionGenerationMethod
+    ) -> String? {
+        guard !activeReviewSources.isEmpty else { return "没有可用的照片来源，请先连接或启用来源。" }
+        if method == .featureKnn {
+            if overview.canGenerate || overview.canUpdate { return nil }
+            if overview.activeJobID != nil { return "这个标签已有生成任务，请等待完成或先处理当前任务。" }
+            if overview.missingPositiveCount > 0 || overview.missingNegativeCount > 0 {
+                return "仅正反样本对比需要双方各 2 张：还需确认 \(overview.missingPositiveCount) 张、拒绝 \(overview.missingNegativeCount) 张。可直接使用按样本匹配或用模型识别；它们不要求拒绝样本。"
+            }
+            return "这个标签当前不支持正反样本对比。"
+        }
+        let canGenerate = method == .personalModel
+            ? canGenerateAppPersonalTagLibrarySuggestions(for: overview)
+            : canGenerateAppPersonalAdamWTagLibrarySuggestions(for: overview)
+        if canGenerate { return nil }
+        guard supportsAppPersonalSampleSuggestions else { return "本机标签建议功能当前不可用。" }
+        if method == .personalAdamW, appPersonalAdamWTagLibrarySuggester == nil {
+            return "学习识别模型当前不可用，请先在训练工程中检查模型。"
+        }
+        if method == .personalModel, appPersonalTagLibrarySuggester == nil {
+            return "样本匹配模型当前不可用，请先在训练工程中检查模型。"
+        }
+        if isRebuildingPersonalModel || isRebuildingPersonalAdamWModel {
+            return "模型正在训练，请等待训练完成。"
+        }
+        if isGeneratingAppPersonalSampleSuggestions || isGeneratingAppPersonalTagLibrarySuggestions
+            || isGeneratingPersonalLibrarySuggestions || isGeneratingStandardLibrarySuggestions {
+            return "已有建议生成任务，请等待完成或先处理当前任务。"
+        }
+        if overview.activeJobID != nil { return "这个标签已有生成任务，请先处理当前任务。" }
+        if overview.acceptedSampleCount < 2 {
+            return "还需确认 \(2 - overview.acceptedSampleCount) 张属于这个标签的照片；此模型不要求拒绝样本。"
+        }
+        return "这个标签当前不支持使用此模型生成建议。"
+    }
+
+    var usesBundledStandardScenePackage: Bool { standardModelSuggestions?.client is AppSceneSuggestionClient }
+    var supportsLegacyPersonalPreview: Bool { localModelSuggestions != nil }
+
     var supportsStandardLibrarySuggestions: Bool {
-        localModelSuggestions != nil
+        standardModelSuggestions != nil
     }
 
     var isGeneratingPersonalLibrarySuggestions: Bool {
@@ -5212,8 +5425,19 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    var showsFirstUseGuide: Bool {
-        phase == .empty && sources.isEmpty && items.isEmpty && tags.isEmpty
+    /// Source setup is for an initialized catalog with no sources, not a no-result query.
+    var canSetUpFirstMediaSource: Bool {
+        (phase == .empty || phase == .content || phase == .failed(.connectionFailed))
+            && sources.isEmpty && items.isEmpty
+    }
+
+    var showsSourceOnboardingPresetTags: Bool {
+        canSetUpFirstMediaSource && tags.isEmpty
+    }
+
+    var showsSourceOnboardingInGrid: Bool {
+        canSetUpFirstMediaSource && reviewMode == nil && !isBrowsingFavorites
+            && selectedFolderScope == nil && !hasNarrowedLibrarySlimmingUniverse
     }
 
     var canUndoTagMutation: Bool {
@@ -5234,7 +5458,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             return nil
         }
         if case .tagQueue = reviewMode {
-            guard let index = reviewQueueItems.firstIndex(where: {
+            guard let index = displayedReviewQueueItems.firstIndex(where: {
                 if let selectedReviewItemID {
                     return $0.id == selectedReviewItemID
                 }
@@ -5243,11 +5467,11 @@ final class LibraryWorkspaceModel: ObservableObject {
                 return nil
             }
             return LibrarySinglePhotoNavigationPresentation(
-                fileName: reviewQueueItems[index].fileName ?? "照片",
+                fileName: displayedReviewQueueItems[index].fileName ?? "照片",
                 position: index + 1,
-                loadedCount: reviewQueueItems.count,
+                loadedCount: displayedReviewQueueItems.count,
                 canMovePrevious: index > 0,
-                canMoveNext: index < reviewQueueItems.count - 1 || reviewNextCursor != nil
+                canMoveNext: index < displayedReviewQueueItems.count - 1 || reviewNextCursor != nil
             )
         }
         guard let index = items.firstIndex(where: { $0.assetID == assetID }) else {
@@ -5264,6 +5488,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     var hasAssetPropertyFilters: Bool {
         !selectedAvailabilities.isEmpty || !selectedMediaTypes.isEmpty
+            || videoDurationFilter != .any || videoOrientationFilter != .any
     }
 
     var selectedSourceIsPhotos: Bool {
@@ -5289,7 +5514,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             return "待审核建议"
         }
         if let worldMapGalleryScope {
-            return "\(worldMapGalleryScope.displayName) · 照片世界"
+            return "\(worldMapGalleryScope.displayName) · \(worldMapGalleryScope.selectionQuery.effectiveMediaScope.title)世界"
         }
         if selectedFolderScope != nil {
             return folderBreadcrumb.map(\.title).joined(separator: " › ")
@@ -5310,6 +5535,16 @@ final class LibraryWorkspaceModel: ObservableObject {
             return selectedMediaKind == .image ? "红心照片" : "红心视频"
         }
         return selectedMediaKind == .image ? "全部照片" : "全部视频"
+    }
+
+    private func phoneFolderTitle(sourceID: UUID, path: String) -> String {
+        for branch in sourceFolderBranches.values {
+            if case let .loaded(page, _) = branch,
+               let folder = page.folders.first(where: { $0.sourceID == sourceID && $0.relativePath == path }) {
+                return folder.name
+            }
+        }
+        return path == "collections" ? "集合" : "相簿"
     }
 
     var folderBreadcrumb: [LibraryFolderBreadcrumbItem] {
@@ -5334,7 +5569,7 @@ final class LibraryWorkspaceModel: ObservableObject {
                 LibraryFolderBreadcrumbItem(
                     sourceID: scope.sourceID,
                     relativePath: accumulated,
-                    title: String(component)
+                    title: source.isPhoneImport ? phoneFolderTitle(sourceID: scope.sourceID, path: accumulated) : String(component)
                 )
             )
         }
@@ -5526,7 +5761,13 @@ final class LibraryWorkspaceModel: ObservableObject {
         let service = service
         let onCatalogChange: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.startCatalogReconcileRunnerIfNeeded()
+                guard let self else { return }
+                // A source may recover without any scan being queued. Publish
+                // its state independently of the reconcile runner.
+                if let refreshed = try? await Self.offMain({ try service.fetchSources() }) {
+                    self.publishSourceAccessChanges(refreshed)
+                }
+                self.startCatalogReconcileRunnerIfNeeded(presentsProgressImmediately: false)
             }
         }
         catalogSourceMonitoringTask = Task(priority: .utility) { [weak self] in
@@ -5736,8 +5977,8 @@ final class LibraryWorkspaceModel: ObservableObject {
             if Task.isCancelled { return }
             guard idlePrewarmIsCurrentGeneration(generation) else { return }
             let assetID = item.assetID
-            if cachedThumbnailData(for: assetID) == nil {
-                await warmGridThumbnailForIdlePrewarm(assetID: assetID, generation: generation)
+            if cachedThumbnailData(for: assetID, contentRevision: item.contentRevision) == nil {
+                await warmGridThumbnailForIdlePrewarm(item: item, generation: generation)
                 guard idlePrewarmIsCurrentGeneration(generation), !Task.isCancelled else { return }
             }
             await warmFeaturePrintForIdlePrewarm(assetID: assetID, generation: generation)
@@ -5790,15 +6031,19 @@ final class LibraryWorkspaceModel: ObservableObject {
         idleThumbnailPrewarmController?.currentPrewarmGeneration == generation
     }
 
-    private func warmGridThumbnailForIdlePrewarm(assetID: UUID, generation: Int) async {
-        guard cachedThumbnailData(for: assetID) == nil else { return }
+    private func warmGridThumbnailForIdlePrewarm(item: AssetGridItemProjection, generation: Int) async {
         guard idlePrewarmIsCurrentGeneration(generation) else { return }
         let service = service
         do {
             try Task.checkCancellation()
-            let data = try await service.loadThumbnail(assetID: assetID)
-            guard idlePrewarmIsCurrentGeneration(generation) else { return }
-            rememberThumbnailData(data, for: assetID)
+            let payload = try await service.loadThumbnailPayload(
+                assetID: item.assetID,
+                contentRevision: item.contentRevision
+            )
+            guard idlePrewarmIsCurrentGeneration(generation), !Task.isCancelled,
+                  payload.contentRevision == item.contentRevision
+            else { return }
+            rememberThumbnailData(payload.data, for: item.assetID, contentRevision: payload.contentRevision)
         } catch is CancellationError {
             return
         } catch {
@@ -6232,15 +6477,14 @@ final class LibraryWorkspaceModel: ObservableObject {
             guard sourceThumbnailPrewarmGeneration == generation, !Task.isCancelled else { return nil }
             do {
                 try Task.checkCancellation()
-                let data = switch kind {
+                switch kind {
                 case .square:
-                    try await service.loadThumbnail(assetID: assetID)
+                    let payload = try await service.loadThumbnailPayload(assetID: assetID, contentRevision: nil)
+                    guard sourceThumbnailPrewarmGeneration == generation, !Task.isCancelled else { return nil }
+                    rememberThumbnailData(payload.data, for: assetID, contentRevision: payload.contentRevision)
                 case .originalAspect:
-                    try await service.prewarmOriginalAspectThumbnail(assetID: assetID)
-                }
-                guard sourceThumbnailPrewarmGeneration == generation else { return nil }
-                if kind == .square {
-                    rememberThumbnailData(data, for: assetID)
+                    _ = try await service.prewarmOriginalAspectThumbnail(assetID: assetID)
+                    guard sourceThumbnailPrewarmGeneration == generation, !Task.isCancelled else { return nil }
                 }
                 warmed += 1
             } catch is CancellationError {
@@ -6607,7 +6851,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             case .folder:
                 source.state == .unavailable || source.state == .authorizationRequired
             case .photos:
-                source.state == .authorizationRequired || source.state == .disabled
+                source.state == .authorizationRequired
             }
         }.count
     }
@@ -6629,7 +6873,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             case .folder:
                 source.state == .unavailable || source.state == .authorizationRequired
             case .photos:
-                source.state == .authorizationRequired || source.state == .disabled
+                source.state == .authorizationRequired
             }
         }
         guard !targets.isEmpty else { return }
@@ -6734,6 +6978,10 @@ final class LibraryWorkspaceModel: ObservableObject {
             let service = service
             sources = try await Self.offMain { try service.fetchSources() }
             await loadFirstPage()
+            await refreshJobActivity()
+            if let source = sources.first(where: { $0.id == sourceID }) {
+                notice = .sourceDisabled(displayName: source.displayName)
+            }
         } catch {
             notice = .sourceActionFailed
         }
@@ -6769,9 +7017,11 @@ final class LibraryWorkspaceModel: ObservableObject {
             sourceSimilarityIndexStatus = nil
             assetPageRequestID = UUID()
             reviewPageRequestID = UUID()
-            thumbnailLoadEpoch &+= 1
+            thumbnailLoads.withLock {
+                $0.epoch &+= 1
+                $0.cache.removeAll()
+            }
             resetThumbnailRecoveryForContextChange()
-            thumbnailMemoryCache.removeAll()
             decodedThumbnailCache.removeAll()
             selectedAssetIDs = []
             selectedReviewItemID = nil
@@ -6816,6 +7066,31 @@ final class LibraryWorkspaceModel: ObservableObject {
                 : (remaining, suspended.kind)
         }
         idleThumbnailPrewarmController?.noteUserInteraction()
+    }
+
+    func interruptedImports(sourceID: UUID) async throws -> [InterruptedFolderImport] {
+        let service = service
+        return try await Self.offMain { try service.interruptedImports(sourceID: sourceID) }
+    }
+
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) async throws {
+        let service = service
+        try await Self.offMain { try service.cleanInterruptedImport(sourceID: sourceID, batchID: batchID) }
+    }
+
+    func importMedia(sourceID: UUID, inputs: [URL]) async throws -> String {
+        guard !isBusy else { throw FolderMediaImportError.changed }
+        isImportingMedia = true
+        defer { isImportingMedia = false }
+        let service = service
+        let result = try await Self.offMain { try service.importMedia(sourceID: sourceID, inputs: inputs) }
+        do {
+            try await Self.offMain { try service.enqueueReconcile(sourceIDs: [sourceID]) }
+            startCatalogReconcileRunnerIfNeeded()
+            return "已复制 \(result.count) 个媒体文件，正在更新来源索引。保存于 \(result.directory.lastPathComponent)。"
+        } catch {
+            return "已复制 \(result.count) 个媒体文件，索引刷新失败；请对原来源执行“立即重扫”，无需再次导入。保存于 \(result.directory.lastPathComponent)。"
+        }
     }
 
     func rescan() async {
@@ -7030,6 +7305,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     func selectSource(_ sourceID: UUID?) async {
         guard selectedSourceID != sourceID || selectedFolderScope != nil else { return }
         stopVideoHoverPlayback()
+        videoViewingSession.stop()
         selectedSourceID = sourceID
         selectedFolderScope = nil
         // Navigation only swaps the visible filter. Photos integrity / sync is
@@ -7040,12 +7316,13 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func beginBrowsingNavigation() -> UUID {
         stopVideoHoverPlayback()
+        videoViewingSession.stop()
         let requestID = UUID()
         browsingNavigationRequestID = requestID
         // Invalidate a page query started by the prior sidebar selection even
         // before the newest navigation task gets scheduled on the main actor.
         assetPageRequestID = UUID()
-        thumbnailLoadEpoch &+= 1
+        thumbnailLoads.withLock { $0.epoch &+= 1 }
         resetThumbnailRecoveryForContextChange()
         return requestID
     }
@@ -7139,7 +7416,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             let page = result.0
             guard assetPageRequestID == requestID else { return }
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             items.append(contentsOf: page.items)
             nextCursor = page.nextCursor
         } catch {
@@ -7154,37 +7431,49 @@ final class LibraryWorkspaceModel: ObservableObject {
         do {
             try await service.restoreDefaultSourceAuthorizations()
             let service = service
-            sources = try await Self.offMain { try service.fetchSources() }
+            publishSourceAccessChanges(try await Self.offMain { try service.fetchSources() })
         } catch {
             // Keep previous source list; user can still reauthorize manually.
         }
     }
 
-    func thumbnailData(assetID: UUID) async -> Data? {
-        if let cached = cachedThumbnailData(for: assetID) {
-            return cached
+    private func publishSourceAccessChanges(_ refreshed: [LibrarySourceSummary]) {
+        guard refreshed != sources else { return }
+        let inaccessibleIDs = Set(sources.filter { $0.state != .active }.map(\.id))
+        let restoredIDs = Set(refreshed.filter {
+            $0.state == .active && inaccessibleIDs.contains($0.id)
+        }.map(\.id))
+        sources = refreshed
+        if items.contains(where: { restoredIDs.contains($0.sourceID) }) {
+            // Retry visible placeholders through the existing thumbnail task
+            // identity; this does not enqueue a source scan or a prewarm job.
+            thumbnailRecoveryGeneration &+= 1
         }
-        if case let .loaded(data) = await loadThumbnailResult(assetID: assetID) {
-            rememberThumbnailData(data, for: assetID)
+    }
+
+    func thumbnailData(assetID: UUID, contentRevision: Int? = nil) async -> Data? {
+        if case let .loaded(data) = await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision) {
             return data
         }
         return nil
     }
 
-    func cachedThumbnailData(for assetID: UUID) -> Data? {
-        thumbnailMemoryCache.data(for: assetID)
+    func cachedThumbnailData(for assetID: UUID, contentRevision: Int? = nil) -> Data? {
+        thumbnailLoads.withLock { $0.cache.data(for: assetID, contentRevision: contentRevision) }
     }
 
     func thumbnailCacheVersion(for assetID: UUID) -> Int {
-        thumbnailMemoryCache.version(for: assetID)
+        thumbnailLoads.withLock { $0.cache.version(for: assetID) }
     }
 
     func cachedThumbnailImage(
         for assetID: UUID,
+        contentRevision: Int,
         aspectMode: LibraryThumbnailAspectMode
     ) -> NSImage? {
         decodedThumbnailCache.image(
             assetID: assetID,
+            contentRevision: contentRevision,
             cacheVersion: thumbnailCacheVersion(for: assetID),
             aspectMode: aspectMode,
             originalAspectGeneration: aspectMode == .original
@@ -7196,11 +7485,13 @@ final class LibraryWorkspaceModel: ObservableObject {
     func rememberThumbnailImage(
         _ image: NSImage,
         for assetID: UUID,
+        contentRevision: Int,
         aspectMode: LibraryThumbnailAspectMode
     ) {
         decodedThumbnailCache.store(
             image,
             assetID: assetID,
+            contentRevision: contentRevision,
             cacheVersion: thumbnailCacheVersion(for: assetID),
             aspectMode: aspectMode,
             originalAspectGeneration: aspectMode == .original
@@ -7209,59 +7500,84 @@ final class LibraryWorkspaceModel: ObservableObject {
         )
     }
 
-    func rememberThumbnailData(_ data: Data, for assetID: UUID) {
-        thumbnailMemoryCache.store(data, for: assetID)
+    func rememberThumbnailData(_ data: Data, for assetID: UUID, contentRevision: Int? = nil) {
+        thumbnailLoads.withLock { _ = $0.cache.store(data, for: assetID, contentRevision: contentRevision) }
     }
 
-    func loadThumbnailResult(assetID: UUID) async -> AssetThumbnailLoadResult {
-        await loadThumbnailResult(assetID: assetID, recordsSystemicFailure: true)
+    func loadThumbnailResult(assetID: UUID, contentRevision: Int? = nil) async -> AssetThumbnailLoadResult {
+        await loadThumbnailResult(assetID: assetID, contentRevision: contentRevision, recordsSystemicFailure: true)
     }
 
     private func loadThumbnailResult(
         assetID: UUID,
-        recordsSystemicFailure: Bool
+        contentRevision: Int? = nil,
+        recordsSystemicFailure: Bool,
+        aspectMode: LibraryThumbnailAspectMode = .square
     ) async -> AssetThumbnailLoadResult {
-        if let cached = cachedThumbnailData(for: assetID) {
+        if aspectMode == .square, let cached = cachedThumbnailData(for: assetID, contentRevision: contentRevision) {
             return .loaded(cached)
         }
-        let service = service
         let loadEpoch = thumbnailLoadEpoch
-        let loadGate = thumbnailLoadGate
         do {
-            let data = try await thumbnailLoadInFlight.run(
-                assetID: assetID,
-                epoch: loadEpoch
-            ) {
-                try await loadGate.withPermit {
-                    try Task.checkCancellation()
-                    return try await service.loadThumbnail(assetID: assetID)
+            let resolved: LibraryPreferredThumbnailPayload
+            if aspectMode == .original {
+                resolved = try await fetchPreferredThumbnail(
+                    assetID: assetID, contentRevision: contentRevision, epoch: loadEpoch
+                )
+            } else {
+                resolved = .square(try await thumbnailLoadInFlight.loadSquare(
+                    assetID: assetID, contentRevision: contentRevision, epoch: loadEpoch,
+                    service: service, scheduler: thumbnailLoadGate
+                ))
+            }
+            guard !Task.isCancelled, loadEpoch == thumbnailLoadEpoch else { return .cancelled }
+
+            let payload: LibraryImagePayload
+            let isSquare: Bool
+            switch resolved {
+            case let .original(value):
+                payload = value
+                isSquare = false
+            case let .square(value):
+                payload = value
+                isSquare = true
+            case let .cachedSquare(value):
+                if thumbnailLoads.withLock({
+                    $0.cache.containsNewerRevision(assetID: assetID, than: value.contentRevision)
+                }) { return .cancelled }
+                return .loaded(value.data)
+            }
+            guard contentRevision == nil || payload.contentRevision == contentRevision else { return .cancelled }
+            let isCurrent = thumbnailLoads.withLock { state in
+                guard !state.cache.containsNewerRevision(assetID: assetID, than: payload.contentRevision)
+                else { return false }
+                if isSquare {
+                    state.cache.store(payload.data, for: assetID, contentRevision: payload.contentRevision)
                 }
+                return true
             }
-            guard loadEpoch == thumbnailLoadEpoch else {
-                return .cancelled
-            }
-            rememberThumbnailData(data, for: assetID)
-            if recordsSystemicFailure {
-                noteThumbnailLoadSucceeded(assetID: assetID)
-            }
-            return .loaded(data)
+            guard isCurrent else { return .cancelled }
+            if isSquare, recordsSystemicFailure { noteThumbnailLoadSucceeded(assetID: assetID) }
+            return .loaded(payload.data)
+        } catch where Task.isCancelled || thumbnailLoads.withLock({
+            $0.epoch != loadEpoch || $0.cache.containsNewerRevision(assetID: assetID, than: contentRevision)
+        }) {
+            return .cancelled
         } catch is CancellationError {
+            return .cancelled
+        } catch DerivedImageError.derivedSourceChanged where contentRevision != nil {
             return .cancelled
         } catch PhotosLibraryError.cloudOnly {
             return .cloudOnly
         } catch PhotosLibraryError.authorizationDenied,
-                PhotosLibraryError.authorizationRestricted
-        {
-            return .unavailable
-        } catch DerivedImageError.derivedAssetNotFound,
+                PhotosLibraryError.authorizationRestricted,
+                DerivedImageError.derivedAssetNotFound,
                 DerivedImageError.derivedAssetIneligible,
                 DerivedImageError.derivedAuthorizationRequired
         {
             return .unavailable
         } catch {
-            if recordsSystemicFailure {
-                noteThumbnailLoadFailed(assetID: assetID)
-            }
+            if recordsSystemicFailure { noteThumbnailLoadFailed(assetID: assetID) }
             return .failed
         }
     }
@@ -7361,27 +7677,47 @@ final class LibraryWorkspaceModel: ObservableObject {
         isRecoveringThumbnails = false
     }
 
-    private func loadOriginalAspectThumbnailResult(assetID: UUID) async -> AssetThumbnailLoadResult {
+    // A miss in the auxiliary cache can continue on the same background path.
+    // The square request still shares the normal cache, coalescing and permit.
+    private nonisolated func fetchPreferredThumbnail(
+        assetID: UUID,
+        contentRevision: Int?,
+        epoch: Int
+    ) async throws -> LibraryPreferredThumbnailPayload {
         let service = service
-        let loadEpoch = thumbnailLoadEpoch
         do {
-            let data = try await thumbnailLoadGate.withPermit { () -> Data? in
+            if let payload = try await thumbnailLoadGate.withPermit({
                 try Task.checkCancellation()
-                return try await service.loadOriginalAspectThumbnailIfCached(assetID: assetID)
+                return try await service.loadOriginalAspectThumbnailPayloadIfCached(
+                    assetID: assetID,
+                    contentRevision: contentRevision
+                )
+            }) {
+                return .original(payload)
             }
-            guard loadEpoch == thumbnailLoadEpoch else {
-                return .cancelled
-            }
-            if let data {
-                return .loaded(data)
-            }
+        } catch where Task.isCancelled || thumbnailLoads.withLock({
+            $0.epoch != epoch || $0.cache.containsNewerRevision(assetID: assetID, than: contentRevision)
+        }) {
+            throw CancellationError()
         } catch is CancellationError {
-            return .cancelled
+            throw CancellationError()
+        } catch DerivedImageError.derivedSourceChanged where contentRevision != nil {
+            throw CancellationError()
         } catch {
-            // The original-aspect cache is auxiliary. Any miss or read failure
-            // keeps the primary square thumbnail available.
+            // The auxiliary cache must not mask a usable square thumbnail.
         }
-        return await loadThumbnailResult(assetID: assetID)
+        try Task.checkCancellation()
+        let cached = try thumbnailLoads.withLock { state in
+            guard state.epoch == epoch,
+                  contentRevision == nil || !state.cache.containsNewerRevision(assetID: assetID, than: contentRevision)
+            else { throw CancellationError() }
+            return state.cache.payload(for: assetID, contentRevision: contentRevision)
+        }
+        if let cached { return .cachedSquare(cached) }
+        return .square(try await thumbnailLoadInFlight.loadSquare(
+            assetID: assetID, contentRevision: contentRevision, epoch: epoch,
+            service: service, scheduler: thumbnailLoadGate
+        ))
     }
 
     /// Retries transient thumbnail failures while the requesting SwiftUI task remains active.
@@ -7399,11 +7735,12 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func loadThumbnailResultWithRetry(
         assetID: UUID,
+        contentRevision: Int? = nil,
         aspectMode: LibraryThumbnailAspectMode,
         maxAttempts: Int = 8
     ) async -> AssetThumbnailLoadResult {
         if aspectMode == .square,
-           let cached = cachedThumbnailData(for: assetID)
+           let cached = cachedThumbnailData(for: assetID, contentRevision: contentRevision)
         {
             return .loaded(cached)
         }
@@ -7413,12 +7750,10 @@ final class LibraryWorkspaceModel: ObservableObject {
             if Task.isCancelled {
                 return .cancelled
             }
-            let result: AssetThumbnailLoadResult = switch aspectMode {
-            case .square:
-                await loadThumbnailResult(assetID: assetID)
-            case .original:
-                await loadOriginalAspectThumbnailResult(assetID: assetID)
-            }
+            let result = await loadThumbnailResult(
+                assetID: assetID, contentRevision: contentRevision,
+                recordsSystemicFailure: true, aspectMode: aspectMode
+            )
             switch result {
             case .loaded, .cloudOnly, .unavailable, .cancelled:
                 return result
@@ -7484,25 +7819,24 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    func warmGridThumbnail(for assetID: UUID) async {
-        guard cachedThumbnailData(for: assetID) == nil else { return }
-        if case let .loaded(data) = await loadThumbnailResultWithRetry(assetID: assetID) {
-            rememberThumbnailData(data, for: assetID)
-        }
+    func warmGridThumbnail(for assetID: UUID, contentRevision: Int? = nil) async {
+        _ = await loadThumbnailResultWithRetry(assetID: assetID, contentRevision: contentRevision, aspectMode: .square)
     }
 
-    func previewData(assetID: UUID) async -> Data? {
+    func previewData(assetID: UUID, contentRevision: Int? = nil) async -> Data? {
         do {
-            let data = try await service.loadPreview(assetID: assetID)
+            let payload = try await service.loadPreviewPayload(assetID: assetID, contentRevision: contentRevision)
+            guard !Task.isCancelled, contentRevision == nil || contentRevision == payload.contentRevision
+            else { return nil }
             if primarySelectedAssetID == assetID,
                cloudPreviewState.assetID == assetID
             {
                 cloudPreviewState = .hidden
             }
             Task { [weak self] in
-                await self?.warmGridThumbnail(for: assetID)
+                await self?.warmGridThumbnail(for: assetID, contentRevision: payload.contentRevision)
             }
-            return data
+            return payload.data
         } catch PhotosLibraryError.cloudOnly {
             if primarySelectedAssetID == assetID {
                 cloudPreviewState = .available(assetID: assetID)
@@ -7574,7 +7908,17 @@ final class LibraryWorkspaceModel: ObservableObject {
         additive: Bool = false,
         extendRange: Bool = false
     ) async {
-        let orderedAssetIDs = displayedAssetIDsInGridOrder
+        await selectAsset(assetID, additive: additive, extendRange: extendRange, reviewItemID: nil, openViewer: false)
+    }
+
+    private func selectAsset(
+        _ assetID: UUID,
+        additive: Bool = false,
+        extendRange: Bool = false,
+        reviewItemID: ReviewQueueItemID?,
+        openViewer: Bool
+    ) async {
+        let orderedAssetIDs = extendRange ? displayedAssetIDsInGridOrder : []
         if extendRange,
            let anchorID = selectionAnchorID,
            let anchorIndex = orderedAssetIDs.firstIndex(of: anchorID),
@@ -7591,25 +7935,24 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             selectionAnchorID = assetID
         } else {
-            selectedAssetIDs = [assetID]
+            if selectedAssetIDs != [assetID] { selectedAssetIDs = [assetID] }
             selectionAnchorID = assetID
         }
         if reviewMode != nil {
             if selectedAssetIDs.count == 1, let selectedAssetID = selectedAssetIDs.first {
-                selectedReviewItemID = reviewQueueItems.first(where: {
+                selectedReviewItemID = reviewItemID ?? reviewQueueItems.first(where: {
                     $0.assetID == selectedAssetID
                 })?.id
             } else {
                 selectedReviewItemID = nil
             }
         }
-        if selectedAssetIDs.count != 1 {
-            isSinglePhotoPresented = false
-        }
+        let presentsViewer = openViewer || (isSinglePhotoPresented && selectedAssetIDs.count == 1)
+        if isSinglePhotoPresented != presentsViewer { isSinglePhotoPresented = presentsViewer }
         resetCloudPreviewIfSelectionChanged()
         resetLocalModelSuggestionsForSelection()
         let selectionRefreshed = await refreshInspector()
-        if selectionRefreshed, notice == .tagSelectionRefreshFailed {
+        if selectionRefreshed == .refreshed, notice == .tagSelectionRefreshFailed {
             notice = nil
         }
     }
@@ -7652,15 +7995,14 @@ final class LibraryWorkspaceModel: ObservableObject {
         guard shouldRefreshInspector else { return }
 
         let selectionRefreshed = await refreshInspector()
-        if selectionRefreshed, notice == .tagSelectionRefreshFailed {
+        if selectionRefreshed == .refreshed, notice == .tagSelectionRefreshFailed {
             notice = nil
         }
     }
 
     func selectReviewItem(_ itemID: ReviewQueueItemID) async {
         guard let item = reviewQueueItems.first(where: { $0.id == itemID }) else { return }
-        await selectAsset(item.assetID)
-        selectedReviewItemID = itemID
+        await selectAsset(item.assetID, reviewItemID: itemID, openViewer: false)
     }
 
     func selectAllVisibleAssets(additive: Bool = false) async {
@@ -7760,7 +8102,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func requestLocalModelSuggestions() async {
-        guard let runtime = localModelSuggestions,
+        guard let runtime = standardModelSuggestions,
               let assetID = primarySelectedAssetID
         else {
             return
@@ -7780,7 +8122,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             guard case let .available(capability) = availability else {
                 throw LocalModelSuggestionClientError.serviceUnavailable
             }
-            let package = try Self.approvedStandardPackage(for: capability)
+            let package = try StandardOntologyCatalog.approvedPackage(for: capability)
             let expectedTarget = capability.target
             let service = service
             _ = try await Self.offMain {
@@ -7962,7 +8304,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func generateStandardLibrarySuggestions() async {
         guard !isGeneratingStandardLibrarySuggestions else { return }
-        guard let runtime = localModelSuggestions else {
+        guard let runtime = standardModelSuggestions else {
             standardLibrarySuggestionState = .serviceUnavailable
             return
         }
@@ -7973,7 +8315,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             guard case let .available(capability) = availability else {
                 throw LocalModelSuggestionClientError.serviceUnavailable
             }
-            let package = try Self.approvedStandardPackage(for: capability)
+            let package = try StandardOntologyCatalog.approvedPackage(for: capability)
             let service = service
             _ = try await Self.offMain {
                 try service.installStandardOntologyPackage(package)
@@ -8012,6 +8354,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         guard !isGeneratingPersonalLibrarySuggestions,
               !isRebuildingPersonalModel
         else { return }
+        hasAppPersonalSampleSuggestionResult = false
         guard let runtime = localModelSuggestions else {
             personalLibrarySuggestionState = .serviceUnavailable
             return
@@ -8085,6 +8428,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             return
         }
 
+        hasAppPersonalSampleSuggestionResult = false
         isGeneratingAppPersonalSampleSuggestions = true
         appPersonalSampleSuggestionProgress = nil
         notice = nil
@@ -8160,7 +8504,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let checked = candidates.count
             let skipped = batch.skippedCount
             await refreshReviewState()
-            // App 路径不入 job 队列；refresh 会把状态清回 idle，完成后需再写回。
+            hasAppPersonalSampleSuggestionResult = true
             personalLibrarySuggestionState = .completed(
                 checked: checked,
                 suggested: inserted,
@@ -8233,6 +8577,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             return
         }
 
+        hasAppPersonalSampleSuggestionResult = false
         isGeneratingAppPersonalTagLibrarySuggestions = true
         appPersonalTagLibrarySuggestionProgress = nil
         notice = nil
@@ -8375,27 +8720,6 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    private static func approvedStandardPackage(
-        for capability: StandardModelSuggestionCapability
-    ) throws -> StandardOntologyPackageInput {
-        let package = StandardOntologyCatalog.bundledSceneFixture
-        guard capability.target.standardPackID == package.standardPackID,
-              capability.target.standardPackRevision == package.standardPackRevision,
-              capability.manifestSHA256 == package.manifestSHA256,
-              capability.ontologyID == package.ontologyID,
-              capability.ontologyRevision == package.ontologyRevision,
-              capability.provider == package.provider,
-              capability.modelID == package.modelID,
-              capability.modelRevision == package.modelRevision,
-              capability.preprocessingRevision == package.preprocessingRevision,
-              capability.mappingRevision == package.mappingRevision,
-              capability.policyRevision == package.policyRevision,
-              capability.weightsSHA256 == package.weightsSHA256
-        else {
-            throw LocalModelSuggestionClientError.identityMismatch
-        }
-        return package
-    }
 
     private static func personalPredictions(
         _ suggestions: [LocalModelSuggestion],
@@ -9061,6 +9385,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     func toggleSinglePhotoView() {
         guard primarySelectedAssetID != nil else { return }
         stopVideoHoverPlayback()
+        if isSinglePhotoPresented { videoViewingSession.stop() }
         isSinglePhotoPresented.toggle()
     }
 
@@ -9069,23 +9394,65 @@ final class LibraryWorkspaceModel: ObservableObject {
             || reviewQueueItems.contains(where: { $0.assetID == assetID })
         else { return }
         stopVideoHoverPlayback()
-        await selectAsset(assetID)
-        isSinglePhotoPresented = true
+        await selectAsset(assetID, reviewItemID: nil, openViewer: true)
     }
 
     func openSinglePhotoView(reviewItemID: ReviewQueueItemID) async {
         guard reviewQueueItems.contains(where: { $0.id == reviewItemID }) else { return }
         stopVideoHoverPlayback()
-        await selectReviewItem(reviewItemID)
-        isSinglePhotoPresented = true
+        await selectAsset(reviewItemID.assetID, reviewItemID: reviewItemID, openViewer: true)
     }
 
     func closeSinglePhotoView() {
+        videoViewingSession.stop()
         isSinglePhotoPresented = false
     }
 
+    /// Slimming members may not be in the current paged grid. Resolve their current
+    /// catalog identity instead of inventing a revision for playback-side actions.
+    func videoViewingIdentity(assetID: UUID) async throws -> LibraryVideoViewingSession.Identity {
+        let service = service
+        let detail = try await Self.offMain(priority: .userInitiated) {
+            try service.fetchInspectorDetail(assetID: assetID)
+        }
+        try Task.checkCancellation()
+        guard detail.assetID == assetID, detail.mediaKind == .video, detail.sourceState == .active else {
+            throw LibraryOriginalAssetOpenError.unavailable
+        }
+        return .init(assetID: assetID, revision: detail.contentRevision)
+    }
+
+    func prepareVideoForViewing(assetID: UUID) async throws -> LibraryVideoPlaybackResource {
+        stopVideoHoverPlayback()
+        return try await videoPlaybackProvider.prepareVideoPlayback(assetID: assetID)
+    }
+
+    func recordVideoTechnicalMetadataForViewing(
+        assetID: UUID, expectedRevision: Int, metadata: VideoTechnicalMetadata
+    ) async {
+        let service = service
+        let persisted = try? await Self.offMain {
+            try service.recordVideoTechnicalMetadata(
+                assetID: assetID, expectedRevision: expectedRevision, metadata: metadata
+            )
+        }
+        guard persisted == true, primarySelectedAssetID == assetID else { return }
+        _ = await refreshInspector()
+    }
+
+    func downloadCloudVideoForViewing(
+        assetID: UUID, expectedRevision: Int, grant: PhotosCloudDownloadGrant,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> LibraryVideoPlaybackResource {
+        stopVideoHoverPlayback()
+        return try await videoPlaybackProvider.downloadCloudVideoForPlayback(
+            assetID: assetID, expectedRevision: expectedRevision, grant: grant, onProgress: onProgress
+        )
+    }
+
     func beginVideoHover(assetID: UUID) {
-        guard let item = items.first(where: { $0.assetID == assetID }),
+        guard !isSinglePhotoPresented, librarySlimmingPreviewAssetID == nil,
+              let item = items.first(where: { $0.assetID == assetID }),
               item.mediaKind == .video,
               item.availability == .available
         else {
@@ -9142,12 +9509,15 @@ final class LibraryWorkspaceModel: ObservableObject {
         pendingVideoHoverAssetID = nil
         videoHoverTask?.cancel()
         videoHoverTask = nil
-        videoHoverPlayback?.stop()
-        videoHoverPlayback = nil
+        if let playback = videoHoverPlayback {
+            playback.stop()
+            videoHoverPlayback = nil
+        }
     }
 
     func moveSinglePhotoSelection(by offset: Int) async {
         guard isSinglePhotoPresented, offset != 0 else { return }
+        videoViewingSession.stop()
         if reviewMode != nil {
             await moveReviewPrimarySelection(
                 in: offset > 0 ? .right : .left,
@@ -9214,6 +9584,11 @@ final class LibraryWorkspaceModel: ObservableObject {
               let assetID = primarySelectedAssetID,
               !isOpeningOriginal
         else { return }
+        await openOriginalAssetInSystemPlayer(assetID: assetID)
+    }
+
+    func openOriginalAssetInSystemPlayer(assetID: UUID) async {
+        guard !isOpeningOriginal else { return }
         isOpeningOriginal = true
         defer { isOpeningOriginal = false }
         do {
@@ -9277,8 +9652,12 @@ final class LibraryWorkspaceModel: ObservableObject {
         do {
             notice = nil
             try await Self.offMain { try service.restoreTagMutation(undo.snapshot) }
-            restoreGridDecision(undo)
-            lastTagMutation = nil
+            if lastTagMutation?.snapshot == undo.snapshot {
+                restoreGridDecision(undo)
+                lastTagMutation = nil
+            } else {
+                await reloadLoadedAssetWindow()
+            }
             await enqueueAutomaticPersonalModelRebuildIfReady()
             if mutationAffectsCurrentFilter(tagID: undo.snapshot.tagID) {
                 await reloadLoadedAssetWindow()
@@ -9287,6 +9666,12 @@ final class LibraryWorkspaceModel: ObservableObject {
             if currentContextualTagFeed != nil {
                 await refreshContextualTagFeedInspector()
             }
+        } catch CatalogQueryError.tagUndoConflict {
+            if lastTagMutation?.snapshot == undo.snapshot { lastTagMutation = nil }
+            await reloadLoadedAssetWindow()
+            await refreshReviewState()
+            await refreshInspector()
+            notice = .tagUndoConflict
         } catch {
             notice = .tagMutationFailed
             return
@@ -9322,7 +9707,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 await reloadLoadedAssetWindow()
             }
             let selectionRefreshed = await refreshInspector()
-            if !selectionRefreshed {
+            guard selectionRefreshed != .superseded else { return }
+            if selectionRefreshed == .failed {
                 restoreCommittedNewTagPresentation(result, assetIDs: assetIDs)
                 notice = .tagSelectionRefreshFailed
             } else {
@@ -9637,11 +10023,16 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
+    func reloadPublishedPhoneLibrary() async {
+        await reload(runPendingJobs: false)
+        await refreshFolderNavigation()
+    }
+
     func refreshFolderNavigation() async {
         sourceFolderCacheRevision &+= 1
-        sourceFolderBranches = [:]
+        if !sourceFolderBranches.isEmpty { sourceFolderBranches = [:] }
         sourceFolderSearchRequestIDs = [:]
-        sourceFolderSearchStates = [:]
+        if !sourceFolderSearchStates.isEmpty { sourceFolderSearchStates = [:] }
         await reconcileSelectedFolderAfterRefresh()
     }
 
@@ -9681,7 +10072,8 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     private func startCatalogReconcileRunnerIfNeeded(
         allowInLibrarySlimming: Bool = false,
-        sourceIDs: Set<UUID>? = nil
+        sourceIDs: Set<UUID>? = nil,
+        presentsProgressImmediately: Bool = true
     ) {
         guard allowInLibrarySlimming || !isLibrarySlimmingWorkspaceActive else { return }
         catalogReconcileRunRequested = true
@@ -9690,13 +10082,18 @@ final class LibraryWorkspaceModel: ObservableObject {
         let hasPendingWork = (try? service.hasPendingCatalogReconcileJobs()) ?? true
         guard hasPendingWork else {
             catalogReconcileRunRequested = false
+            scheduleCatalogReconcileRetryIfNeeded()
             return
         }
+        catalogReconcileRetryTask?.cancel()
+        catalogReconcileRetryTask = nil
+        catalogReconcileRetryScheduleID = nil
         isCatalogScanning = true
+        if presentsProgressImmediately { isCatalogScanProgressVisible = true }
         catalogReconcileTask = Task { [weak self] in
             guard let self else { return }
             let progressMonitor = Task { [weak self] in
-                await self?.monitorCatalogReconcileProgress()
+                await self?.monitorCatalogReconcileProgress(presentsProgressImmediately: presentsProgressImmediately)
             }
             repeat {
                 self.catalogReconcileRunRequested = false
@@ -9707,12 +10104,13 @@ final class LibraryWorkspaceModel: ObservableObject {
                         try service.runPendingReconcileJobs(sourceIDs: sourceIDs)
                         try service.runPendingPhotosReconcileJobs(sourceIDs: sourceIDs)
                     }
-                    if let refreshed = try? await Self.offMain({ try service.fetchSources() }) {
+                    if let refreshed = try? await Self.offMain({ try service.fetchSources() }),
+                       self.sources != refreshed {
                         self.sources = refreshed
                     }
                     await self.refreshFolderNavigation()
                     await self.reloadLoadedAssetWindow()
-                    await self.refreshReviewState()
+                    await self.refreshReviewState(deferQueueReloadWhileLoading: true)
                     self.startPersonalizationRunnerIfNeeded()
                 } catch {
                     self.catalogReconcileRunRequested = false
@@ -9735,10 +10133,10 @@ final class LibraryWorkspaceModel: ObservableObject {
             } while self.catalogReconcileRunRequested
             progressMonitor.cancel()
             await progressMonitor.value
-            self.catalogReconcileProgress = nil
+            if self.catalogReconcileProgress != nil { self.catalogReconcileProgress = nil }
             self.catalogReconcileTask = nil
             if self.catalogReconcileRunRequested {
-                self.startCatalogReconcileRunnerIfNeeded()
+                self.startCatalogReconcileRunnerIfNeeded(presentsProgressImmediately: presentsProgressImmediately)
             } else {
                 if case .failed = self.phase {
                     // Preserve the visible scan failure instead of letting a
@@ -9747,15 +10145,72 @@ final class LibraryWorkspaceModel: ObservableObject {
                     await self.reloadLoadedAssetWindow()
                 }
                 self.isCatalogScanning = false
+                // Refresh command availability even when a quick scan never showed progress.
+                self.isCatalogScanProgressVisible = false
                 if self.reportsLibrarySlimmingCatalogRefreshCompletion {
                     self.librarySlimmingStatusMessage = "照片来源已刷新"
                     self.reportsLibrarySlimmingCatalogRefreshCompletion = false
                 }
+                self.scheduleCatalogReconcileRetryIfNeeded()
             }
         }
     }
 
-    private func monitorCatalogReconcileProgress() async {
+    private func scheduleCatalogReconcileRetryIfNeeded() {
+        let scheduleID = UUID()
+        catalogReconcileRetryTask?.cancel()
+        catalogReconcileRetryScheduleID = scheduleID
+        let service = service
+        let clock = clock
+        catalogReconcileRetryTask = Task { @MainActor [weak self] in
+            let retryAtMs: Int64?
+            do {
+                retryAtMs = try await Self.offMain(priority: .utility) {
+                    try service.nextCatalogReconcileRetryAtMs()
+                }
+            } catch {
+                guard let self, self.catalogReconcileRetryScheduleID == scheduleID else { return }
+                self.catalogReconcileRetryTask = nil
+                self.catalogReconcileRetryScheduleID = nil
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.catalogReconcileRetryScheduleID == scheduleID,
+                  let retryAtMs
+            else {
+                if let self, self.catalogReconcileRetryScheduleID == scheduleID {
+                    self.catalogReconcileRetryTask = nil
+                    self.catalogReconcileRetryScheduleID = nil
+                }
+                return
+            }
+
+            let delayMs = max(0, retryAtMs - clock.nowMs)
+            let maximumDelayMs = Int64(UInt64.max / 1_000_000)
+            let delayNanoseconds = UInt64(min(delayMs, maximumDelayMs)) * 1_000_000
+            if delayNanoseconds > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: delayNanoseconds)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled,
+                  self.catalogReconcileRetryScheduleID == scheduleID
+            else { return }
+            self.catalogReconcileRetryTask = nil
+            self.catalogReconcileRetryScheduleID = nil
+            self.startCatalogReconcileRunnerIfNeeded()
+        }
+    }
+
+    private func monitorCatalogReconcileProgress(presentsProgressImmediately: Bool) async {
+        if !presentsProgressImmediately {
+            // A routine watcher update can finish in a frame or two. Publishing
+            // progress immediately makes the workspace lay out before results are ready.
+            do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+        }
         let service = service
         // Soft refresh for Photos *and* folder scans: keep retrying until the
         // first batch appears, then only occasionally append newer indexed
@@ -9777,7 +10232,9 @@ final class LibraryWorkspaceModel: ObservableObject {
             if let progress = try? await Self.offMain({
                 try service.fetchCatalogReconcileProgress()
             }) {
-                catalogReconcileProgress = progress
+                guard !Task.isCancelled else { return }
+                if !isCatalogScanProgressVisible { isCatalogScanProgressVisible = true }
+                if catalogReconcileProgress != progress { catalogReconcileProgress = progress }
                 hadCatalogProgress = true
                 lastProgressSourceID = progress.sourceID
                 if isViewingCatalogProgressScope(progress), progress.completed > 0 {
@@ -9865,7 +10322,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             let page = result.0
             guard assetPageRequestID == requestID else { return }
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             let visibleItems = page.items.filter {
                 !hiddenRecycledAssetIDs.contains($0.assetID)
             }
@@ -9935,8 +10392,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         let knownFavoriteAssetIDs = Set(favoriteStates.keys)
         do {
             let result = try await Self.offMain {
-                let page = try Self.fetchAssetWindow(
-                    service: service,
+                let page = try service.fetchAssetWindow(
                     filter: filter,
                     sort: sort,
                     minimumItemCount: minimumItemCount
@@ -9951,7 +10407,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             }
             guard assetPageRequestID == requestID else { return }
             let page = result.0
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             let visibleItems = page.items.filter {
                 !hiddenRecycledAssetIDs.contains($0.assetID)
             }
@@ -9961,13 +10417,16 @@ final class LibraryWorkspaceModel: ObservableObject {
             items = visibleItems
             nextCursor = page.nextCursor
             let hadSelection = !selectedAssetIDs.isEmpty
-            let visibleIDs = Set(visibleItems.map(\.assetID))
-            selectedAssetIDs.formIntersection(visibleIDs)
+            if hadSelection {
+                let visibleIDs = Set(visibleItems.map(\.assetID))
+                let retainedSelection = selectedAssetIDs.intersection(visibleIDs)
+                if selectedAssetIDs != retainedSelection { selectedAssetIDs = retainedSelection }
+            }
             resetCloudPreviewIfSelectionChanged()
             if selectedAssetIDs.isEmpty {
-                isSinglePhotoPresented = false
-                inspectorDetail = nil
-                inspectorTags = []
+                if isSinglePhotoPresented { isSinglePhotoPresented = false }
+                if inspectorDetail != nil { inspectorDetail = nil }
+                if !inspectorTags.isEmpty { inspectorTags = [] }
                 if hadSelection {
                     notice = .selectionHiddenByFilter
                 }
@@ -9977,36 +10436,11 @@ final class LibraryWorkspaceModel: ObservableObject {
             {
                 _ = await refreshInspector()
             }
-            phase = .content
+            if phase != .content { phase = .content }
         } catch {
             guard assetPageRequestID == requestID else { return }
             phase = .failed(.catalogFailed)
         }
-    }
-
-    nonisolated private static func fetchAssetWindow(
-        service: any LibraryWorkspacePort,
-        filter: AssetPageFilter,
-        sort: AssetPageSort,
-        minimumItemCount: Int
-    ) throws -> AssetPageResult {
-        var collected: [AssetGridItemProjection] = []
-        var cursor: AssetPageCursor?
-        repeat {
-            let page = try service.fetchAssetPage(
-                filter: filter,
-                sort: sort,
-                cursor: cursor
-            )
-            collected.append(contentsOf: page.items)
-            let previousCursor = cursor
-            cursor = page.nextCursor
-            if page.items.isEmpty || cursor == previousCursor {
-                cursor = nil
-                break
-            }
-        } while cursor != nil && collected.count < minimumItemCount
-        return AssetPageResult(items: collected, nextCursor: cursor)
     }
 
     func applySearchText(_ text: String) async {
@@ -10050,7 +10484,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             // ⌘-click = intersection. Removing a tag does not change mode.
             tagMatchMode = matchMode
         }
-        await loadFirstPage()
+        await reloadAfterTagFilterChange()
     }
 
     func filterToSingleIncludedTag(_ tagID: UUID) async {
@@ -10058,7 +10492,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         selectedTagFilterIDs = [tagID]
         excludedTagFilterIDs = []
         tagPresence = .any
-        await loadFirstPage()
+        await reloadAfterTagFilterChange()
     }
 
     func clearTagFilters() async {
@@ -10066,7 +10500,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         selectedTagFilterDecisions = [:]
         selectedTagFilterIDs = []
         excludedTagFilterIDs = []
-        await loadFirstPage()
+        await reloadAfterTagFilterChange()
     }
 
     func toggleExcludedTagFilter(_ tagID: UUID) async {
@@ -10078,7 +10512,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             excludedTagFilterIDs.insert(tagID)
             tagPresence = .any
         }
-        await loadFirstPage()
+        await reloadAfterTagFilterChange()
     }
 
     func isTagFilterIncluded(_ tagID: UUID) -> Bool {
@@ -10091,7 +10525,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func setTagMatchMode(_ mode: TagMatchMode) async {
         tagMatchMode = mode
-        await loadFirstPage()
+        await reloadAfterTagFilterChange()
     }
 
     func setTagPresence(_ presence: TagPresenceFilter) async {
@@ -10147,13 +10581,37 @@ final class LibraryWorkspaceModel: ObservableObject {
         await loadFirstPage()
     }
 
+    func setVideoDurationFilter(_ filter: VideoDurationFilter) async {
+        guard selectedMediaKind == .video else { return }
+        videoDurationFilter = filter
+        await loadFirstPage()
+    }
+
+    func setVideoOrientationFilter(_ filter: VideoOrientationFilter) async {
+        guard selectedMediaKind == .video else { return }
+        videoOrientationFilter = filter
+        await loadFirstPage()
+    }
+
     func setMediaKind(_ mediaKind: MediaKind) async {
-        guard selectedMediaKind != mediaKind else { return }
+        guard selectedMediaKind != mediaKind || worldMapGalleryScope?.selectionQuery.effectiveMediaScope == .all else { return }
+        if let scope = worldMapGalleryScope {
+            let query = scope.selectionQuery
+            worldMapGalleryScope = WorldMapGalleryScope(
+                clusterID: scope.clusterID, displayName: scope.displayName, photoCount: scope.photoCount,
+                selectionQuery: WorldMapCatalogSelectionQuery(
+                    cellDegrees: query.cellDegrees, longitudeBucket: query.longitudeBucket,
+                    latitudeBucket: query.latitudeBucket, bounds: query.bounds,
+                    maximumAssets: query.maximumAssets, mediaScope: mediaKind == .video ? .videos : .photos))
+        }
         stopVideoHoverPlayback()
+        videoViewingSession.stop()
         assetPageRequestID = UUID()
         searchDebounceTask?.cancel()
         selectedMediaKind = mediaKind
         selectedMediaTypes = []
+        videoDurationFilter = .any
+        videoOrientationFilter = .any
         selectedAssetIDs = []
         selectionAnchorID = nil
         isSinglePhotoPresented = false
@@ -10179,6 +10637,8 @@ final class LibraryWorkspaceModel: ObservableObject {
         guard hasAssetPropertyFilters else { return }
         selectedAvailabilities = []
         selectedMediaTypes = []
+        videoDurationFilter = .any
+        videoOrientationFilter = .any
         await loadFirstPage()
     }
 
@@ -10203,7 +10663,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         if decision != nil {
             tagPresence = .any
         }
-        await loadFirstPage()
+        await reloadAfterTagFilterChange()
     }
 
     func showAcceptedTag(_ tagID: UUID) async {
@@ -10212,6 +10672,34 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func tagFilterDecision(for tagID: UUID) -> PersistableTagDecision? {
         selectedTagFilterDecisions[tagID]
+    }
+
+    private func reloadAfterTagFilterChange() async {
+        if case let .tagQueue(tagID, _) = reviewMode {
+            reviewPageRequestID = UUID()
+            reviewQueueItems = []
+            reviewNextCursor = nil
+            selectedReviewItemID = nil
+            selectedAssetIDs = []
+            isSinglePhotoPresented = false
+            await loadReviewQueueFirstPage(tagID: tagID)
+        } else if reviewMode == nil {
+            await loadFirstPage()
+        }
+    }
+
+    private var reviewQueueTagFilter: ReviewQueueTagFilter {
+        ReviewQueueTagFilter(
+            decisions: tags.compactMap { tag in
+                selectedTagFilterDecisions[tag.id].map {
+                    TagDecisionFilter(tagID: tag.id, decision: $0)
+                }
+            },
+            excludedTagIDs: excludedTagFilterIDs.sorted {
+                $0.uuidString < $1.uuidString
+            },
+            matchMode: tagMatchMode
+        )
     }
 
     private var currentFilter: AssetPageFilter {
@@ -10228,8 +10716,16 @@ final class LibraryWorkspaceModel: ObservableObject {
             excludedTagIDs: Array(excludedTagFilterIDs),
             tagMatchMode: tagMatchMode,
             availabilities: selectedAvailabilities,
-            mediaKinds: [selectedMediaKind],
+            mediaKinds: worldMapGalleryScope.map { scope in
+                switch scope.selectionQuery.effectiveMediaScope {
+                case .photos: [.image]
+                case .videos: [.video]
+                case .all: []
+                }
+            } ?? [selectedMediaKind],
             mediaTypes: selectedMediaTypes,
+            videoDuration: selectedMediaKind == .video ? videoDurationFilter : .any,
+            videoOrientation: selectedMediaKind == .video ? videoOrientationFilter : .any,
             tagPresence: tagPresence,
             favorite: isBrowsingFavorites ? .favorited : .any,
             searchText: searchText,
@@ -10242,7 +10738,7 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func favoriteState(for assetID: UUID) -> MediaFavoriteState {
-        favoriteStates[assetID] ?? .none(assetID: assetID)
+        optimisticFavorites[assetID]?.state ?? unverifiedFavoriteStates[assetID] ?? favoriteStates[assetID] ?? .none(assetID: assetID)
     }
 
     var favoritePendingSyncCount: Int {
@@ -10255,7 +10751,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     func ensureFavoriteStatesLoaded(assetIDs: [UUID]) async {
         let requestedIDs = Set(assetIDs)
-        let missingIDs = requestedIDs.filter { favoriteStates[$0] == nil }
+        let missingIDs = requestedIDs.filter { favoriteStates[$0] == nil || unverifiedFavoriteStates[$0] != nil }
         pendingFavoriteStateLoadAssetIDs.formUnion(
             missingIDs.subtracting(favoriteStateLoadInFlightAssetIDs)
         )
@@ -10279,7 +10775,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let queuedIDs = pendingFavoriteStateLoadAssetIDs
             pendingFavoriteStateLoadAssetIDs.removeAll()
             let batchIDs = queuedIDs.filter {
-                favoriteStates[$0] == nil
+                favoriteStates[$0] == nil || unverifiedFavoriteStates[$0] != nil
             }
             guard !batchIDs.isEmpty else { continue }
 
@@ -10289,7 +10785,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 let fetched = try await Self.offMain(priority: .utility) {
                     try service.fetchFavoriteStates(assetIDs: Array(batchIDs))
                 }
-                favoriteStates.merge(fetched) { _, newest in newest }
+                mergeFavoriteStates(fetched)
+                for id in fetched.keys { unverifiedFavoriteStates.removeValue(forKey: id) }
             } catch {
                 favoriteStatusMessage = "无法读取红心状态。"
             }
@@ -10299,21 +10796,29 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
     func toggleFavorite(assetID: UUID) async {
-        await ensureFavoriteStatesLoaded(assetIDs: [assetID])
-        let target = !favoriteState(for: assetID).isFavorite
-        await setFavorite(assetIDs: [assetID], isFavorite: target)
+        if favoriteStates[assetID] == nil || unverifiedFavoriteStates[assetID] != nil {
+            await ensureFavoriteStatesLoaded(assetIDs: [assetID])
+            guard favoriteStates[assetID] != nil, unverifiedFavoriteStates[assetID] == nil else {
+                favoriteStatusMessage = "无法确认当前红心状态，请再试一次。"
+                return
+            }
+        }
+        await writeFavorite(assetIDs: [assetID], isFavorite: !favoriteState(for: assetID).isFavorite)
     }
 
     func setFavorite(assetIDs: [UUID], isFavorite: Bool) async {
         let uniqueIDs = Array(Set(assetIDs))
         guard !uniqueIDs.isEmpty else { return }
         await ensureFavoriteStatesLoaded(assetIDs: uniqueIDs)
-        let previous = uniqueIDs.reduce(into: [UUID: MediaFavoriteState]()) {
-            $0[$1] = favoriteState(for: $1)
-        }
+        await writeFavorite(assetIDs: uniqueIDs, isFavorite: isFavorite)
+    }
+
+    private func writeFavorite(assetIDs uniqueIDs: [UUID], isFavorite: Bool) async {
+        let intent = UUID()
+        var targets: [UUID: MediaFavoriteState] = [:]
         for assetID in uniqueIDs {
             let old = favoriteState(for: assetID)
-            favoriteStates[assetID] = MediaFavoriteState(
+            let target = MediaFavoriteState(
                 assetID: assetID,
                 isFavorite: isFavorite,
                 photosObservedValue: old.photosObservedValue,
@@ -10323,20 +10828,43 @@ final class LibraryWorkspaceModel: ObservableObject {
                 photosObservedModifiedAtMs: old.photosObservedModifiedAtMs,
                 lastErrorCode: nil
             )
+            optimisticFavorites[assetID] = (intent, target)
+            targets[assetID] = target
         }
         if isBrowsingFavorites, !isFavorite {
             removeUnfavoritedItemsFromLoadedWindow(Set(uniqueIDs))
         }
 
-        let service = service
-        do {
-            let summary = try await Self.offMain {
+        let preceding = favoriteWriteTask
+        let write = Task {
+            await preceding?.value
+            let service = service
+            let summary = try? await Self.offMain {
                 try service.setFavorite(assetIDs: uniqueIDs, isFavorite: isFavorite)
             }
-            let refreshed = try await Self.offMain {
+            let refreshed = try? await Self.offMain {
                 try service.fetchFavoriteStates(assetIDs: uniqueIDs)
             }
-            favoriteStates.merge(refreshed) { _, newest in newest }
+            if let refreshed { mergeFavoriteStates(refreshed) }
+            for id in uniqueIDs {
+                if refreshed?[id] != nil {
+                    unverifiedFavoriteStates.removeValue(forKey: id)
+                } else if summary != nil {
+                    unverifiedFavoriteStates[id] = targets[id]
+                } else {
+                    unverifiedFavoriteStates[id] = unverifiedFavoriteStates[id] ?? favoriteStates[id] ?? .none(assetID: id)
+                }
+            }
+            guard finishFavoriteIntent(intent, assetIDs: uniqueIDs) else { return }
+            if summary == nil && isBrowsingFavorites && !isFavorite { await reloadLoadedAssetWindow() }
+            guard uniqueIDs.allSatisfy({ refreshed?[$0] != nil }) else {
+                favoriteStatusMessage = "暂时无法核对红心状态，下次操作时会重新读取。"
+                return
+            }
+            guard let summary else {
+                favoriteStatusMessage = "红心操作未全部完成，已重新读取当前状态。"
+                return
+            }
             let action = isFavorite ? "已加入红心" : "已取消红心"
             if summary.failedCount > 0 {
                 favoriteStatusMessage = "\(action) \(summary.changedCount) 项；\(summary.failedCount) 项 Photos 同步失败，可重试。"
@@ -10345,12 +10873,21 @@ final class LibraryWorkspaceModel: ObservableObject {
             } else {
                 favoriteStatusMessage = "\(action) \(summary.changedCount) 项。"
             }
-        } catch {
-            favoriteStates.merge(previous) { _, old in old }
-            if isBrowsingFavorites, !isFavorite {
-                await reloadLoadedAssetWindow()
-            }
-            favoriteStatusMessage = "红心操作失败，原状态已恢复。"
+        }
+        favoriteWriteTask = write
+        await write.value
+        if optimisticFavorites.isEmpty { favoriteWriteTask = nil }
+    }
+
+    private func finishFavoriteIntent(_ intent: UUID, assetIDs: [UUID]) -> Bool {
+        let current = assetIDs.filter { optimisticFavorites[$0]?.intent == intent }
+        for assetID in current { optimisticFavorites.removeValue(forKey: assetID) }
+        return !current.isEmpty
+    }
+
+    private func mergeFavoriteStates(_ states: [UUID: MediaFavoriteState]) {
+        favoriteStates.merge(states) { current, latest in
+            current.intentRevision > latest.intentRevision ? current : latest
         }
     }
 
@@ -10364,7 +10901,7 @@ final class LibraryWorkspaceModel: ObservableObject {
             let refreshed = try await Self.offMain {
                 try service.fetchFavoriteStates(assetIDs: visibleIDs)
             }
-            favoriteStates.merge(refreshed) { _, newest in newest }
+            mergeFavoriteStates(refreshed)
             favoriteStatusMessage = summary.failedCount == 0 && summary.pendingCount == 0
                 ? "Photos 红心同步已完成。"
                 : "仍有 \(summary.pendingCount) 项待同步、\(summary.failedCount) 项失败。"
@@ -10474,17 +11011,24 @@ final class LibraryWorkspaceModel: ObservableObject {
     }
 
 
+    private enum InspectorRefreshResult {
+        case refreshed, superseded, failed
+    }
+
     @discardableResult
-    private func refreshInspector() async -> Bool {
+    private func refreshInspector() async -> InspectorRefreshResult {
         resetCloudPreviewIfSelectionChanged()
-        let assetIDs = Array(selectedAssetIDs)
-        let selectionSnapshot = Set(assetIDs)
-        guard !assetIDs.isEmpty else {
-            inspectorDetail = nil
-            inspectorTags = []
-            assetPendingSuggestions = []
-            return true
+        let requestID = UUID()
+        inspectorRequestID = requestID
+        let selectionSnapshot = selectedAssetIDs
+        if inspectorSelection != selectionSnapshot {
+            inspectorSelection = selectionSnapshot
+            if inspectorDetail != nil { inspectorDetail = nil }
+            if !inspectorTags.isEmpty { inspectorTags = [] }
+            if !assetPendingSuggestions.isEmpty { assetPendingSuggestions = [] }
         }
+        let assetIDs = Array(selectionSnapshot)
+        guard !assetIDs.isEmpty else { return .refreshed }
 
         let service = service
         let reviewPort = review
@@ -10497,9 +11041,8 @@ final class LibraryWorkspaceModel: ObservableObject {
                 let pending = try await Self.offMain(priority: .high) {
                     try reviewPort.pendingSuggestionsForAsset(assetID: assetID)
                 }
-                guard selectedAssetIDs == selectionSnapshot else { return false }
-                inspectorDetail = detail
-                inspectorTags = detail.tags
+                guard inspectorRequestID == requestID, selectedAssetIDs == selectionSnapshot else { return .superseded }
+                let tagPresentation = detail.tags
                     .filter { $0.tagState == .active }
                     .map {
                         LibraryInspectorTagPresentation(
@@ -10508,12 +11051,14 @@ final class LibraryWorkspaceModel: ObservableObject {
                             decision: LibraryInspectorTagDecisionState($0.decision)
                         )
                     }
-                assetPendingSuggestions = pending
+                if inspectorDetail != detail { inspectorDetail = detail }
+                if inspectorTags != tagPresentation { inspectorTags = tagPresentation }
+                if assetPendingSuggestions != pending { assetPendingSuggestions = pending }
             } else {
                 let aggregates = try await Self.offMain {
                     try service.selectionAggregate(tagIDs: availableTags.map(\.id), assetIDs: assetIDs)
                 }
-                guard selectedAssetIDs == selectionSnapshot else { return false }
+                guard inspectorRequestID == requestID, selectedAssetIDs == selectionSnapshot else { return .superseded }
                 let aggregateByTagID = Dictionary(uniqueKeysWithValues: aggregates.map { ($0.tagID, $0) })
                 inspectorDetail = nil
                 assetPendingSuggestions = []
@@ -10536,13 +11081,13 @@ final class LibraryWorkspaceModel: ObservableObject {
                     )
                 }
             }
-            return true
+            return .refreshed
         } catch {
-            guard selectedAssetIDs == selectionSnapshot else { return false }
+            guard inspectorRequestID == requestID, selectedAssetIDs == selectionSnapshot else { return .superseded }
             inspectorDetail = nil
             inspectorTags = []
             assetPendingSuggestions = []
-            return false
+            return .failed
         }
     }
 
@@ -10602,14 +11147,14 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     private func resetLocalModelSuggestionsForSelection() {
         localModelSuggestionRequestID = nil
-        localModelSuggestionTrack = .standard
-        guard localModelSuggestions != nil,
-              let assetID = primarySelectedAssetID
-        else {
-            localModelSuggestionState = .hidden
-            return
+        if localModelSuggestionTrack != .standard { localModelSuggestionTrack = .standard }
+        let newState: LocalModelSuggestionPresentationState
+        if standardModelSuggestions != nil, let assetID = primarySelectedAssetID {
+            newState = .ready(assetID: assetID)
+        } else {
+            newState = .hidden
         }
-        localModelSuggestionState = .ready(assetID: assetID)
+        if localModelSuggestionState != newState { localModelSuggestionState = newState }
     }
 
     private func cancelCloudPreviewTask(resetToAvailable: Bool) {
@@ -10722,7 +11267,7 @@ extension LibraryWorkspaceModel: RemoteWorkspaceNoticePort, RemoteWorkspaceNotic
              .tagBatchMutationApplied, .photosAlreadyConnected,
              .photosSyncQueued, .photosFullRepairQueued,
              .assetAbsolutePathsCopied,
-             .sourceDeleted:
+             .sourceDisabled, .sourceDeleted:
             .success
         default:
             .warning
@@ -11068,7 +11613,7 @@ extension LibraryWorkspaceModel {
             let displayName = tagDisplayName(for: tagID)
             contextualTagFeedStatusMessage = switch action {
             case .accept:
-                "已为选中的 \(assetIDs.count) 张照片打上“\(displayName)”标签。"
+                "已为选中的 \(assetIDs.count) 项媒体打上“\(displayName)”标签。"
             case .reject:
                 "已把选中的 \(assetIDs.count) 张照片标为不属于“\(displayName)”。"
             case .clear:
@@ -11148,13 +11693,13 @@ extension LibraryWorkspaceModel {
                 affectedCount: plan.affectedCount
             )
             contextualTagFeedStatusMessage =
-                "已处理本组：\(plan.acceptedAssetIDs.count) 张属于“\(group.tagDisplayName)”，"
-                    + "\(plan.rejectedAssetIDs.count) 张不属于。"
+                "已处理本组：\(plan.acceptedAssetIDs.count) 项属于“\(group.tagDisplayName)”，"
+                    + "\(plan.rejectedAssetIDs.count) 项不属于。"
             await enqueueAutomaticPersonalModelRebuildIfReady()
             await refreshContextualTagFeed(generateRecentAnchors: false)
             await refreshReviewState(reloadActiveQueue: false)
         } catch ContextualTagFeedError.feedChanged {
-            contextualTagFeedStatusMessage = "这组照片已经变化，已为你刷新。"
+            contextualTagFeedStatusMessage = "这组媒体已经变化，已为你刷新。"
             await refreshContextualTagFeed(generateRecentAnchors: true)
         } catch {
             contextualTagFeedStatusMessage = "标签没有提交，请重试。"
@@ -11171,13 +11716,13 @@ extension LibraryWorkspaceModel {
             }
             lastContextualTagFeedMutation = nil
             contextualTagFeedStatusMessage =
-                "已撤销：恢复 \(undo.affectedCount) 张照片对“\(undo.tagDisplayName)”的原标签状态。"
+                "已撤销：恢复 \(undo.affectedCount) 项媒体对“\(undo.tagDisplayName)”的原标签状态。"
             await enqueueAutomaticPersonalModelRebuildIfReady()
             await refreshContextualTagFeed(generateRecentAnchors: false)
             await refreshReviewState(reloadActiveQueue: false)
         } catch ContextualTagFeedError.feedChanged {
             lastContextualTagFeedMutation = nil
-            contextualTagFeedStatusMessage = "无法撤销：相关照片或推流组已经发生变化。"
+            contextualTagFeedStatusMessage = "无法撤销：相关媒体或推流组已经发生变化。"
         } catch {
             contextualTagFeedStatusMessage = "撤销没有完成，请重试。"
         }
@@ -11195,10 +11740,10 @@ extension LibraryWorkspaceModel {
                     timestampMs: timestampMs
                 )
             }
-            contextualTagFeedStatusMessage = "已忽略这组；没有把任何照片写成负样本。"
+            contextualTagFeedStatusMessage = "已忽略这组；没有把任何媒体写成负样本。"
             await refreshContextualTagFeed(generateRecentAnchors: false)
         } catch ContextualTagFeedError.feedChanged {
-            contextualTagFeedStatusMessage = "这组照片已经变化，已为你刷新。"
+            contextualTagFeedStatusMessage = "这组媒体已经变化，已为你刷新。"
             await refreshContextualTagFeed(generateRecentAnchors: false)
         } catch {
             contextualTagFeedStatusMessage = "没有忽略这组，请重试。"
@@ -11253,7 +11798,10 @@ extension LibraryWorkspaceModel {
         await applyJobActivityAction(action, to: activity.id)
     }
 
-    func refreshReviewState(reloadActiveQueue: Bool = true) async {
+    func refreshReviewState(
+        reloadActiveQueue: Bool = true,
+        deferQueueReloadWhileLoading: Bool = false
+    ) async {
         let reviewPort = review
         let sourceFilter = resolvedReviewSourceFilter
         let mediaKind = selectedMediaKind
@@ -11264,6 +11812,7 @@ extension LibraryWorkspaceModel {
                     sourceIDs: sourceFilter
                 )
             }
+            if reviewOverviewError != nil { reviewOverviewError = nil }
             if pendingSuggestionTotal != snapshot.totalPendingSuggestionCount {
                 pendingSuggestionTotal = snapshot.totalPendingSuggestionCount
             }
@@ -11271,20 +11820,17 @@ extension LibraryWorkspaceModel {
                 suggestionOverviews = snapshot.tagOverviews
             }
             let personalJob = snapshot.personalLibrarySuggestionJob
-            if let personalJob {
-                if personalLibrarySuggestionJobID != personalJob.id {
-                    personalLibrarySuggestionJobID = personalJob.id
-                }
-                let presentation = Self.personalLibraryPresentation(for: personalJob)
+            if personalLibrarySuggestionJobID != personalJob?.id {
+                personalLibrarySuggestionJobID = personalJob?.id
+            }
+            // The immediate sample run owns its presentation until a persistent job takes over.
+            if !isGeneratingAppPersonalSampleSuggestions,
+               !hasAppPersonalSampleSuggestionResult || personalJob?.state.isTerminal == false
+            {
+                hasAppPersonalSampleSuggestionResult = false
+                let presentation = personalJob.map { Self.personalLibraryPresentation(for: $0) } ?? .idle
                 if personalLibrarySuggestionState != presentation {
                     personalLibrarySuggestionState = presentation
-                }
-            } else {
-                if personalLibrarySuggestionJobID != nil {
-                    personalLibrarySuggestionJobID = nil
-                }
-                if personalLibrarySuggestionState != .idle {
-                    personalLibrarySuggestionState = .idle
                 }
             }
             let standardJob = snapshot.standardLibrarySuggestionJob
@@ -11315,7 +11861,11 @@ extension LibraryWorkspaceModel {
             if reloadActiveQueue,
                case let .tagQueue(tagID, _) = reviewMode
             {
-                await loadReviewQueueFirstPage(tagID: tagID)
+                if deferQueueReloadWhileLoading, isLoadingReviewQueue {
+                    needsReviewQueueRefreshAfterRead = true
+                } else {
+                    await loadReviewQueueFirstPage(tagID: tagID)
+                }
             }
             if let assetID = primarySelectedAssetID, reviewMode == nil {
                 let pending = try await Self.offMain {
@@ -11328,12 +11878,7 @@ extension LibraryWorkspaceModel {
                 assetPendingSuggestions = []
             }
         } catch {
-            if !suggestionOverviews.isEmpty {
-                suggestionOverviews = []
-            }
-            if pendingSuggestionTotal != 0 {
-                pendingSuggestionTotal = 0
-            }
+            reviewOverviewError = "审核概览刷新失败，保留上次结果。"
         }
     }
 
@@ -11501,7 +12046,7 @@ extension LibraryWorkspaceModel {
             isBrowsingFavorites = false
             searchDebounceTask?.cancel()
             searchDebounceTask = nil
-            selectedMediaKind = .image
+            selectedMediaKind = scope.selectionQuery.effectiveMediaScope == .videos ? .video : .image
             selectedSourceID = nil
             selectedFolderScope = nil
             selectedTagFilterDecisions = [:]
@@ -11510,6 +12055,8 @@ extension LibraryWorkspaceModel {
             tagPresence = .any
             selectedAvailabilities = []
             selectedMediaTypes = []
+            videoDurationFilter = .any
+            videoOrientationFilter = .any
             searchText = ""
             worldMapGalleryScope = scope
         case .all:
@@ -11571,10 +12118,7 @@ extension LibraryWorkspaceModel {
     func fetchWorldMapSnapshot(
         query: WorldMapCatalogQuery
     ) async throws -> WorldMapCatalogSnapshot {
-        let service = service
-        return try await Self.offMain(priority: .utility) {
-            try service.fetchWorldMapSnapshot(query: query)
-        }
+        try await service.loadWorldMapSnapshot(query: query)
     }
 
     func fetchWorldMapSelection(
@@ -11591,14 +12135,14 @@ extension LibraryWorkspaceModel {
     {
         let service = service
         return try await Self.offMain(priority: .utility) {
-            try service.fetchWorldMapLocationBackfillSnapshots()
+            try service.fetchWorldMapLocationBackfillSnapshots(mediaScope: .all)
         }
     }
 
     func startWorldMapLocationBackfill(sourceID: UUID) async throws {
         let service = service
         try await Self.offMain(priority: .utility) {
-            try service.startWorldMapLocationBackfill(sourceID: sourceID)
+            try service.startWorldMapLocationBackfill(sourceID: sourceID, mediaScope: .all)
         }
         startCatalogReconcileRunnerIfNeeded(sourceIDs: [sourceID])
     }
@@ -11648,6 +12192,8 @@ extension LibraryWorkspaceModel {
     func enterReviewQueue(tagID: UUID, displayName: String) async {
         reviewPageRequestID = UUID()
         reviewQueueItems = []
+        reviewQueueError = nil
+        reviewFeedback = nil
         reviewNextCursor = nil
         selectedAssetIDs = []
         selectedReviewItemID = nil
@@ -11666,6 +12212,7 @@ extension LibraryWorkspaceModel {
 
     private func clearReviewModeState() {
         reviewPageRequestID = UUID()
+        needsReviewQueueRefreshAfterRead = false
         reviewMode = nil
         reviewQueueItems = []
         selectedReviewItemID = nil
@@ -11675,8 +12222,13 @@ extension LibraryWorkspaceModel {
     func loadReviewQueueFirstPage(tagID: UUID) async {
         let requestID = UUID()
         reviewPageRequestID = requestID
+        needsReviewQueueRefreshAfterRead = false
+        isLoadingReviewQueue = true
+        reviewQueueError = nil
+        defer { finishReviewQueueFirstPage(requestID: requestID) }
         let reviewPort = review
         let sourceFilter = resolvedReviewSourceFilter
+        let tagFilter = reviewQueueTagFilter
         let mediaKind = selectedMediaKind
         let service = service
         do {
@@ -11685,6 +12237,7 @@ extension LibraryWorkspaceModel {
                     mediaKind: mediaKind,
                     tagID: tagID,
                     sourceIDs: sourceFilter,
+                    tagFilter: tagFilter,
                     cursor: nil,
                     limit: 100
                 )
@@ -11695,7 +12248,7 @@ extension LibraryWorkspaceModel {
             }
             guard reviewPageRequestID == requestID else { return }
             let page = result.0
-            favoriteStates.merge(result.1) { _, newest in newest }
+            mergeFavoriteStates(result.1)
             let refreshedItems = page.items.filter {
                 !hiddenRecycledAssetIDs.contains($0.assetID)
             }
@@ -11705,6 +12258,7 @@ extension LibraryWorkspaceModel {
                 return
             }
             reviewQueueItems = refreshedItems
+            selectedAssetIDs.formIntersection(Set(refreshedItems.map(\.assetID)))
             if let selectedReviewItemID,
                !reviewQueueItems.contains(where: { $0.id == selectedReviewItemID })
             {
@@ -11724,22 +12278,37 @@ extension LibraryWorkspaceModel {
             reviewNextCursor = page.nextCursor
         } catch {
             guard reviewPageRequestID == requestID else { return }
-            reviewQueueItems = []
-            selectedReviewItemID = nil
-            reviewNextCursor = nil
+            reviewQueueError = "无法载入审核建议，请重试。"
+        }
+    }
+
+    private func finishReviewQueueFirstPage(requestID: UUID) {
+        guard reviewPageRequestID == requestID else { return }
+        isLoadingReviewQueue = false
+        guard needsReviewQueueRefreshAfterRead else { return }
+        needsReviewQueueRefreshAfterRead = false
+        Task { [weak self] in
+            guard let self, self.reviewPageRequestID == requestID,
+                  case let .tagQueue(tagID, _) = self.reviewMode
+            else { return }
+            await self.loadReviewQueueFirstPage(tagID: tagID)
         }
     }
 
     func loadMoreReviewQueueIfNeeded(currentAssetID: UUID, tagID: UUID) async {
-        guard currentAssetID == reviewQueueItems.last?.assetID,
-              let cursor = reviewNextCursor,
-              !isLoadingMoreReviewQueue
-        else { return }
+        guard currentAssetID == reviewQueueItems.last?.assetID else { return }
+        await loadNextReviewQueuePage(tagID: tagID)
+    }
+
+    func loadNextReviewQueuePage(tagID: UUID) async {
+        guard let cursor = reviewNextCursor, !isLoadingMoreReviewQueue else { return }
+        reviewQueueError = nil
         isLoadingMoreReviewQueue = true
         defer { isLoadingMoreReviewQueue = false }
         let requestID = reviewPageRequestID
         let reviewPort = review
         let sourceFilter = resolvedReviewSourceFilter
+        let tagFilter = reviewQueueTagFilter
         let mediaKind = selectedMediaKind
         let service = service
         do {
@@ -11748,6 +12317,7 @@ extension LibraryWorkspaceModel {
                     mediaKind: mediaKind,
                     tagID: tagID,
                     sourceIDs: sourceFilter,
+                    tagFilter: tagFilter,
                     cursor: cursor,
                     limit: 100
                 )
@@ -11758,14 +12328,29 @@ extension LibraryWorkspaceModel {
             }
             guard reviewPageRequestID == requestID else { return }
             let page = result.0
-            favoriteStates.merge(result.1) { _, newest in newest }
-            reviewQueueItems.append(
-                contentsOf: page.items.filter {
-                    !hiddenRecycledAssetIDs.contains($0.assetID)
-                }
-            )
+            mergeFavoriteStates(result.1)
+            let existing = Set(reviewQueueItems.map(\.id))
+            reviewQueueItems.append(contentsOf: page.items.filter {
+                !hiddenRecycledAssetIDs.contains($0.assetID) && !existing.contains($0.id)
+            })
             reviewNextCursor = page.nextCursor
-        } catch {}
+        } catch {
+            guard reviewPageRequestID == requestID else { return }
+            reviewQueueError = "后续建议载入失败，已载入内容仍可审核。"
+        }
+    }
+
+    var displayedReviewQueueItems: [ReviewQueueItemProjection] {
+        guard reviewGroupsPhotos else { return reviewQueueItems }
+        var seen = Set<UUID>()
+        return reviewQueueItems.filter { seen.insert($0.assetID).inserted }
+    }
+
+    func setReviewGroupsPhotos(_ grouped: Bool) {
+        reviewGroupsPhotos = grouped
+        if grouped, let assetID = primarySelectedAssetID {
+            selectedReviewItemID = displayedReviewQueueItems.first { $0.assetID == assetID }?.id
+        }
     }
 
     var activeReviewSources: [LibrarySourceSummary] {
@@ -11810,12 +12395,26 @@ extension LibraryWorkspaceModel {
         }
         selected.formIntersection(activeIDs)
         reviewFilterSourceIDs = selected == activeIDs ? nil : selected
-        await refreshReviewState()
+        await reloadReviewSourceScope()
     }
 
     func selectAllReviewSources() async {
         reviewFilterSourceIDs = nil
-        await refreshReviewState()
+        await reloadReviewSourceScope()
+    }
+
+    private func reloadReviewSourceScope() async {
+        let mode = reviewMode
+        reviewPageRequestID = UUID()
+        reviewQueueItems = []
+        reviewNextCursor = nil
+        selectedReviewItemID = nil
+        selectedAssetIDs = []
+        isSinglePhotoPresented = false
+        await refreshReviewState(reloadActiveQueue: false)
+        if reviewMode == mode, case let .tagQueue(tagID, _) = mode {
+            await loadReviewQueueFirstPage(tagID: tagID)
+        }
     }
 
     func toggleSuggestionEnqueueSource(_ sourceID: UUID) {
@@ -11834,7 +12433,7 @@ extension LibraryWorkspaceModel {
     ) async {
         guard case let .tagQueue(tagID, _) = reviewMode else { return }
         guard let currentItemID = selectedReviewItemID else {
-            guard let firstItemID = reviewQueueItems.first?.id else { return }
+            guard let firstItemID = displayedReviewQueueItems.first?.id else { return }
             await selectReviewItem(firstItemID)
             return
         }
@@ -11848,22 +12447,20 @@ extension LibraryWorkspaceModel {
         }
 
         if offset > 0,
-           let currentIndex = reviewQueueItems.firstIndex(where: { $0.id == currentItemID }),
-           currentIndex + offset >= reviewQueueItems.count,
-           let lastLoadedID = reviewQueueItems.last?.assetID
+           let currentIndex = displayedReviewQueueItems.firstIndex(where: { $0.id == currentItemID }),
+           currentIndex + offset >= displayedReviewQueueItems.count,
+           let lastLoadedID = displayedReviewQueueItems.last?.assetID
         {
-            await loadMoreReviewQueueIfNeeded(
-                currentAssetID: lastLoadedID,
-                tagID: tagID
-            )
+            _ = lastLoadedID
+            await loadNextReviewQueuePage(tagID: tagID)
         }
 
-        guard let currentIndex = reviewQueueItems.firstIndex(where: { $0.id == currentItemID }) else {
+        guard let currentIndex = displayedReviewQueueItems.firstIndex(where: { $0.id == currentItemID }) else {
             return
         }
-        let targetIndex = min(max(currentIndex + offset, 0), reviewQueueItems.count - 1)
+        let targetIndex = min(max(currentIndex + offset, 0), displayedReviewQueueItems.count - 1)
         guard targetIndex != currentIndex else { return }
-        await selectReviewItem(reviewQueueItems[targetIndex].id)
+        await selectReviewItem(displayedReviewQueueItems[targetIndex].id)
     }
 
     func moveReviewPrimarySelection(
@@ -11872,7 +12469,7 @@ extension LibraryWorkspaceModel {
     ) async {
         let distance = max(pageItemCount, 1)
         await moveReviewPrimarySelection(
-            in: direction == .down ? .right : .left,
+            in: direction == .down ? .down : .up,
             columnCount: distance
         )
     }
@@ -11931,7 +12528,8 @@ extension LibraryWorkspaceModel {
                         mediaKind: pending.mediaKind,
                         tagID: pending.tagID,
                         mode: pending.mode,
-                        sourceIDs: selectedSourceIDs
+                        sourceIDs: selectedSourceIDs,
+                        representation: pending.representation
                     )
                 }
                 featureSuggestionCompletionContexts[jobID] = FeatureSuggestionCompletionContext(
@@ -12079,32 +12677,46 @@ extension LibraryWorkspaceModel {
     }
 
     func applyReviewDecision(action: LibraryTagDecisionAction) async {
-        guard case let .tagQueue(tagID, displayName) = reviewMode else { return }
-        let assetIDs = Array(selectedAssetIDs)
+        guard case let .tagQueue(tagID, displayName) = reviewMode,
+              !isApplyingReviewDecision, !isLoadingReviewQueue else { return }
+        let selected = selectedAssetIDs.intersection(Set(reviewQueueItems.map(\.assetID)))
+        let assetIDs = Array(selected)
         guard !assetIDs.isEmpty else { return }
+        isApplyingReviewDecision = true
+        defer { isApplyingReviewDecision = false }
+        let queueBefore = reviewQueueItems
+        let displayedBefore = displayedReviewQueueItems
+        let selectedRow = selectedReviewItemID
+        let wasPreviewing = isSinglePhotoPresented
+        let mediaKind = selectedMediaKind
+        let sourceIDs = resolvedReviewSourceFilter
+        let requestID = reviewPageRequestID
         let workspace = service
         do {
             notice = nil
             let snapshot = try await Self.offMain {
                 try workspace.mutateTag(tagID: tagID, assetIDs: assetIDs, action: action)
             }
+            reviewRestoreAnchorID = nil
             lastReviewMutation = ReviewMutationUndoRecord(
-                snapshot: snapshot,
-                appliedDecision: action.decision,
-                tagDisplayName: displayName,
-                affectedCount: assetIDs.count
+                snapshot: snapshot, appliedDecision: action.decision,
+                tagDisplayName: displayName, affectedCount: assetIDs.count,
+                tagID: tagID, mediaKind: mediaKind, sourceIDs: sourceIDs,
+                queueBefore: queueBefore, selection: selected,
+                selectedRow: selectedRow, wasPreviewing: wasPreviewing
             )
+            guard reviewPageRequestID == requestID else { return }
             notice = .reviewMutationApplied(count: assetIDs.count, tagName: displayName)
-            let queueBefore = reviewQueueItems
-            let selected = selectedAssetIDs
-            let selectedRow = selectedReviewItemID
+            reviewFeedback = "已\(action == .accept ? "确认" : "标记不属于") \(assetIDs.count) 项“\(displayName)”媒体"
             reviewQueueItems.removeAll { selected.contains($0.assetID) }
+            if reviewQueueItems.isEmpty, reviewNextCursor != nil {
+                await loadNextReviewQueuePage(tagID: tagID)
+            }
+            guard reviewPageRequestID == requestID else { return }
             if let next = Self.nextReviewQueueSelection(
-                in: reviewQueueItems,
-                afterRemoving: selected,
-                from: queueBefore,
-                selectedRow: selectedRow
-            ) {
+                in: displayedReviewQueueItems, afterRemoving: selected,
+                from: displayedBefore, selectedRow: selectedRow
+            ) ?? displayedReviewQueueItems.first?.id {
                 selectedReviewItemID = next
                 selectedAssetIDs = [next.assetID]
             } else {
@@ -12116,24 +12728,31 @@ extension LibraryWorkspaceModel {
                 await generateContextualTagFeeds(tagID: tagID, anchorAssetIDs: assetIDs)
             }
             await enqueueAutomaticPersonalModelRebuildIfReady()
-            // The local removal is the authoritative visible transition for this session.
-            // Reloading page one here remounts/truncates a deeply paged LazyVGrid and jumps
-            // the user's viewport toward the top.
             await refreshReviewState(reloadActiveQueue: false)
             await refreshInspector()
         } catch {
             notice = .tagMutationFailed
+            reviewFeedback = "审核操作未完成，请重试。"
         }
     }
 
     func deferReviewSelection() async {
-        guard case .tagQueue = reviewMode, !reviewQueueItems.isEmpty else { return }
+        guard case let .tagQueue(tagID, _) = reviewMode,
+              !isApplyingReviewDecision, !reviewQueueItems.isEmpty else { return }
+        // Selection and pagination are independent of whether a grid cell has appeared.
+        let queue = displayedReviewQueueItems
+        let selectedIndex = selectedReviewItemID.flatMap { id in queue.firstIndex { $0.id == id } }
+            ?? queue.lastIndex { selectedAssetIDs.contains($0.assetID) }
+        while selectedIndex == displayedReviewQueueItems.count - 1, let previousCursor = reviewNextCursor {
+            await loadNextReviewQueuePage(tagID: tagID)
+            if reviewQueueError != nil || reviewNextCursor == previousCursor { return }
+        }
         if let next = Self.deferredReviewSelection(
-            in: reviewQueueItems,
-            selectedAssetIDs: selectedAssetIDs,
+            in: displayedReviewQueueItems, selectedAssetIDs: selectedAssetIDs,
             selectedRow: selectedReviewItemID
         ) {
             await selectReviewItem(next)
+            reviewFeedback = "已跳过，未记录标签决定。"
         }
     }
 
@@ -12196,19 +12815,65 @@ extension LibraryWorkspaceModel {
     }
 
     func undoLastReviewMutation() async {
-        guard let undo = lastReviewMutation else { return }
+        guard let undo = lastReviewMutation, !isApplyingReviewDecision else { return }
+        isApplyingReviewDecision = true
+        defer { isApplyingReviewDecision = false }
         let workspace = service
+        let reviewPort = review
+        let requestID = reviewPageRequestID
         do {
             notice = nil
             try await Self.offMain { try workspace.restoreTagMutation(undo.snapshot) }
             lastReviewMutation = nil
-            await enqueueAutomaticPersonalModelRebuildIfReady()
-            if case let .tagQueue(tagID, _) = reviewMode {
-                await loadReviewQueueFirstPage(tagID: tagID)
+            reviewFeedback = "已撤销 \(undo.affectedCount) 项“\(undo.tagDisplayName)”媒体的审核。"
+            if case let .tagQueue(tagID, _) = reviewMode,
+               tagID == undo.tagID, selectedMediaKind == undo.mediaKind,
+               resolvedReviewSourceFilter == undo.sourceIDs {
+                // Validate restored rows against the current revision without replacing the visible window.
+                let validRows = try await Self.offMain {
+                    var rows: [ReviewQueueItemProjection] = []
+                    var cursor: ReviewQueueCursor?
+                    repeat {
+                        let page = try reviewPort.fetchReviewQueue(
+                            mediaKind: undo.mediaKind, tagID: undo.tagID,
+                            sourceIDs: undo.sourceIDs, cursor: cursor, limit: 100
+                        )
+                        rows.append(contentsOf: page.items)
+                        cursor = page.nextCursor
+                    } while cursor != nil && rows.count < undo.queueBefore.count + 100
+                    return rows.filter { undo.selection.contains($0.assetID) }
+                }
+                guard reviewPageRequestID == requestID else { return }
+                var restored = validRows.reduce(into: [ReviewQueueItemID: ReviewQueueItemProjection]()) { $0[$1.id] = $1 }
+                for (index, oldRow) in undo.queueBefore.enumerated() {
+                    guard let row = restored.removeValue(forKey: oldRow.id),
+                          !hiddenRecycledAssetIDs.contains(row.assetID),
+                          !reviewQueueItems.contains(where: { $0.id == row.id }) else { continue }
+                    reviewQueueItems.insert(row, at: min(index, reviewQueueItems.count))
+                }
+                let restoredSelection = undo.selection.intersection(Set(displayedReviewQueueItems.map(\.assetID)))
+                selectedAssetIDs = restoredSelection
+                selectedReviewItemID = displayedReviewQueueItems.first { $0.id == undo.selectedRow }?.id
+                    ?? displayedReviewQueueItems.first { restoredSelection.contains($0.assetID) }?.id
+                reviewRestoreAnchorID = selectedReviewItemID
+                isSinglePhotoPresented = undo.wasPreviewing && selectedReviewItemID != nil
+                if restoredSelection.count < undo.selection.count {
+                    reviewFeedback = "已撤销人工决定；建议已更新，部分媒体可能不再出现。"
+                }
             }
+            await enqueueAutomaticPersonalModelRebuildIfReady()
+            await refreshReviewState(reloadActiveQueue: false)
+            await refreshInspector()
+        } catch CatalogQueryError.tagUndoConflict {
+            if lastReviewMutation?.snapshot == undo.snapshot { lastReviewMutation = nil }
             await refreshReviewState()
             await refreshInspector()
+            reviewFeedback = "相关决定已更改，没有撤销任何一项。"
+            notice = .tagUndoConflict
         } catch {
+            reviewFeedback = lastReviewMutation == nil
+                ? "人工决定已撤销，建议恢复读取失败，请刷新重试。"
+                : "撤销未完成，请重试。"
             notice = .tagMutationFailed
         }
     }
@@ -12249,7 +12914,7 @@ extension LibraryWorkspaceModel {
 #endif
 }
 
-private enum LibrarySidebarSelection: Hashable {
+enum LibrarySidebarSelection: Hashable {
     case galleryOverview
     case worldMap
     case worldMapGallery
@@ -12259,7 +12924,9 @@ private enum LibrarySidebarSelection: Hashable {
     case reviewSuggestions
     case contextualTagFeed
     case trainingWorkspace
+    case timeStory
     case librarySlimming
+    case phoneArchive
     case source(UUID)
     case folder(AssetFolderScope)
 }
@@ -12271,6 +12938,8 @@ private struct LibrarySourceFolderOutline: View {
     @Binding var selection: LibrarySidebarSelection?
     @Binding var expandedFolderScopes: Set<AssetFolderScope>
 
+    private var isPhoneImport: Bool { model.sources.first { $0.id == sourceID }?.isPhoneImport == true }
+
     @ViewBuilder
     var body: some View {
         switch model.sourceFolderChildren(
@@ -12281,7 +12950,7 @@ private struct LibrarySourceFolderOutline: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在载入子文件夹…")
+                Text(isPhoneImport ? "正在载入相簿…" : "正在载入子文件夹…")
                     .foregroundStyle(.secondary)
             }
             .task {
@@ -12291,7 +12960,7 @@ private struct LibrarySourceFolderOutline: View {
                 )
             }
         case .failed:
-            Button("重新载入子文件夹") {
+            Button(isPhoneImport ? "重新载入相簿" : "重新载入子文件夹") {
                 Task {
                     await model.loadSourceFolderChildren(
                         sourceID: sourceID,
@@ -12314,7 +12983,7 @@ private struct LibrarySourceFolderOutline: View {
                 }
             }
             if page.folders.isEmpty {
-                Text("没有已索引的子文件夹")
+                Text(isPhoneImport ? "没有子相簿或集合" : "没有已索引的子文件夹")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -12363,10 +13032,11 @@ private struct LibrarySourceFolderOutline: View {
     }
 
     private func folderLabel(_ folder: LibrarySourceFolder) -> some View {
-        Label(folder.name, systemImage: "folder")
+        Label(folder.name, systemImage: isPhoneImport ? "rectangle.stack" : "folder")
+            .accessibilityIdentifier("sourceFolder-\(folder.id)")
             .lineLimit(1)
             .contentShape(Rectangle())
-            .persistentHelp("只显示“\(folder.relativePath)”目录及其所有子目录中的媒体。")
+            .persistentHelp(isPhoneImport ? "查看“\(folder.name)”及其子相簿中的照片和视频。" : "只显示“\(folder.relativePath)”目录及其所有子目录中的媒体。")
     }
 
     private func expansionBinding(for scope: AssetFolderScope) -> Binding<Bool> {
@@ -12463,11 +13133,150 @@ private struct LibrarySourceFolderSearchControls: View {
     }
 }
 
-private enum LibraryWorkspaceSheet: String, Identifiable {
-    case commandPalette
-    case keyboardShortcuts
+/// Toggling the transient window does not invalidate the gallery behind it.
+@MainActor
+private final class LibraryCommandPresenter: NSObject, NSPopoverDelegate {
+    private let popover = NSPopover()
+    final class Anchor: NSView {
+        var makeContent: (() -> NSViewController)?
+    }
+    weak var anchor: Anchor?
+    var isPresented: Bool { popover.isShown }
 
-    var id: String { rawValue }
+    override init() {
+        super.init()
+        popover.animates = false
+        popover.behavior = .transient
+        popover.delegate = self
+    }
+
+    func toggle() {
+        if isPresented { close(); return }
+        guard let anchor, anchor.window != nil, let host = anchor.makeContent?() else { return }
+        popover.contentViewController = host
+        popover.contentSize = NSSize(width: 460, height: 500)
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    }
+
+    func close() { popover.close() }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
+    }
+}
+
+private struct LibraryCommandAnchor<Content: View>: NSViewRepresentable {
+    let presenter: LibraryCommandPresenter
+    @ViewBuilder let content: () -> Content
+
+    func makeNSView(context: Context) -> LibraryCommandPresenter.Anchor { .init() }
+    func updateNSView(_ anchor: LibraryCommandPresenter.Anchor, context: Context) {
+        presenter.anchor = anchor
+        anchor.makeContent = { [content] in
+            let host = NSHostingController(rootView: content())
+            host.sizingOptions = []
+            return host
+        }
+    }
+
+    func makeCoordinator() -> LibraryCommandPresenter { presenter }
+
+    static func dismantleNSView(_ anchor: LibraryCommandPresenter.Anchor, coordinator: LibraryCommandPresenter) {
+        anchor.makeContent = nil
+        if coordinator.anchor === anchor {
+            coordinator.close()
+            coordinator.anchor = nil
+        }
+    }
+}
+
+private struct LibraryCommandList: View {
+    @ObservedObject var model: LibraryWorkspaceModel
+    let layoutState: LibraryWorkspaceLayoutState
+    let execute: (LibraryWorkspaceCommand) -> Void
+    let dismiss: () -> Void
+    @State private var commandSearchText = ""
+    @FocusState private var commandSearchFieldFocused: Bool
+
+    var body: some View {
+        let commands = model.workspaceCommands(matching: commandSearchText, layout: layoutState)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("命令")
+                .font(.headline)
+            TextField("搜索命令", text: $commandSearchText)
+                .textFieldStyle(.roundedBorder)
+                .focused($commandSearchFieldFocused)
+                .onSubmit {
+                    if let command = commands.first(where: \.isEnabled) {
+                        execute(command.command)
+                    }
+                }
+
+            if commands.isEmpty {
+                ContentUnavailableView.search(text: commandSearchText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(commands) { item in
+                    Button {
+                        execute(item.command)
+                    } label: {
+                        Label(item.title, systemImage: item.systemImage)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!item.isEnabled)
+                    .help(item.title)
+                }
+                .listStyle(.inset)
+            }
+        }
+        .padding()
+        .frame(width: 460, height: 500)
+        .accessibilityIdentifier("libraryCommandPalette")
+        .background {
+            LibraryCommandShortcut { dismiss() }
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
+        .onAppear {
+            commandSearchFieldFocused = true
+        }
+        .onExitCommand {
+            dismiss()
+        }
+    }
+}
+
+private struct LibraryCommandShortcut: NSViewRepresentable {
+    let toggle: () -> Void
+
+    func makeNSView(context: Context) -> ShortcutView { ShortcutView() }
+    func updateNSView(_ view: ShortcutView, context: Context) { view.toggle = toggle }
+    static func dismantleNSView(_ view: ShortcutView, coordinator: ()) { view.stopMonitoring() }
+
+    final class ShortcutView: NSView {
+        var toggle: (() -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopMonitoring()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window, event.window === window, window.attachedSheet == nil,
+                      event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                      event.charactersIgnoringModifiers?.lowercased() == "k" else { return event }
+                if !event.isARepeat { toggle?() }
+                return nil
+            }
+        }
+
+        func stopMonitoring() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+    }
 }
 
 private struct LibraryMediaFormatFilterOption {
@@ -12702,13 +13511,17 @@ struct LibraryInspectorTagDecisionChip: View {
             LibraryRightClickCatcher(enabled: isEnabled, action: onClear)
         }
         .persistentHelp(helpTextOverride ?? helpText)
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { if isEnabled { onAccept() } }
+        .accessibilityAction(named: "取消标签") { if isEnabled { onClear() } }
         .accessibilityLabel(tag.displayName)
         .accessibilityValue(accessibilityValueOverride ?? accessibilityValue)
         .accessibilityHint(
             accessibilityHintOverride
                 ?? (isEnabled
                     ? "左键打上标签，右键取消标签"
-                    : "先选择照片再打标签")
+                    : "先选择媒体再打标签")
         )
     }
 
@@ -12716,7 +13529,7 @@ struct LibraryInspectorTagDecisionChip: View {
         switch decision {
         case .accepted: "已打上标签"
         case .rejected: "已明确不属于"
-        case .mixed: "所选照片状态不一致"
+        case .mixed: "所选媒体状态不一致"
         case .unknown: "未打上标签"
         }
     }
@@ -12724,13 +13537,13 @@ struct LibraryInspectorTagDecisionChip: View {
     private var helpText: String {
         let reorderSuffix = supportsReordering ? "；拖拽可调整顺序" : ""
         guard isEnabled else {
-            return "选择照片后，左键打上标签，右键取消\(reorderSuffix)"
+            return "选择媒体后，左键打上标签，右键取消\(reorderSuffix)"
         }
         switch decision {
         case .accepted:
             return "已打上“\(tag.displayName)”；左键保持打上，右键取消\(reorderSuffix)"
         case .mixed:
-            return "所选照片对该标签状态不一致；左键全部打上，右键全部取消\(reorderSuffix)"
+            return "所选媒体对该标签状态不一致；左键全部打上，右键全部取消\(reorderSuffix)"
         case .rejected, .unknown:
             return "左键打上“\(tag.displayName)”，右键取消\(reorderSuffix)"
         }
@@ -12881,6 +13694,7 @@ enum JobActivityPresentation {
         return switch (item.state, item.controlRequest) {
         case (.running, .pause): "正在暂停"
         case (.running, .cancel): "正在取消"
+        case (.pending, _) where item.lastErrorCode != nil: "等待重试"
         case (.pending, _): "等待中"
         case (.running, _): "运行中"
         case (.paused, _): "已暂停"
@@ -12892,6 +13706,17 @@ enum JobActivityPresentation {
     }
 
     static func progressText(for item: JobActivityItem) -> String {
+        if let lastErrorCode = item.lastErrorCode {
+            let attemptText = item.maxAttempts > 0
+                ? " · 已尝试 \(item.attempts) / \(item.maxAttempts) 次"
+                : ""
+            return failureDescription(for: lastErrorCode) + attemptText
+        }
+        if item.kind == .librarySlimmingAnalysis,
+           item.state != .completed, item.state != .cancelled,
+           let detail = item.progressDetail {
+            return detail
+        }
         if item.kind == .librarySlimmingPurge {
             if item.state == .pending {
                 return "首批项目到期后自动清理"
@@ -12902,6 +13727,25 @@ enum JobActivityPresentation {
             return "进度 \(item.progress.completed) / \(total)"
         }
         return "已处理 \(item.progress.completed)"
+    }
+
+    private static func failureDescription(for code: JobSafeErrorCode) -> String {
+        if code == .photosAuthorizationRequired {
+            return "上次同步未完成：需要 Apple Photos 访问权限"
+        }
+        if code == .photosSourceUnavailable {
+            return "上次同步未完成：系统照片图库当前不可用"
+        }
+        if code == .photosPersistenceFailure {
+            return "上次同步未完成：索引保存失败"
+        }
+        if code == .folderAuthorizationRequired {
+            return "上次扫描未完成：需要重新授权文件夹"
+        }
+        if code == .folderSourceUnavailable {
+            return "上次扫描未完成：文件夹当前不可用"
+        }
+        return "上次任务未完成"
     }
 }
 
@@ -12938,7 +13782,62 @@ private struct SourceDeletionBlockedAlertModifier: ViewModifier {
     }
 }
 
+private struct SourceLifecycleConfirmationModifier: ViewModifier {
+    @ObservedObject var model: LibraryWorkspaceModel
+    @Binding var sourcePendingDisable: LibrarySourceSummary?
+    @Binding var photosSourcePendingReactivation: LibrarySourceSummary?
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                sourcePendingDisable.map { "停用“\($0.displayName)”？" } ?? "停用来源？",
+                isPresented: Binding(
+                    get: { sourcePendingDisable != nil },
+                    set: { if !$0 { sourcePendingDisable = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: sourcePendingDisable
+            ) { source in
+                Button("停用来源", role: .destructive) {
+                    sourcePendingDisable = nil
+                    Task { await model.disableSource(source.id) }
+                }
+                .persistentHelp("停止这个来源的自动同步和后台任务；保留 ImageAll 中的索引、标签与缓存。")
+                Button("取消", role: .cancel) {
+                    sourcePendingDisable = nil
+                }
+                .persistentHelp("关闭确认窗口，不修改来源状态。")
+            } message: { _ in
+                Text("停用后不会再自动同步 Apple Photos，现有索引、人工标签和缓存仍会保留。以后只能通过明确的“重新启用”操作恢复；Apple Photos 中的原图不会被修改或删除。")
+            }
+            .confirmationDialog(
+                photosSourcePendingReactivation.map {
+                    "重新启用“\($0.displayName)”？"
+                } ?? "重新启用来源？",
+                isPresented: Binding(
+                    get: { photosSourcePendingReactivation != nil },
+                    set: { if !$0 { photosSourcePendingReactivation = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: photosSourcePendingReactivation
+            ) { source in
+                Button("重新启用并同步") {
+                    photosSourcePendingReactivation = nil
+                    Task { await model.reauthorizeSource(source.id) }
+                }
+                .persistentHelp("把这个 Apple Photos 来源恢复为活跃状态，并排入一次增量同步。")
+                Button("取消", role: .cancel) {
+                    photosSourcePendingReactivation = nil
+                }
+                .persistentHelp("保持来源停用，不启动任何同步任务。")
+            } message: { _ in
+                Text("这会恢复 Apple Photos 自动观察与后台同步。普通“连接 Apple Photos”和批量重新授权都不会执行这个操作。")
+            }
+    }
+}
+
 struct LibraryWorkspaceView: View {
+    @Environment(\.openSettings) private var openSettings
     @EnvironmentObject private var toolbarDisplayModeSettings: ToolbarDisplayModeSettingsModel
     private static let sourceDropRowHeight: CGFloat = 40
     private static let sourceReorderCoordinateSpace = "library-source-reorder"
@@ -12956,11 +13855,8 @@ struct LibraryWorkspaceView: View {
         LibraryMediaFormatFilterOption(title: "GIF", mediaTypes: [UTType.gif.identifier]),
         LibraryMediaFormatFilterOption(title: "SVG", mediaTypes: [ApprovedSourceMediaTypes.svgIdentifier]),
         LibraryMediaFormatFilterOption(
-            title: "PDF / AI",
-            mediaTypes: [
-                ApprovedSourceMediaTypes.pdfIdentifier,
-                ApprovedSourceMediaTypes.illustratorIdentifier,
-            ]
+            title: "AI",
+            mediaTypes: [ApprovedSourceMediaTypes.illustratorIdentifier]
         ),
         LibraryMediaFormatFilterOption(
             title: "RAW",
@@ -12973,17 +13869,38 @@ struct LibraryWorkspaceView: View {
     ]
 
     @ObservedObject var model: LibraryWorkspaceModel
-    @State private var selection: LibrarySidebarSelection? = .all
+    private let selectPhoneImportSettings: (() -> Void)?
+
+    init(
+        model: LibraryWorkspaceModel,
+        initialSelection: LibrarySidebarSelection? = nil,
+        selectPhoneImportSettings: (() -> Void)? = nil
+    ) {
+        self.model = model
+        self.selectPhoneImportSettings = selectPhoneImportSettings
+        if let initialSelection { _selection = State(initialValue: initialSelection) }
+    }
+    @State private var selection: LibrarySidebarSelection? = .galleryOverview
     @State private var worldMapNavigationState = WorldMapNavigationState.empty
     @State private var worldMapGalleryScope: WorldMapGalleryScope?
     @State private var searchText = ""
     @State private var newTagName = ""
+    @State private var sourcePendingDisable: LibrarySourceSummary?
     @State private var sourcePendingDeletion: LibrarySourceSummary?
     @State private var photosSourcePendingRebind: LibrarySourceSummary?
+    @State private var photosSourcePendingReactivation: LibrarySourceSummary?
     @State private var photosSourcePendingFullRepair: LibrarySourceSummary?
     @State private var tagPendingRename: TagListItem?
     @State private var renamedTagName = ""
     @State private var tagPendingArchive: TagListItem?
+    @State private var timeStoryTag: TagListItem?
+    @State private var showStorySubjectPicker = false
+    @State private var storyWorkspaces: [UUID: TimeStoryWorkspaceModel] = [:]
+    @State private var storyHomeProjects: [TimeStoryProjectSummary] = []
+    @State private var storyHomeTemplates = StoryStyleTemplate.builtins
+    @State private var storyHomeLoading = false
+    @State private var storyHomeError: String?
+    @State private var pendingStoryHomeTemplate: StoryStyleTemplate?
     @State private var tagGroupPendingRename: TagGroupListItem?
     @State private var renamedTagGroupName = ""
     @State private var tagGroupPendingDelete: TagGroupListItem?
@@ -12991,13 +13908,16 @@ struct LibraryWorkspaceView: View {
     @State private var newTagGroupName = ""
     @State private var tagDropTargetGroupID: UUID?
     @State private var showPhotosConnectionExplanation = false
+    @State private var phoneLibraryError: String?
     @State private var showPreviewCachePanel = false
     @State private var showPreviewCacheClearConfirmation = false
     @State private var showPhotosOriginalStorageClearConfirmation = false
     @State private var showJobActivityPanel = false
     @State private var showSelectedAssetDeleteConfirmation = false
-    @State private var activeSheet: LibraryWorkspaceSheet?
-    @State private var commandSearchText = ""
+    @State private var mediaImportSource: LibrarySourceSummary?
+    @State private var commandPresenter = LibraryCommandPresenter()
+    @State private var toolbarMenuOverflow = LibraryToolbarMenuOverflowContext()
+    @State private var showsKeyboardShortcuts = false
     @State private var gridColumnCount = 1
     @State private var gridPageItemCount = 1
     @State private var gridCellFrames = LibraryGridCellFrameStore()
@@ -13020,22 +13940,50 @@ struct LibraryWorkspaceView: View {
     @State private var tagInsertionOffset: Int?
     @State private var isMarqueeSelecting = false
     @State private var gridScrollTargetID: UUID?
-    @State private var layoutState = LibraryWorkspaceLayoutState()
+    @State private var layoutState: LibraryWorkspaceLayoutState = {
+        var state = LibraryWorkspaceLayoutState()
+        state.setInspectorPresented(false)
+        return state
+    }()
     @FocusState private var newTagFieldFocused: Bool
     @FocusState private var contentFocused: Bool
-    @FocusState private var commandSearchFieldFocused: Bool
 
     private var workspaceWithSourceControls: some View {
-        NavigationSplitView(columnVisibility: sidebarColumnVisibility) {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 300)
-        } detail: {
-            keyboardEnabledContent
-        }
-        .inspector(isPresented: inspectorVisibility) {
-            workspaceInspectorColumn
+        VStack(spacing: 0) {
+            NavigationSplitView(columnVisibility: sidebarColumnVisibility) {
+                sidebar
+                    .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 300)
+            } detail: {
+                workspaceDetail
+            }
+            .inspector(isPresented: inspectorVisibility) {
+                workspaceInspectorColumn
+            }
+
+            if let notice = model.notice {
+                noticeBar(notice)
+            }
         }
         .frame(minWidth: 640, minHeight: 560)
+        .background(alignment: .top) {
+            if showsBrowseToolbar {
+                LibraryToolbarMenuOverflowAnchor(overflow: toolbarMenuOverflow)
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            if showsBrowseToolbar {
+                LibraryCommandShortcut { commandPresenter.toggle() }
+                    .frame(width: 1, height: 1)
+                    .accessibilityHidden(true)
+                    .background {
+                        LibraryCommandAnchor(presenter: commandPresenter) {
+                            LibraryCommandList(model: model, layoutState: layoutState,
+                                               execute: execute, dismiss: { commandPresenter.close() })
+                        }
+                    }
+            }
+        }
         .background {
             GeometryReader { proxy in
                 Color.clear
@@ -13055,6 +14003,9 @@ struct LibraryWorkspaceView: View {
         ) { pending in
             SuggestionEnqueueConfirmationSheet(model: model, pending: pending)
         }
+        .sheet(item: $mediaImportSource) { source in
+            SourceMediaImportSheet(source: source, model: model)
+        }
         .sheet(isPresented: $showSelectedAssetDeleteConfirmation) {
             LibraryFastDeleteConfirmationSheet(
                 selectedCount: model.selectedAssetDeletionCandidateCount,
@@ -13072,24 +14023,20 @@ struct LibraryWorkspaceView: View {
         .toolbar {
             ToolbarItemGroup {
                 libraryToolbarLayoutItems
-                if selection != .galleryOverview,
-                   selection != .worldMap
-                {
-                    if selection == .librarySlimming || selection == .contextualTagFeed {
-                        libraryGridPresentationToolbarItems
-                    } else {
-                        libraryToolbarPersonalizationItems
-                        libraryToolbarBrowseAndActionItems
-                    }
+                if showsBrowseToolbar {
+                    libraryToolbarPersonalizationItems
+                    libraryToolbarBrowseAndActionItems
+                } else if selection == .librarySlimming || selection == .contextualTagFeed {
+                    libraryGridPresentationToolbarItems
                 }
             }
         }
         .toolbar(removing: .sidebarToggle)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let notice = model.notice {
-                noticeBar(notice)
-            }
-        }
+        .modifier(SourceLifecycleConfirmationModifier(
+            model: model,
+            sourcePendingDisable: $sourcePendingDisable,
+            photosSourcePendingReactivation: $photosSourcePendingReactivation
+        ))
         .confirmationDialog(
             sourcePendingDeletion.map { "从 ImageAll 删除“\($0.displayName)”？" } ?? "删除来源？",
             isPresented: Binding(
@@ -13214,41 +14161,78 @@ struct LibraryWorkspaceView: View {
         }
     }
 
-    @ViewBuilder
-    private var keyboardEnabledContent: some View {
-        if selection == .galleryOverview {
-            content
-                .navigationTitle("图库总览")
-        } else if selection == .worldMap {
-            content
-                .navigationTitle("照片世界")
-        } else if selection == .contextualTagFeed {
-            content
-                .navigationTitle("智能推流")
-        } else if selection == .trainingWorkspace {
-            content
-                .navigationTitle("训练工程")
-                .searchable(
-                    text: $searchText,
-                    placement: .toolbar,
-                    prompt: "搜索文件名、路径、标签或来源"
-                )
-                .onSubmit(of: .search) {
-                    Task { await model.submitSearchText(searchText) }
+    private var isPhoneSourceSelected: Bool {
+        if selection == .phoneArchive { return true }
+        return false
+    }
+
+    private var showsBrowseToolbar: Bool {
+        selection != .galleryOverview && selection != .worldMap && selection != .timeStory
+            && selection != .librarySlimming && selection != .contextualTagFeed && !isPhoneSourceSelected
+    }
+
+    // Build the selected destination's detail type independently of the other pages.
+    private var workspaceDetail: AnyView {
+        switch selection {
+        case .galleryOverview:
+            AnyView(GalleryOverviewView(
+                model: model,
+                sourceOnboarding: model.canSetUpFirstMediaSource ? sourceOnboarding : nil,
+                hasIndexedAssets: !model.items.isEmpty
+            )
+            .equatable()
+            .navigationTitle("图库总览"))
+        case .timeStory:
+            AnyView(storyWorkspaceContent.navigationTitle("时光故事"))
+        case .worldMap:
+            AnyView(WorldMapWorkspaceView(
+                model: model,
+                navigationState: $worldMapNavigationState,
+                onBrowseCluster: { scope in
+                    worldMapGalleryScope = scope
+                    searchText = ""
+                    selection = .worldMapGallery
                 }
-                .onChange(of: searchText) { _, newValue in
-                    model.scheduleSearchText(newValue)
+            ).navigationTitle("照片世界"))
+        case .contextualTagFeed:
+            AnyView(ContextualTagFeedView(
+                model: model,
+                onLater: { selection = .all },
+                onShowScopeInspector: {
+                    layoutState.setInspectorPresented(true)
                 }
-        } else if selection == .librarySlimming {
-            content
-                .navigationTitle("图库瘦身")
-        } else {
-            libraryKeyboardEnabledContent
+            ).navigationTitle("智能推流"))
+        case .trainingWorkspace:
+            AnyView(TrainingWorkspaceView(
+                model: model,
+                onReturnToLibrary: { selection = .all }
+            )
+            .navigationTitle("训练工程")
+            .searchable(
+                text: $searchText,
+                placement: .toolbar,
+                prompt: "搜索文件名、路径、标签或来源"
+            )
+            .onSubmit(of: .search) {
+                Task { await model.submitSearchText(searchText) }
+            }
+            .onChange(of: searchText) { _, newValue in
+                model.scheduleSearchText(newValue)
+            })
+        case .librarySlimming:
+            AnyView(LibrarySlimmingWorkspaceView(
+                model: model,
+                onReturnToLibrary: { selection = .all }
+            ).navigationTitle("图库瘦身"))
+        case .phoneArchive:
+            AnyView(PhoneArchiveGalleryView().navigationTitle("Mac 已入库归档"))
+        default:
+            AnyView(libraryKeyboardEnabledContent)
         }
     }
 
     private var libraryKeyboardEnabledContent: some View {
-        content
+        libraryContent
             .navigationTitle(model.browsingTitle)
             .searchable(
                 text: $searchText,
@@ -13266,7 +14250,11 @@ struct LibraryWorkspaceView: View {
             .focusEffectDisabled()
             .onKeyPress(.space) {
                 guard model.primarySelectedAssetID != nil else { return .ignored }
-                model.toggleSinglePhotoView()
+                if model.isSinglePhotoPresented, model.items.first(where: { $0.assetID == model.primarySelectedAssetID })?.mediaKind == .video {
+                    model.videoViewingSession.togglePlayback()
+                } else {
+                    model.toggleSinglePhotoView()
+                }
                 return .handled
             }
             .onKeyPress(.escape) {
@@ -13274,11 +14262,12 @@ struct LibraryWorkspaceView: View {
                 model.closeSinglePhotoView()
                 return .handled
             }
+            .onKeyPress(.delete, action: handleSelectedAssetDeleteKeyPress)
+            // macOS Backspace can arrive as DEL (U+007F), distinct from .delete (U+0008).
+            .onKeyPress(KeyEquivalent("\u{7F}"), action: handleSelectedAssetDeleteKeyPress)
+            .onKeyPress(.deleteForward, action: handleSelectedAssetDeleteKeyPress)
             .onDeleteCommand {
-                guard model.isSinglePhotoPresented,
-                      model.canDeleteSelectedAssetsImmediately
-                else { return }
-                showSelectedAssetDeleteConfirmation = true
+                _ = handleSelectedAssetDeleteKeyPress()
             }
             .reviewKeyboardShortcutHandling(
                 isEnabled: reviewKeyboardShortcutsEnabled,
@@ -13462,13 +14451,20 @@ struct LibraryWorkspaceView: View {
                 .persistentHelp("重新读取后台任务的最新进度和可用操作。")
             }
 
+            if model.usesAppPersonalSampleSuggestionsPath,
+               model.personalLibrarySuggestionState != .idle {
+                ReviewGenerationStatusView(model: model, showsHistory: true)
+            }
+
             if model.jobActivityItems.isEmpty {
-                ContentUnavailableView(
-                    "暂无活动",
-                    systemImage: "clock",
-                    description: Text("同步和个性化任务会显示在这里。")
-                )
-                .frame(height: 150)
+                if !model.usesAppPersonalSampleSuggestionsPath || model.personalLibrarySuggestionState == .idle {
+                    ContentUnavailableView(
+                        "暂无活动",
+                        systemImage: "clock",
+                        description: Text("同步和个性化任务会显示在这里。")
+                    )
+                    .frame(height: 150)
+                }
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -13554,6 +14550,24 @@ struct LibraryWorkspaceView: View {
             NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
         ) { _ in
             model.stopVideoHoverPlayback()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .phoneNativeLibraryChanged)) { _ in
+            phoneLibraryError = PhoneNativeLibraryProcess.lastError
+            Task { await model.reloadPublishedPhoneLibrary() }
+        }
+        .alert("手机来源暂未就绪", isPresented: Binding(
+            get: { phoneLibraryError != nil }, set: { if !$0 { phoneLibraryError = nil } }
+        )) {
+            Button("好", role: .cancel) { phoneLibraryError = nil }
+        } message: {
+            Text(phoneLibraryError ?? "")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .phoneNativeLibraryOpen)) { notification in
+            guard let sourceID = notification.object as? UUID else { return }
+            Task {
+                await model.reloadPublishedPhoneLibrary()
+                selection = .source(sourceID)
+            }
         }
         .onDisappear {
             model.stopVideoHoverPlayback()
@@ -13708,13 +14722,8 @@ struct LibraryWorkspaceView: View {
         } message: { _ in
             Text("标签会从侧栏和编辑器隐藏，但已保存的人工确认、拒绝和历史都会保留。")
         }
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
-            case .commandPalette:
-                commandPalette
-            case .keyboardShortcuts:
-                keyboardShortcuts
-            }
+        .sheet(isPresented: $showsKeyboardShortcuts) {
+            keyboardShortcuts
         }
         .task { await model.start() }
         .onChange(of: searchText) { _, _ in
@@ -13722,6 +14731,14 @@ struct LibraryWorkspaceView: View {
         }
         .onChange(of: selection) { _, newValue in
             model.noteUserInteractionForIdlePrewarm()
+            if newValue == .timeStory {
+                layoutState.setInspectorPresented(false)
+                return
+            }
+            if newValue == .phoneArchive {
+                layoutState.setInspectorPresented(false)
+                return
+            }
             let destination: LibraryBrowsingDestination = switch newValue {
             case .galleryOverview:
                 .galleryOverview
@@ -13729,7 +14746,7 @@ struct LibraryWorkspaceView: View {
                 .worldMap
             case .worldMapGallery:
                 worldMapGalleryScope.map(LibraryBrowsingDestination.worldMapGallery) ?? .all
-            case .all, .none:
+            case .all, .none, .timeStory:
                 .all
             case .favorites:
                 .favorites
@@ -13743,6 +14760,8 @@ struct LibraryWorkspaceView: View {
                 .trainingWorkspace
             case .librarySlimming:
                 .librarySlimming
+            case .phoneArchive:
+                .all // handled above by the dedicated Mac archive branch
             case let .source(sourceID):
                 .source(sourceID)
             case let .folder(scope):
@@ -13816,54 +14835,9 @@ struct LibraryWorkspaceView: View {
 
     private var inspectorVisibility: Binding<Bool> {
         Binding(
-            get: { layoutState.isInspectorPresented },
+            get: { selection != .timeStory && layoutState.isInspectorPresented },
             set: { layoutState.setInspectorPresented($0) }
         )
-    }
-
-    private var commandPalette: some View {
-        let commands = model.workspaceCommands(matching: commandSearchText, layout: layoutState)
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("命令")
-                .font(.headline)
-            TextField("搜索命令", text: $commandSearchText)
-                .textFieldStyle(.roundedBorder)
-                .focused($commandSearchFieldFocused)
-                .onSubmit {
-                    if let command = commands.first(where: \.isEnabled) {
-                        execute(command.command)
-                    }
-                }
-
-            if commands.isEmpty {
-                ContentUnavailableView.search(text: commandSearchText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(commands) { item in
-                    Button {
-                        execute(item.command)
-                    } label: {
-                        Label(item.title, systemImage: item.systemImage)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!item.isEnabled)
-                    .persistentHelp("执行“\(item.title)”命令。")
-                }
-                .listStyle(.inset)
-            }
-        }
-        .padding()
-        .frame(width: 460, height: 500)
-        .accessibilityIdentifier("libraryCommandPalette")
-        .onAppear {
-            commandSearchText = ""
-            commandSearchFieldFocused = true
-        }
-        .onExitCommand {
-            activeSheet = nil
-        }
     }
 
     private var keyboardShortcuts: some View {
@@ -13873,7 +14847,7 @@ struct LibraryWorkspaceView: View {
                     .font(.title2.bold())
                 Spacer()
                 Button("完成") {
-                    activeSheet = nil
+                    showsKeyboardShortcuts = false
                 }
                 .keyboardShortcut(.defaultAction)
                 .persistentHelp("关闭快捷键说明窗口。")
@@ -13882,14 +14856,15 @@ struct LibraryWorkspaceView: View {
             shortcutRow("全选当前照片", keys: "⌘A")
             shortcutRow("切换单图查看", keys: "Space")
             shortcutRow("返回照片网格", keys: "Esc")
+            shortcutRow("删除所选照片或视频（先确认）", keys: "Backspace / Delete")
             shortcutRow("移动照片选择", keys: "←  ↑  ↓  →")
             shortcutRow("按当前网格页幅翻页", keys: "Page Up / Page Down")
             Spacer()
         }
         .padding(24)
-        .frame(width: 420, height: 300)
+        .frame(width: 460, height: 330)
         .onExitCommand {
-            activeSheet = nil
+            showsKeyboardShortcuts = false
         }
     }
 
@@ -13904,12 +14879,12 @@ struct LibraryWorkspaceView: View {
     }
 
     private func execute(_ command: LibraryWorkspaceCommand) {
+        commandPresenter.close()
         if command == .showKeyboardShortcuts {
-            activeSheet = .keyboardShortcuts
+            showsKeyboardShortcuts = true
             return
         }
 
-        activeSheet = nil
         switch command {
         case .showAllPhotos:
             selection = .all
@@ -13995,6 +14970,20 @@ struct LibraryWorkspaceView: View {
         return .handled
     }
 
+    private func handleSelectedAssetDeleteKeyPress() -> KeyPress.Result {
+        // Text editing keeps Delete even when the gallery still has a selection.
+        let responder = NSApp.keyWindow?.firstResponder
+        guard !(responder is NSTextView),
+              !(responder is NSTextField),
+              !commandPresenter.isPresented,
+              !showsKeyboardShortcuts,
+              !showSelectedAssetDeleteConfirmation,
+              model.canDeleteSelectedAssetsImmediately
+        else { return .ignored }
+        showSelectedAssetDeleteConfirmation = true
+        return .handled
+    }
+
     private var gridPageKeyHandlingEnabled: Bool {
         !model.isSinglePhotoPresented
             && model.reviewMode == nil
@@ -14039,7 +15028,10 @@ struct LibraryWorkspaceView: View {
                     .tag(LibrarySidebarSelection.galleryOverview)
                 Label("照片世界", systemImage: "globe.asia.australia.fill")
                     .tag(LibrarySidebarSelection.worldMap)
-                Label("全部照片", systemImage: "photo.on.rectangle.angled")
+                Label("时光故事", systemImage: "film.stack")
+                    .tag(LibrarySidebarSelection.timeStory)
+                    .accessibilityIdentifier("timeStorySidebarEntry")
+                Label("全部\(model.selectedMediaKind.displayName)", systemImage: model.selectedMediaKind.systemImage)
                     .tag(LibrarySidebarSelection.all)
                 Label("红心收藏", systemImage: "heart.fill")
                     .foregroundStyle(selection == .favorites ? .red : .primary)
@@ -14148,6 +15140,7 @@ struct LibraryWorkspaceView: View {
                         tagGroupHeader(section, surface: .sidebar)
 
                         if !isCollapsed {
+                            let tagIDs = section.tags.map(\.id)
                             LibraryTagFlowLayout {
                                 ForEach(section.tags, id: \.id) { tag in
                                     tagRow(tag)
@@ -14180,7 +15173,7 @@ struct LibraryWorkspaceView: View {
                                             tagReorderGesture(
                                                 tagID: tag.id,
                                                 groupID: section.group.id,
-                                                tagIDs: section.tags.map(\.id),
+                                                tagIDs: tagIDs,
                                                 surface: .sidebar
                                             )
                                         )
@@ -14272,7 +15265,7 @@ struct LibraryWorkspaceView: View {
         Button("在图库中查看全部") {
             selection = .all
         }
-        .persistentHelp("切换到全部照片；不会改变任何来源。")
+        .persistentHelp("切换到全部\(model.selectedMediaKind.displayName)；不会改变任何来源。")
 
         Button("立即更新所有来源") {
             Task { await model.refreshAllSources() }
@@ -14816,6 +15809,12 @@ struct LibraryWorkspaceView: View {
             .accessibilityHint("左键切换包含筛选，右键切换非筛选。")
 
             Menu {
+                TimeStoryCreationButton(tag: tag) { selectedTag in
+                    openStoryWorkspace(selectedTag)
+                }
+
+                Divider()
+
                 Button("仅筛选此标签") {
                     Task { await model.filterToSingleIncludedTag(tag.id) }
                 }
@@ -14852,8 +15851,8 @@ struct LibraryWorkspaceView: View {
     private func sourceRow(_ source: LibrarySourceSummary) -> some View {
         HStack(spacing: 8) {
             Label(
-                source.displayName,
-                systemImage: source.kind == .photos ? "photo.on.rectangle" : sourceIcon(source.state)
+                source.isPhoneImport ? "\(source.displayName) · 已导入 Mac" : source.displayName,
+                systemImage: source.isPhoneImport ? "iphone.gen3" : (source.kind == .photos ? "photo.on.rectangle" : sourceIcon(source.state))
             )
                 .lineLimit(1)
             Spacer(minLength: 4)
@@ -14867,12 +15866,22 @@ struct LibraryWorkspaceView: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .persistentHelp(sourceHelpText(source.state) + "；拖拽可调整来源顺序")
+        .accessibilityIdentifier("librarySource-\(source.id.uuidString)")
+        .persistentHelp(source.isPhoneImport
+            ? "浏览已导入 Mac 的照片、视频和相簿，无需连接手机；原件只读。"
+            : sourceHelpText(source.state) + "；拖拽可调整来源顺序")
         .contextMenu {
+            if source.kind == .folder {
+                Button(source.isPhoneImport ? "从此 iPhone 继续导入…" : "添加媒体…") {
+                    mediaImportSource = source
+                }
+                .disabled(model.isBusy || source.state != .active)
+            }
             Button("在图库中查看") {
                 selection = .source(source.id)
             }
             .persistentHelp("切换图库，只显示“\(source.displayName)”来源中的照片。")
+            if !source.isPhoneImport {
             Button(source.kind == .photos ? "立即同步" : "立即重扫") {
                 selection = .source(source.id)
                 Task {
@@ -14890,6 +15899,8 @@ struct LibraryWorkspaceView: View {
                     ? "同步“\(source.displayName)”的最新 Apple Photos 变化。"
                     : "重新扫描“\(source.displayName)”并更新照片索引。"
             )
+
+            }
 
             Button("预热缩略图缓存") {
                 model.prewarmSourceThumbnails(sourceID: source.id)
@@ -14935,9 +15946,13 @@ struct LibraryWorkspaceView: View {
                 }
                 .disabled(model.isBusy)
                 .persistentHelp("保留旧图库历史，并把当前系统照片图库连接为新来源。")
-            } else {
+            } else if !source.isPhoneImport {
                 Button(source.kind == .photos && source.state == .disabled ? "重新启用…" : "重新授权…") {
-                    Task { await model.reauthorizeSource(source.id) }
+                    if source.kind == .photos && source.state == .disabled {
+                        photosSourcePendingReactivation = source
+                    } else {
+                        Task { await model.reauthorizeSource(source.id) }
+                    }
                 }
                 .disabled(
                     model.isBusy ||
@@ -14945,13 +15960,15 @@ struct LibraryWorkspaceView: View {
                     (source.kind == .photos && source.state != .authorizationRequired && source.state != .disabled)
                 )
                 .persistentHelp(
-                    source.kind == .photos
-                        ? "重新请求 Apple Photos 权限或重新启用这个来源。"
+                    source.kind == .photos && source.state == .disabled
+                        ? "打开确认窗口；只有确认后才会重新启用这个 Apple Photos 来源并恢复同步。"
+                        : source.kind == .photos
+                        ? "重新请求 Apple Photos 权限并恢复同步。"
                         : "重新选择文件夹，恢复这个来源的访问授权。"
                 )
             }
 
-            if source.kind == .folder && source.state == .active {
+            if source.kind == .folder && source.state == .active && !source.isPhoneImport {
                 Button("更新回收权限…") {
                     Task { await model.refreshFolderMutationAuthorization(source.id) }
                 }
@@ -14963,10 +15980,18 @@ struct LibraryWorkspaceView: View {
 
             Divider()
 
+            if source.kind == .photos && source.state == .active {
+                Button("停用来源…", role: .destructive) {
+                    sourcePendingDisable = source
+                }
+                .disabled(model.isBusy)
+                .persistentHelp("停止自动同步并保留 ImageAll 中的索引、标签与缓存；不会修改 Apple Photos 原图。")
+            }
+
             Button("删除来源…", role: .destructive) {
                 sourcePendingDeletion = source
             }
-            .disabled(model.isBusy)
+            .disabled(model.isBusy || source.isPhoneImport)
             .persistentHelp("从 ImageAll 删除来源及其照片记录、预览和原图缓存；不会修改或删除原照片。")
         }
     }
@@ -15051,45 +16076,102 @@ struct LibraryWorkspaceView: View {
         }
     }
 
-    @ViewBuilder
-    private var content: some View {
-        if selection == .galleryOverview {
-            GalleryOverviewView(model: model)
-        } else if selection == .worldMap {
-            WorldMapWorkspaceView(
-                model: model,
-                navigationState: $worldMapNavigationState,
-                onBrowseCluster: { scope in
-                    worldMapGalleryScope = scope
-                    searchText = ""
-                    selection = .worldMapGallery
-                }
-            )
-        } else if selection == .contextualTagFeed {
-            ContextualTagFeedView(
-                model: model,
-                onLater: { selection = .all },
-                onShowScopeInspector: {
-                    layoutState.setInspectorPresented(true)
-                }
-            )
-        } else if selection == .trainingWorkspace {
-            TrainingWorkspaceView(
-                model: model,
-                onReturnToLibrary: {
-                    selection = .all
-                }
-            )
-        } else if selection == .librarySlimming {
-            LibrarySlimmingWorkspaceView(
-                model: model,
-                onReturnToLibrary: {
-                    selection = .all
-                }
-            )
-        } else {
-            libraryContent
+    private func openStoryWorkspace(_ tag: TagListItem) {
+        if storyWorkspaces[tag.id] == nil {
+            storyWorkspaces[tag.id] = model.makeTimeStoryWorkspaceModel(for: tag)
         }
+        timeStoryTag = tag
+        selection = .timeStory
+    }
+
+    private var storyWorkspaceContent: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("时光故事", systemImage: "film.stack").font(.headline)
+                if timeStoryTag != nil {
+                    Button("返回首页", systemImage: "square.grid.2x2") { timeStoryTag = nil }
+                        .accessibilityIdentifier("timeStoryHomeButton")
+                }
+                Button { showStorySubjectPicker.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Text(timeStoryTag?.displayName ?? "选择故事主体")
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                }
+                .accessibilityIdentifier("timeStorySubjectPicker")
+                .popover(isPresented: $showStorySubjectPicker, arrowEdge: .bottom) {
+                    StorySubjectPicker(
+                        sections: model.tagGroupSections,
+                        selectedID: timeStoryTag?.id,
+                        isCollapsed: model.isTagGroupCollapsed,
+                        toggleCollapsed: model.toggleTagGroupCollapsed,
+                        onSelect: { tag in
+                            showStorySubjectPicker = false
+                            if pendingStoryHomeTemplate != nil, storyWorkspaces[tag.id]?.isInputLocked == true {
+                                storyHomeError = "这个主体仍有任务进行中，暂不能套用模板。请稍后重试。"
+                                return
+                            }
+                            openStoryWorkspace(tag)
+                            if let template = pendingStoryHomeTemplate {
+                                storyWorkspaces[tag.id]?.selectHomeStyle(template)
+                                pendingStoryHomeTemplate = nil
+                            }
+                        }
+                    )
+                }
+                Spacer()
+                Text("草稿在切换模块时保留 · 保存后可再次打开")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(12)
+            Divider()
+            if let tag = timeStoryTag, let story = storyWorkspaces[tag.id] {
+                TimeStoryWorkspaceView(model: story).id(tag.id)
+            } else {
+                TimeStoryHomeView(
+                    projects: storyHomeProjects, templates: storyHomeTemplates,
+                    drafts: storyWorkspaces.values.compactMap { $0.project },
+                    isLoading: storyHomeLoading, error: storyHomeError,
+                    pendingTemplate: pendingStoryHomeTemplate,
+                    onCreate: { pendingStoryHomeTemplate = nil; showStorySubjectPicker = true },
+                    onOpen: { saved in Task { await openStoryHomeProject(saved) } },
+                    onResume: { draft in
+                        timeStoryTag = TagListItem(id: draft.subjectTagID, displayName: draft.subjectTagDisplayName, state: .active)
+                    },
+                    onTemplate: { template in pendingStoryHomeTemplate = template; showStorySubjectPicker = true },
+                    onRefresh: { Task { await refreshStoryHome() } }
+                )
+                .task { await refreshStoryHome() }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func refreshStoryHome() async {
+        storyHomeLoading = true
+        defer { storyHomeLoading = false }
+        do {
+            (storyHomeProjects, storyHomeTemplates) = try await model.loadTimeStoryHome()
+            storyHomeError = nil
+        } catch { storyHomeError = error.localizedDescription }
+    }
+
+    private func openStoryHomeProject(_ saved: TimeStoryProjectSummary) async {
+        guard !storyHomeLoading else { return }
+        storyHomeLoading = true
+        defer { storyHomeLoading = false }
+        let tag = TagListItem(id: saved.subjectTagID, displayName: saved.subjectTagDisplayName, state: .active)
+        guard let workspace = storyWorkspaces[tag.id] ?? model.makeTimeStoryWorkspaceModel(for: tag) else {
+            storyHomeError = "故事工作区暂不可用。"; return
+        }
+        if workspace.project?.id != saved.id {
+            guard !workspace.isInputLocked else {
+                storyHomeError = "这个主体仍有任务进行中，请从当前草稿入口继续。"; return
+            }
+            await workspace.openSavedProject(saved.id)
+        }
+        guard workspace.project?.id == saved.id else { storyHomeError = workspace.message; return }
+        storyWorkspaces[tag.id] = workspace
+        timeStoryTag = tag
     }
 
     @ViewBuilder
@@ -15160,7 +16242,7 @@ struct LibraryWorkspaceView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(scope.displayName)
                     .font(.callout.weight(.semibold))
-                Text("来自照片世界的精确地点范围 · \(scope.photoCount.formatted()) 张照片")
+                Text("地图精确地点范围 · \(model.worldMapGalleryScope?.selectionQuery.effectiveMediaScope.title ?? scope.selectionQuery.effectiveMediaScope.title)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -15170,13 +16252,13 @@ struct LibraryWorkspaceView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(Color(red: 0.590, green: 0.690, blue: 0.625))
-            .persistentHelp("回到原来的地图镜头和已选照片塔。")
-            Button("查看全部照片") {
+            .persistentHelp("回到原来的地图镜头和媒体范围。")
+            Button("离开地点范围") {
                 worldMapGalleryScope = nil
                 selection = .all
             }
             .buttonStyle(.bordered)
-            .persistentHelp("清除地点范围，恢复完整照片图库。")
+            .persistentHelp("清除地点范围，恢复当前媒体图库。")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -15184,13 +16266,22 @@ struct LibraryWorkspaceView: View {
         .accessibilityIdentifier("worldMapGalleryScopeBanner")
     }
 
+    @ViewBuilder
     private var mediaKindTabs: some View {
+        if model.worldMapGalleryScope?.selectionQuery.effectiveMediaScope == .all {
+            HStack {
+                Label("照片与视频", systemImage: "photo.stack")
+                Button("仅照片") { Task { await model.setMediaKind(.image) } }
+                Button("仅视频") { Task { await model.setMediaKind(.video) } }
+            }
+        } else {
         MediaKindWorkspaceTabs(
             selection: model.selectedMediaKind,
             accessibilityIdentifier: "libraryMediaKindTabs",
             help: "在当前入口内切换照片和视频；两个页面的数据和选择严格隔离。"
         ) { mediaKind in
             Task { await model.setMediaKind(mediaKind) }
+        }
         }
     }
 
@@ -15236,6 +16327,26 @@ struct LibraryWorkspaceView: View {
         .padding(.bottom, 10)
     }
 
+    private var sourceOnboarding: GallerySourceOnboardingView {
+        let onOpenPhoneImport = selectPhoneImportSettings.map { selectTab in
+            { () -> Void in
+                selectTab()
+                openSettings()
+            }
+        }
+        return GallerySourceOnboardingView(
+            model: model,
+            onConnectPhotos: { showPhotosConnectionExplanation = true },
+            onOpenPhoneImport: onOpenPhoneImport
+        )
+    }
+
+    private var showsSourceOnboarding: Bool {
+        (selection == .all || selection == nil) && model.showsSourceOnboardingInGrid
+            // The search field changes before the model's debounced query does.
+            && TagNameNormalizer.trimUnicodeWhiteSpace(searchText).isEmpty
+    }
+
     @ViewBuilder
     private var libraryContentBody: some View {
         switch model.phase {
@@ -15246,45 +16357,10 @@ struct LibraryWorkspaceView: View {
             ProgressView("正在扫描照片…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .empty:
-            if model.showsFirstUseGuide {
-                ContentUnavailableView {
-                    Label("开始建立你的照片资料库", systemImage: "photo.stack")
-                } description: {
-                    Text("连接一个照片来源，也可以添加一组可编辑的常用标签。常用标签不会分析照片，也不会自动应用到任何照片。")
-                } actions: {
-                    Button("连接照片文件夹…") {
-                        Task { await model.connectFolder() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .persistentHelp("选择本地文件夹作为照片来源；ImageAll 只索引，不修改原文件。")
-                    Button("连接 Apple Photos…") {
-                        showPhotosConnectionExplanation = true
-                    }
-                    .buttonStyle(.bordered)
-                    .persistentHelp("请求照片访问权限，并连接当前系统 Apple Photos 图库。")
-                    Button("添加常用标签") {
-                        Task { await model.installPresetTags() }
-                    }
-                    .buttonStyle(.bordered)
-                    .persistentHelp("安装一组可编辑的常用标签；不会分析照片或自动应用标签。")
-                }
+            if showsSourceOnboarding {
+                sourceOnboarding
             } else {
-                ContentUnavailableView {
-                    Label("ImageAll 在原位置读取照片", systemImage: "photo.stack")
-                } description: {
-                    Text("不会导入、移动、重命名或删除原图。索引、标签和缩略图保存在 ImageAll 自己的应用容器中。")
-                } actions: {
-                    Button("连接照片文件夹…") {
-                        Task { await model.connectFolder() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .persistentHelp("选择本地文件夹作为照片来源；ImageAll 只索引，不修改原文件。")
-                    Button("连接 Apple Photos…") {
-                        showPhotosConnectionExplanation = true
-                    }
-                    .buttonStyle(.bordered)
-                    .persistentHelp("请求照片访问权限，并连接当前系统 Apple Photos 图库。")
-                }
+                ContentUnavailableView("当前范围没有媒体", systemImage: "photo.stack")
             }
         case .content:
             if case .overview = model.reviewMode {
@@ -15338,7 +16414,9 @@ struct LibraryWorkspaceView: View {
                     .buttonStyle(.bordered)
                 }
             } else if model.items.isEmpty {
-                if selection == .untagged {
+                if showsSourceOnboarding {
+                    sourceOnboarding
+                } else if selection == .untagged {
                     ContentUnavailableView {
                         Label(
                             "当前范围没有无标签\(model.selectedMediaKind.displayName)",
@@ -15369,6 +16447,8 @@ struct LibraryWorkspaceView: View {
                         }
                         .persistentHelp("清除可用状态和文件格式条件，恢复显示当前范围内的全部照片。")
                     }
+                } else if model.sources.isEmpty {
+                    ContentUnavailableView("当前范围没有媒体", systemImage: "photo.stack")
                 } else {
                     if model.selectedSourceIsPhotos {
                         if let unavailableSource = model.selectedUnavailablePhotosSource {
@@ -15431,7 +16511,7 @@ struct LibraryWorkspaceView: View {
                             )
                         } description: {
                             if model.selectedMediaKind == .image {
-                                Text("支持常用静态图片、RAW、SVG，以及单页 PDF / PDF 兼容 AI。")
+                                Text("支持常用静态图片、RAW、SVG，以及 PDF 兼容 AI 图像；PDF 文档不会进入图库。")
                             } else {
                                 Text("支持系统可读取的 MOV、MP4、M4V 等视频；视频以代表缩略图显示。")
                             }
@@ -15464,16 +16544,20 @@ struct LibraryWorkspaceView: View {
                 }
             }
         case let .failed(error):
-            ContentUnavailableView {
-                Label(errorTitle(error), systemImage: "exclamationmark.triangle")
-            } description: {
-                Text("原照片没有被修改。请检查来源是否仍可用、授权是否有效，然后重试。")
-            } actions: {
-                Button("重试") {
-                    Task { await model.rescan() }
+            if error == .connectionFailed && showsSourceOnboarding {
+                sourceOnboarding
+            } else {
+                ContentUnavailableView {
+                    Label(errorTitle(error), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("原照片没有被修改。请检查来源是否仍可用、授权是否有效，然后重试。")
+                } actions: {
+                    Button("重试") {
+                        Task { await model.rescan() }
+                    }
+                    .disabled(model.sources.isEmpty)
+                    .persistentHelp("重新访问当前来源并再次扫描；不会修改原照片。")
                 }
-                .disabled(model.sources.isEmpty)
-                .persistentHelp("重新访问当前来源并再次扫描；不会修改原照片。")
             }
         }
     }
@@ -15591,7 +16675,8 @@ struct LibraryWorkspaceView: View {
                         .allowsHitTesting(false)
                     }
                 }
-                .accessibilityLabel("\(model.selectedMediaKind.displayName)网格")
+                .accessibilityLabel(model.worldMapGalleryScope?.selectionQuery.effectiveMediaScope == .all
+                    ? "照片与视频网格" : "\(model.selectedMediaKind.displayName)网格")
                 .onAppear {
                     updateGridMetrics(containerSize: proxy.size)
                     contentFocused = true
@@ -15629,12 +16714,12 @@ struct LibraryWorkspaceView: View {
 
     private var inspector: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 18) {
                 if model.selectedAssetIDs.isEmpty {
                     ContentUnavailableView(
-                        "未选择照片",
+                        "未选择媒体",
                         systemImage: "sidebar.right",
-                        description: Text("选择一张或多张照片后，可左键打上标签、右键取消标签。")
+                        description: Text("选择一项或多项媒体后，可左键打上标签、右键取消标签。")
                     )
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
@@ -15667,7 +16752,7 @@ struct LibraryWorkspaceView: View {
                         .tint(.red)
                         .persistentHelp(
                             model.selectedAssetDeleteDisabledReason
-                                ?? "打开删除确认；文件夹原始媒体将永久删除，Apple Photos 资产将由系统移入“最近删除”。"
+                                ?? "Backspace / Delete：打开删除确认；文件夹原始媒体将永久删除，Apple Photos 资产将由系统移入“最近删除”。"
                         )
                     }
                     .buttonStyle(.bordered)
@@ -15720,7 +16805,7 @@ struct LibraryWorkspaceView: View {
                 } label: {
                     Image(systemName: "plus")
                 }
-                .persistentHelp("创建新标签，并立即将它确认为所选照片所属的标签。")
+                .persistentHelp("创建新标签，并立即将它确认为所选媒体所属的标签。")
                 .disabled(
                     model.selectedAssetIDs.isEmpty ||
                     TagNameNormalizer.trimUnicodeWhiteSpace(newTagName).isEmpty
@@ -15732,8 +16817,9 @@ struct LibraryWorkspaceView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
+                let decisions = Dictionary(model.inspectorTags.map { ($0.id, $0.decision) }, uniquingKeysWith: { first, _ in first })
                 ForEach(model.tagGroupSections) { section in
-                    inspectorTagGroupSection(section)
+                    inspectorTagGroupSection(section, decisions: decisions)
                 }
             }
         }
@@ -15746,15 +16832,19 @@ struct LibraryWorkspaceView: View {
         }
     }
 
-    private func inspectorTagGroupSection(_ section: LibraryTagGroupSection) -> some View {
+    private func inspectorTagGroupSection(
+        _ section: LibraryTagGroupSection,
+        decisions: [UUID: LibraryInspectorTagDecisionState]
+    ) -> some View {
         let isCollapsed = model.isTagGroupCollapsed(section.group.id)
         return VStack(alignment: .leading, spacing: 6) {
             tagGroupHeader(section, surface: .inspector)
 
             if !isCollapsed {
+                let tagIDs = section.tags.map(\.id)
                 LibraryTagFlowLayout {
                     ForEach(section.tags, id: \.id) { tag in
-                        inspectorTagChip(tag)
+                        inspectorTagChip(tag, decision: decisions[tag.id] ?? .unknown)
                             .background {
                                 GeometryReader { proxy in
                                     Color.clear.preference(
@@ -15784,7 +16874,7 @@ struct LibraryWorkspaceView: View {
                                 tagReorderGesture(
                                     tagID: tag.id,
                                     groupID: section.group.id,
-                                    tagIDs: section.tags.map(\.id),
+                                    tagIDs: tagIDs,
                                     surface: .inspector
                                 )
                             )
@@ -15830,12 +16920,7 @@ struct LibraryWorkspaceView: View {
         )
     }
 
-    private func inspectorDecision(for tagID: UUID) -> LibraryInspectorTagDecisionState {
-        model.inspectorTags.first(where: { $0.id == tagID })?.decision ?? .unknown
-    }
-
-    private func inspectorTagChip(_ tag: TagListItem) -> some View {
-        let decision = inspectorDecision(for: tag.id)
+    private func inspectorTagChip(_ tag: TagListItem, decision: LibraryInspectorTagDecisionState) -> some View {
         let labelingEnabled = !model.selectedAssetIDs.isEmpty
         return LibraryInspectorTagDecisionChip(
             tag: tag,
@@ -15869,19 +16954,34 @@ struct LibraryWorkspaceView: View {
                     value: VideoDurationText.format(milliseconds: durationMs)
                 )
             }
+            if detail.mediaKind == .video {
+                LabeledContent("视频编码", value: detail.videoTechnicalMetadata?.codec ?? "未知／尚未读取")
+                LabeledContent("标称帧率", value: detail.videoTechnicalMetadata?.nominalFrameRate.map {
+                    String(format: "%.2f fps（非恒定帧率保证）", $0)
+                } ?? "未知／尚未读取")
+                LabeledContent("轨道估算码率", value: detail.videoTechnicalMetadata?.estimatedDataRate.map {
+                    String(format: "%.0f kb/s", $0 / 1000)
+                } ?? "未知／尚未读取")
+                LabeledContent("音轨", value: detail.videoTechnicalMetadata?.audioTrackCount.map {
+                    $0 == 0 ? "未发现音轨" : "\($0) 条（不代表音频内容已分析）"
+                } ?? "未知／尚未读取")
+            }
             if let bytes = detail.fingerprintSizeBytes {
                 LabeledContent(
                     "文件大小",
                     value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
                 )
             }
-            if let createdAt = detail.mediaCreatedAtMs {
-                LabeledContent(
-                    "媒体内嵌时间",
-                    value: Date(timeIntervalSince1970: TimeInterval(createdAt) / 1_000)
+            LabeledContent("GPS（纬度，经度）", value: detail.gpsCoordinate.map {
+                String(format: "%.6f, %.6f", $0.latitude, $0.longitude)
+            } ?? "未提供／尚未读取")
+            LabeledContent(
+                "媒体时间（\(TimeZone.current.identifier)）",
+                value: detail.mediaCreatedAtMs.map {
+                    Date(timeIntervalSince1970: TimeInterval($0) / 1_000)
                         .formatted(date: .abbreviated, time: .shortened)
-                )
-            }
+                } ?? "未提供／尚未读取"
+            )
             if let fileModifiedAt = detail.fileModifiedAtMs {
                 LabeledContent(
                     "文件修改时间",
@@ -15946,7 +17046,8 @@ struct LibraryWorkspaceView: View {
             detail: "显示或隐藏左侧边栏，包含来源、标签分组与导航。"
         )
 
-        if selection != .galleryOverview, selection != .worldMap {
+        if selection != .galleryOverview, selection != .worldMap,
+           !isPhoneSourceSelected {
             Button {
                 layoutState.toggleInspector()
             } label: {
@@ -15966,7 +17067,7 @@ struct LibraryWorkspaceView: View {
             )
         }
 
-        if model.isCatalogScanning, selection != .librarySlimming {
+        if model.isCatalogScanProgressVisible, selection != .librarySlimming {
             HStack(spacing: 6) {
                 if let progress = model.catalogReconcileProgress,
                    let total = progress.total,
@@ -16043,7 +17144,7 @@ struct LibraryWorkspaceView: View {
                         .controlSize(.small)
                 } else {
                     LibraryToolbarLabel(
-                        title: "重建个人模型",
+                        title: "重建样本匹配模型",
                         systemImage: "brain.head.profile",
                         displayMode: toolbarDisplayModeSettings.displayMode
                     )
@@ -16055,7 +17156,7 @@ struct LibraryWorkspaceView: View {
                     || model.isGeneratingPersonalLibrarySuggestions
             )
             .libraryToolbarHelp(
-                "重建个人模型",
+                "重建样本匹配模型",
                 detail: "先在左侧选择要训练的标签；有多选时只使用选中照片上这些标签的确认样本，无多选时使用全库这些标签的全部确认样本。会自动为本批样本补齐本地 embedding（仅用本机预览）。"
             )
         }
@@ -16069,7 +17170,7 @@ struct LibraryWorkspaceView: View {
                         .controlSize(.small)
                 } else {
                     LibraryToolbarLabel(
-                        title: "训练超级个人模型",
+                        title: "训练学习识别模型",
                         systemImage: "brain.head.profile.fill",
                         displayMode: toolbarDisplayModeSettings.displayMode
                     )
@@ -16081,12 +17182,12 @@ struct LibraryWorkspaceView: View {
                     || model.isGeneratingPersonalLibrarySuggestions
             )
             .libraryToolbarHelp(
-                "训练超级个人模型",
-                detail: "先在左侧选择要训练的标签；冻结 DINO + AdamW 线性头，多 epoch / 早停；仍只要正样本。与人脑质心模型并存、互不覆盖。多选只限样本照片。"
+                "训练学习识别模型",
+                detail: "先在左侧选择要训练的标签；根据已确认照片训练分类模型；不要求拒绝样本。与样本匹配模型并存、互不覆盖。多选只限样本照片。"
             )
         }
 
-        if model.supportsAppPersonalSampleSuggestions {
+        if model.supportsAppPersonalSampleSuggestions, model.reviewMode != .overview {
             Button {
                 Task { await model.generateAppPersonalSampleSuggestions() }
             } label: {
@@ -16128,7 +17229,7 @@ struct LibraryWorkspaceView: View {
             .disabled(!model.canCacheSelectedAssetEmbedding)
             .libraryToolbarHelp(
                 "准备选中照片特征",
-                detail: "为当前选中的照片生成或命中跳过本地模型缓存；重建个人模型会按选中/历史样本范围自行准备所需特征。"
+                detail: "为当前选中的照片生成或命中跳过本地模型缓存；重建样本匹配模型会按选中/历史样本范围自行准备所需特征。"
             )
         }
 
@@ -16172,41 +17273,6 @@ struct LibraryWorkspaceView: View {
                 ),
                 displayMode: toolbarDisplayModeSettings.displayMode
             )
-        }
-
-        if !model.selectedAssetIDs.isEmpty {
-            Button {
-                Task {
-                    await model.setFavorite(
-                        assetIDs: Array(model.selectedAssetIDs),
-                        isFavorite: true
-                    )
-                }
-            } label: {
-                LibraryToolbarLabel(
-                    title: "加入红心",
-                    systemImage: "heart.fill",
-                    displayMode: toolbarDisplayModeSettings.displayMode
-                )
-            }
-            .tint(.red)
-            .libraryToolbarHelp("加入红心", detail: "把当前所选照片或视频加入全 App 共享的红心收藏。")
-
-            Button {
-                Task {
-                    await model.setFavorite(
-                        assetIDs: Array(model.selectedAssetIDs),
-                        isFavorite: false
-                    )
-                }
-            } label: {
-                LibraryToolbarLabel(
-                    title: "取消红心",
-                    systemImage: "heart.slash",
-                    displayMode: toolbarDisplayModeSettings.displayMode
-                )
-            }
-            .libraryToolbarHelp("取消红心", detail: "从全 App 共享的红心收藏中移除当前所选项目。")
         }
 
         if model.favoritePendingSyncCount > 0 || model.favoriteFailedSyncCount > 0 {
@@ -16258,6 +17324,14 @@ struct LibraryWorkspaceView: View {
             )
         }
 
+        if let source = model.selectedMediaImportSource, source.kind == .folder {
+            Button { mediaImportSource = source } label: {
+                LibraryToolbarLabel(title: "添加媒体", systemImage: "plus.rectangle.on.folder", displayMode: toolbarDisplayModeSettings.displayMode)
+            }
+            .disabled(model.isBusy || source.state != .active)
+            .libraryToolbarHelp("添加媒体", detail: source.isPhoneImport ? "从手机继续导入到此来源，并查看连接与任务状态。" : "选择文件或文件夹，复制到当前来源后自动更新索引。")
+        }
+
         Button {
             Task { await model.connectFolder() }
         } label: {
@@ -16285,7 +17359,7 @@ struct LibraryWorkspaceView: View {
         .disabled(model.isBusy || model.isExportingPortableData)
         .libraryToolbarHelp(
             "导出用户数据",
-            detail: "导出标签、审核记录与个人模型等用户数据，便于备份或迁移。"
+            detail: "导出标签、审核记录与自训练模型等用户数据，便于备份或迁移。"
         )
 
         Button {
@@ -16307,7 +17381,7 @@ struct LibraryWorkspaceView: View {
         )
 
         Button {
-            activeSheet = .commandPalette
+            commandPresenter.toggle()
         } label: {
             LibraryToolbarLabel(
                 title: "命令",
@@ -16333,7 +17407,7 @@ struct LibraryWorkspaceView: View {
         }
         .libraryToolbarHelp(
             "活动",
-            detail: "查看后台任务进度，例如扫描、建议生成与个人模型训练。"
+            detail: "查看后台任务进度，例如扫描、建议生成与模型训练。"
         )
 
         Button {
@@ -16350,124 +17424,162 @@ struct LibraryWorkspaceView: View {
             model.rescanToolbarTitle,
             detail: "重新扫描当前来源或同步 Apple Photos，更新索引与可用状态。"
         )
+
+        if !model.selectedAssetIDs.isEmpty {
+            Button {
+                Task {
+                    await model.setFavorite(
+                        assetIDs: Array(model.selectedAssetIDs),
+                        isFavorite: true
+                    )
+                }
+            } label: {
+                LibraryToolbarLabel(
+                    title: "加入红心",
+                    systemImage: "heart.fill",
+                    displayMode: toolbarDisplayModeSettings.displayMode
+                )
+            }
+            .tint(.red)
+            .libraryToolbarHelp("加入红心", detail: "把当前所选照片或视频加入全 App 共享的红心收藏。")
+
+            Button {
+                Task {
+                    await model.setFavorite(
+                        assetIDs: Array(model.selectedAssetIDs),
+                        isFavorite: false
+                    )
+                }
+            } label: {
+                LibraryToolbarLabel(
+                    title: "取消红心",
+                    systemImage: "heart.slash",
+                    displayMode: toolbarDisplayModeSettings.displayMode
+                )
+            }
+            .libraryToolbarHelp("取消红心", detail: "从全 App 共享的红心收藏中移除当前所选项目。")
+        }
     }
 
     private var filterMenu: some View {
-        Menu {
-            Button {
-                Task { await model.setTagPresence(.any) }
-            } label: {
-                Label("全部照片", systemImage: model.tagPresence == .any ? "checkmark" : "circle")
-            }
-            .persistentHelp("取消“无标签”条件，显示当前范围内有标签和无标签的照片。")
-            Button {
-                Task { await model.setTagPresence(.untagged) }
-            } label: {
-                Label("无标签", systemImage: model.tagPresence == .untagged ? "checkmark" : "circle")
-            }
-            .persistentHelp("只显示尚未设置任何人工标签决定的照片。")
-
-            if !model.tags.isEmpty {
-                Divider()
-                ForEach(model.tags, id: \.id) { tag in
-                    Menu(tag.displayName) {
-                        tagFilterButton(tag: tag, decision: .accepted, title: "已确认")
-                        tagFilterButton(tag: tag, decision: .rejected, title: "已拒绝")
-                        Button("不筛选此标签") {
-                            Task { await model.setTagDecisionFilter(tagID: tag.id, decision: nil) }
-                        }
-                        .persistentHelp("移除“\(tag.displayName)”的确认或拒绝筛选条件。")
-                    }
-                }
-            }
-
-            if model.selectedTagFilterIDs.count >= 1 {
-                Divider()
-                Button {
-                    Task { await model.setTagMatchMode(.all) }
-                } label: {
-                    Label("全部标签（ALL）", systemImage: model.tagMatchMode == .all ? "checkmark" : "circle")
-                }
-                .persistentHelp("照片必须同时符合全部已选标签条件才会显示。")
-                Button {
-                    Task { await model.setTagMatchMode(.any) }
-                } label: {
-                    Label("任一标签（ANY）", systemImage: model.tagMatchMode == .any ? "checkmark" : "circle")
-                }
-                .persistentHelp("照片符合任意一个已选标签条件就会显示。")
-            }
-
-            if model.hasActiveTagFilters {
-                Divider()
-                Button("清除标签筛选") {
-                    Task { await model.clearTagFilters() }
-                }
-                .persistentHelp("清除全部标签条件，但保留状态和文件格式筛选。")
-            }
-
-            Divider()
-            Menu("可用状态") {
-                Button {
-                    Task { await model.clearAvailabilityFilters() }
-                } label: {
-                    Label(
-                        "全部状态",
-                        systemImage: model.selectedAvailabilities.isEmpty ? "checkmark" : "circle"
-                    )
-                }
-                .persistentHelp("清除照片可用状态条件，显示所有状态。")
-                Divider()
-                availabilityFilterButton(.available, title: "可用")
-                availabilityFilterButton(.missing, title: "文件缺失")
-                availabilityFilterButton(.unreadable, title: "不可读取")
-                availabilityFilterButton(.unsupported, title: "格式不支持")
-            }
-            Menu("文件格式") {
-                Button {
-                    Task { await model.clearMediaTypeFilters() }
-                } label: {
-                    Label(
-                        "全部格式",
-                        systemImage: model.selectedMediaTypes.isEmpty ? "checkmark" : "circle"
-                    )
-                }
-                .persistentHelp("清除文件格式条件，显示所有支持格式。")
-                Divider()
-                ForEach(Self.mediaFormatFilterOptions, id: \.title) { option in
-                    Button {
-                        Task { await model.toggleMediaTypeFilterGroup(option.mediaTypes) }
-                    } label: {
-                        Label(
-                            option.title,
-                            systemImage: model.isMediaTypeFilterGroupSelected(option.mediaTypes)
-                                ? "checkmark"
-                                : "circle"
-                        )
-                    }
-                    .persistentHelp("切换“\(option.title)”格式组是否包含在当前筛选中。")
-                }
-            }
-        } label: {
-            switch toolbarDisplayModeSettings.displayMode {
-            case .iconOnly:
-                Image(
-                    systemName: activeFilterCount == 0
-                        ? "line.3.horizontal.decrease.circle"
-                        : "line.3.horizontal.decrease.circle.fill"
-                )
-            case .iconAndTitle:
-                Label(
-                    filterMenuTitle,
-                    systemImage: activeFilterCount == 0
-                        ? "line.3.horizontal.decrease.circle"
-                        : "line.3.horizontal.decrease.circle.fill"
-                )
-            }
-        }
+        LibraryDeferredToolbarMenu(
+            title: toolbarDisplayModeSettings.displayMode == .iconAndTitle ? filterMenuTitle : "筛选",
+            symbol: activeFilterCount == 0 ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill",
+            displayMode: toolbarDisplayModeSettings.displayMode,
+            overflow: toolbarMenuOverflow,
+            entries: { filterMenuEntries }
+        )
         .libraryToolbarHelp(
             "筛选",
-            detail: "按标签、可用状态与文件格式筛选当前照片列表。"
+            detail: "按标签、状态、格式筛选媒体；视频还可筛选时长和画面方向。"
         )
+    }
+
+    private var filterMenuEntries: [LibraryToolbarMenuEntry] {
+        var entries: [LibraryToolbarMenuEntry] = []
+        if model.selectedMediaKind == .video {
+            entries += [
+                .submenu("视频时长", entries: VideoDurationFilter.allCases.map { value in
+                    .action(value.title, selected: model.videoDurationFilter == value) {
+                        Task { await model.setVideoDurationFilter(value) }
+                    }
+                }),
+                .submenu("画面方向", entries: VideoOrientationFilter.allCases.map { value in
+                    .action(value.title, selected: model.videoOrientationFilter == value) {
+                        Task { await model.setVideoOrientationFilter(value) }
+                    }
+                }),
+                .divider,
+            ]
+        }
+        entries += [
+            .action(
+                model.selectedMediaKind == .video ? "全部视频" : "全部照片",
+                selected: model.tagPresence == .any,
+                help: "取消“无标签”条件，显示当前范围内有标签和无标签的媒体。"
+            ) {
+                Task { await model.setTagPresence(.any) }
+            },
+            .action(
+                "无标签", selected: model.tagPresence == .untagged,
+                help: "只显示尚未设置任何人工标签决定的媒体。"
+            ) {
+                Task { await model.setTagPresence(.untagged) }
+            },
+        ]
+        if !model.tags.isEmpty {
+            entries.append(.divider)
+            entries += model.tags.map { tag in
+                .submenu(tag.displayName, entries: [
+                    tagFilterEntry(tag: tag, decision: .accepted, title: "已确认"),
+                    tagFilterEntry(tag: tag, decision: .rejected, title: "已拒绝"),
+                    .action("不筛选此标签", help: "移除“\(tag.displayName)”的确认或拒绝筛选条件。") {
+                        Task { await model.setTagDecisionFilter(tagID: tag.id, decision: nil) }
+                    },
+                ])
+            }
+        }
+        if !model.selectedTagFilterIDs.isEmpty {
+            entries += [
+                .divider,
+                .action(
+                    "全部标签（ALL）", selected: model.tagMatchMode == .all,
+                    help: "媒体必须同时符合全部已选标签条件才会显示。"
+                ) {
+                    Task { await model.setTagMatchMode(.all) }
+                },
+                .action(
+                    "任一标签（ANY）", selected: model.tagMatchMode == .any,
+                    help: "媒体符合任意一个已选标签条件就会显示。"
+                ) {
+                    Task { await model.setTagMatchMode(.any) }
+                },
+            ]
+        }
+        if model.hasActiveTagFilters {
+            entries += [
+                .divider,
+                .action("清除标签筛选", help: "清除全部标签条件，但保留状态和文件格式筛选。") {
+                    Task { await model.clearTagFilters() }
+                },
+            ]
+        }
+        entries += [
+            .divider,
+            .submenu("可用状态", entries: [
+                .action(
+                    "默认（隐藏缺失）", selected: model.selectedAvailabilities.isEmpty,
+                    help: "清除媒体可用状态条件；普通浏览隐藏已确认缺失的文件。"
+                ) {
+                    Task { await model.clearAvailabilityFilters() }
+                },
+                .divider,
+                availabilityFilterEntry(.available, title: "可用"),
+                availabilityFilterEntry(.missing, title: "文件缺失"),
+                availabilityFilterEntry(.unreadable, title: "不可读取"),
+                availabilityFilterEntry(.unsupported, title: "格式不支持"),
+            ]),
+        ]
+        if model.selectedMediaKind == .image {
+            let formats = Self.mediaFormatFilterOptions.map { option in
+                LibraryToolbarMenuEntry.action(
+                    option.title, selected: model.isMediaTypeFilterGroupSelected(option.mediaTypes),
+                    help: "切换“\(option.title)”格式组是否包含在当前筛选中。"
+                ) {
+                    Task { await model.toggleMediaTypeFilterGroup(option.mediaTypes) }
+                }
+            }
+            entries.append(.submenu("文件格式", entries: [
+                .action(
+                    "全部格式", selected: model.selectedMediaTypes.isEmpty,
+                    help: "清除文件格式条件，显示所有支持格式。"
+                ) {
+                    Task { await model.clearMediaTypeFilters() }
+                },
+                .divider,
+            ] + formats))
+        }
+        return entries
     }
 
     private var filterMenuTitle: String {
@@ -16502,7 +17614,7 @@ struct LibraryWorkspaceView: View {
                 Task { await model.clearTagFilters() }
             }
             .buttonStyle(.borderless)
-            .persistentHelp("清除当前全部标签筛选条件，恢复显示当前来源范围内的照片。")
+            .persistentHelp("清除当前全部标签筛选条件，恢复显示当前来源范围内的媒体。")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -16511,37 +17623,47 @@ struct LibraryWorkspaceView: View {
     }
 
     private var sortMenu: some View {
-        Menu {
-            sortButton(.newest, title: "最新优先")
-            sortButton(.oldest, title: "最早优先")
-            Divider()
-            sortButton(.embeddedTimeNewest, title: "媒体内嵌时间：新到旧")
-            sortButton(.embeddedTimeOldest, title: "媒体内嵌时间：旧到新")
-            sortButton(.fileModifiedNewest, title: "文件修改时间：新到旧")
-            sortButton(.fileModifiedOldest, title: "文件修改时间：旧到新")
-            Divider()
-            sortButton(.fileNameAscending, title: "文件名升序")
-        } label: {
-            switch toolbarDisplayModeSettings.displayMode {
-            case .iconOnly:
-                Image(systemName: "arrow.up.arrow.down")
-            case .iconAndTitle:
-                Label(sortTitle(model.sort), systemImage: "arrow.up.arrow.down")
-            }
-        }
+        LibraryDeferredToolbarMenu(
+            title: toolbarDisplayModeSettings.displayMode == .iconAndTitle ? sortTitle(model.sort) : "排序",
+            symbol: "arrow.up.arrow.down",
+            displayMode: toolbarDisplayModeSettings.displayMode,
+            overflow: toolbarMenuOverflow,
+            entries: { sortMenuEntries }
+        )
         .libraryToolbarHelp(
             "排序",
-            detail: "可分别按媒体内嵌时间、文件修改时间或文件名排列照片；原有综合时间排序保持兼容。"
+            detail: "按时间、文件名或大小排序，视频还可按时长排序；未知值位于末尾。"
         )
     }
 
-    private func sortButton(_ sort: AssetPageSort, title: String) -> some View {
-        Button {
-            Task { await model.setSort(sort) }
-        } label: {
-            Label(title, systemImage: model.sort == sort ? "checkmark" : "circle")
+    private var sortMenuEntries: [LibraryToolbarMenuEntry] {
+        var entries: [LibraryToolbarMenuEntry] = [
+            sortEntry(.newest, title: "最新优先"),
+            sortEntry(.oldest, title: "最早优先"),
+            .divider,
+            sortEntry(.embeddedTimeNewest, title: "媒体内嵌时间：新到旧"),
+            sortEntry(.embeddedTimeOldest, title: "媒体内嵌时间：旧到新"),
+            sortEntry(.fileModifiedNewest, title: "文件修改时间：新到旧"),
+            sortEntry(.fileModifiedOldest, title: "文件修改时间：旧到新"),
+            .divider,
+            sortEntry(.fileNameAscending, title: "文件名升序"),
+            .divider,
+            sortEntry(.fileSizeLargest, title: "文件大小：大到小"),
+            sortEntry(.fileSizeSmallest, title: "文件大小：小到大"),
+        ]
+        if model.selectedMediaKind == .video {
+            entries += [
+                sortEntry(.durationLongest, title: "视频时长：长到短"),
+                sortEntry(.durationShortest, title: "视频时长：短到长"),
+            ]
         }
-        .persistentHelp("按“\(title)”重新排列当前照片列表。")
+        return entries
+    }
+
+    private func sortEntry(_ sort: AssetPageSort, title: String) -> LibraryToolbarMenuEntry {
+        .action(title, selected: model.sort == sort, help: "按“\(title)”重新排列当前媒体列表。") {
+            Task { await model.setSort(sort) }
+        }
     }
 
     private func sortTitle(_ sort: AssetPageSort) -> String {
@@ -16553,6 +17675,10 @@ struct LibraryWorkspaceView: View {
         case .fileModifiedNewest: "文件时间↓"
         case .fileModifiedOldest: "文件时间↑"
         case .fileNameAscending: "文件名升序"
+        case .durationShortest: "时长↑"
+        case .durationLongest: "时长↓"
+        case .fileSizeSmallest: "大小↑"
+        case .fileSizeLargest: "大小↓"
         }
     }
 
@@ -16597,35 +17723,24 @@ struct LibraryWorkspaceView: View {
         return "正在列出 \(progress.sourceDisplayName) 的\(prefix)…\(sourcePosition)"
     }
 
-    private func availabilityFilterButton(
-        _ availability: AssetAvailability,
-        title: String
-    ) -> some View {
-        Button {
+    private func availabilityFilterEntry(_ availability: AssetAvailability, title: String) -> LibraryToolbarMenuEntry {
+        .action(
+            title, selected: model.selectedAvailabilities.contains(availability),
+            help: "切换“\(title)”可用状态是否包含在当前筛选中。"
+        ) {
             Task { await model.toggleAvailabilityFilter(availability) }
-        } label: {
-            Label(
-                title,
-                systemImage: model.selectedAvailabilities.contains(availability) ? "checkmark" : "circle"
-            )
         }
-        .persistentHelp("切换“\(title)”可用状态是否包含在当前筛选中。")
     }
 
-    private func tagFilterButton(
-        tag: TagListItem,
-        decision: PersistableTagDecision,
-        title: String
-    ) -> some View {
-        Button {
+    private func tagFilterEntry(
+        tag: TagListItem, decision: PersistableTagDecision, title: String
+    ) -> LibraryToolbarMenuEntry {
+        .action(
+            title, selected: model.tagFilterDecision(for: tag.id) == decision,
+            help: "只显示“\(tag.displayName)”标签被标记为“\(title)”的照片。"
+        ) {
             Task { await model.setTagDecisionFilter(tagID: tag.id, decision: decision) }
-        } label: {
-            Label(
-                title,
-                systemImage: model.tagFilterDecision(for: tag.id) == decision ? "checkmark" : "circle"
-            )
         }
-        .persistentHelp("只显示“\(tag.displayName)”标签被标记为“\(title)”的照片。")
     }
 
     private var activeFilterCount: Int {
@@ -16633,6 +17748,8 @@ struct LibraryWorkspaceView: View {
         model.excludedTagFilterIDs.count +
         (model.tagPresence == .any ? 0 : 1) +
         model.selectedAvailabilities.count +
+        (model.videoDurationFilter == .any ? 0 : 1) +
+        (model.videoOrientationFilter == .any ? 0 : 1) +
         Self.mediaFormatFilterOptions.filter {
             model.isMediaTypeFilterGroupSelected($0.mediaTypes)
         }.count
@@ -16725,7 +17842,7 @@ struct LibraryWorkspaceView: View {
              .tagBatchMutationApplied, .photosAlreadyConnected,
              .photosSyncQueued, .photosFullRepairQueued,
              .assetAbsolutePathsCopied,
-             .sourceDeleted:
+             .sourceDisabled, .sourceDeleted:
             "checkmark.circle"
         default:
             "exclamationmark.triangle"
@@ -16743,6 +17860,7 @@ struct LibraryWorkspaceView: View {
         case .duplicateTagGroup: "已有同名分组。"
         case .systemTagGroupProtected: "系统默认分组不可删除。"
         case .tagMutationFailed: "标签操作未保存，请重试。"
+        case .tagUndoConflict: "相关标签决定已经变化，已保留当前决定；没有撤销任何一项。"
         case .tagSelectionRefreshFailed: "标签已保存，但当前选择刷新失败；请重新选择照片后继续。"
         case .sourceActionFailed: "来源操作未完成。原照片没有被修改，请重试。"
         case let .assetAbsolutePathsCopied(copiedCount, unavailableCount):
@@ -16758,6 +17876,8 @@ struct LibraryWorkspaceView: View {
                 displayName: displayName,
                 blockers: blockers
             )
+        case let .sourceDisabled(displayName):
+            "已停用“\(displayName)”；后台同步已停止，ImageAll 索引、标签和缓存仍保留。"
         case let .sourceDeleted(displayName, assetCount):
             "已从 ImageAll 删除“\(displayName)”及其 \(assetCount) 个照片记录；磁盘原文件或 Apple Photos 中的照片未被修改。"
         case .backgroundScanFailed: "后台扫描未完成，已索引的照片仍可继续浏览。"
@@ -16765,9 +17885,9 @@ struct LibraryWorkspaceView: View {
         case .reviewActionFailed: "建议任务操作未完成，请重试。"
         case .reviewJobConflict: "该标签已有进行中的建议任务。"
         case let .insufficientSuggestionSamples(positive, negative):
-            "还需确认 \(positive) 张、标记不属于 \(negative) 张。"
+            "正反样本对比还需确认 \(positive) 张、拒绝 \(negative) 张。样本匹配与模型识别不要求拒绝样本。"
         case let .reviewMutationApplied(count, tagName):
-            "已处理 \(count) 条“\(tagName)”建议"
+            "已处理 \(count) 项“\(tagName)”媒体"
         case let .tagBatchMutationApplied(count, tagName, action):
             tagBatchMutationNoticeText(count: count, tagName: tagName, action: action)
         case .photosAlreadyConnected:
@@ -16898,27 +18018,27 @@ struct LibraryWorkspaceView: View {
         case .jobActivityActionFailed:
             "任务操作未完成，已重新读取当前状态。请重试。"
         case let .personalModelRebuildCompleted(tagCount, sampleCount):
-            "个人模型已从 \(tagCount) 个标签的 \(sampleCount) 张人工样本重建并确认生效。"
+            "样本匹配模型已从 \(tagCount) 个标签的 \(sampleCount) 张人工样本重建并确认生效。"
         case .personalModelRebuildTagSelectionRequired:
             "请先在左侧选择要训练的标签；不会训练未选中的标签（例如地点类标签可不选）。"
         case .personalModelRebuildNotReady:
             "所选标签中尚无可训练项；每个标签至少需要 2 张确认样本（有多选时只计选中照片上的确认样本）。"
         case .personalModelRebuildPreviewUnavailable:
-            "训练样本中有照片尚未在本机可用；未下载云端原图，也未替换现有个人模型。"
+            "训练样本中有照片尚未在本机可用；未下载云端原图，也未替换现有样本匹配模型。"
         case .personalModelRebuildCacheUnavailable:
-            "训练样本的本地 embedding 未能准备完成；现有个人模型未替换。可确认本机预览可用后重试重建。"
+            "训练样本的本地 embedding 未能准备完成；现有样本匹配模型未替换。可确认本机预览可用后重试重建。"
         case .personalModelRebuildServiceUnavailable:
-            "个人模型服务当前不可用；现有模型和标准建议不受影响。"
+            "样本匹配模型服务当前不可用；现有模型和标准建议不受影响。"
         case .personalModelRebuildFailed:
-            "个人模型重建未完成；现有模型保持不变，请核对样本后重试。"
+            "样本匹配模型重建未完成；现有模型保持不变，请核对样本后重试。"
         case let .personalAdamWRebuildCompleted(tagCount, sampleCount):
-            "超级个人模型（AdamW）已从 \(tagCount) 个标签的 \(sampleCount) 张人工样本训练并确认生效。"
+            "学习识别模型（AdamW）已从 \(tagCount) 个标签的 \(sampleCount) 张人工样本训练并确认生效。"
         case .personalAdamWRebuildTagSelectionRequired:
-            "请先在左侧选择要训练的标签；超级人脑不会训练未选中的标签。"
+            "请先在左侧选择要训练的标签；学习识别模型不会训练未选中的标签。"
         case .personalAdamWRebuildNotReady:
-            "所选标签中尚无可训练项；超级人脑同样要求每个标签至少 2 张确认样本。"
+            "所选标签中尚无可训练项；学习识别模型同样要求每个标签至少 2 张确认样本。"
         case .personalAdamWRebuildFailed:
-            "超级个人模型训练未完成；现有超级模型保持不变，请核对样本后重试。"
+            "学习识别模型训练未完成；现有学习识别模型保持不变，请核对样本后重试。"
         case .selectedAssetEmbeddingCached:
             "已为当前照片生成身份匹配的本地模型缓存。"
         case let .selectedAssetEmbeddingBatchCompleted(prepared, skipped, cloudOnly, failed):
@@ -16941,7 +18061,7 @@ struct LibraryWorkspaceView: View {
                 "已扫描 \(checked) 张照片：没有新的待审核建议（命中照片此前已审核过），跳过 \(skipped) 张。"
             }
         case .personalSampleSuggestionsNotReady:
-            "当前没有可用的个人模型，或扫描范围为空；请先重建个人模型后再试。"
+            "当前没有可用的样本匹配模型，或扫描范围为空；请先重建样本匹配模型后再试。"
         case .personalSampleSuggestionsModelUnavailable:
             "App 内模型尚未启用或当前不可用；没有写入建议，浏览和人工标签不受影响。"
         case .personalSampleSuggestionsFailed:
@@ -16961,15 +18081,15 @@ struct LibraryWorkspaceView: View {
             inserted,
             skipped
         ):
-            "个人模型“\(tagName)”生成完成：高于阈值 \(aboveThreshold) 条 / 候选 \(candidates) 条，实际写入 \(inserted) 条，跳过 \(skipped) 条。"
+            "样本匹配模型“\(tagName)”生成完成：高于阈值 \(aboveThreshold) 条 / 候选 \(candidates) 条，实际写入 \(inserted) 条，跳过 \(skipped) 条。"
         case .personalTagLibrarySuggestionsNotReady:
-            "当前没有可用的个人模型；请先点人脑图标重建后再试。"
+            "当前没有可用的样本匹配模型；请先点“重建样本匹配模型”按钮重建后再试。"
         case .personalTagLibrarySuggestionsTagNotInModel:
-            "当前个人模型不含该标签；请先用该标签的确认样本点人脑重建。"
+            "当前样本匹配模型不含该标签；请先用该标签的确认样本重建样本匹配模型。"
         case .personalTagLibrarySuggestionsModelUnavailable:
             "App 内模型尚未启用或当前不可用；没有写入建议，浏览和人工标签不受影响。"
         case .personalTagLibrarySuggestionsFailed:
-            "个人模型全库建议未完成；现有审核队列保持不变，请稍后重试。"
+            "样本匹配模型全库建议未完成；现有审核队列保持不变，请稍后重试。"
         case let .personalAdamWTagLibrarySuggestionsCompleted(
             tagName,
             candidates,
@@ -16977,13 +18097,13 @@ struct LibraryWorkspaceView: View {
             inserted,
             skipped
         ):
-            "超级个人模型“\(tagName)”生成完成：高于阈值 \(aboveThreshold) 条 / 候选 \(candidates) 条，实际写入 \(inserted) 条，跳过 \(skipped) 条。"
+            "学习识别模型“\(tagName)”生成完成：高于阈值 \(aboveThreshold) 条 / 候选 \(candidates) 条，实际写入 \(inserted) 条，跳过 \(skipped) 条。"
         case .personalAdamWTagLibrarySuggestionsNotReady:
-            "当前没有可用的超级个人模型；请先点超级人脑图标训练后再试。"
+            "当前没有可用的学习识别模型；请先点“训练学习识别模型”按钮训练后再试。"
         case .personalAdamWTagLibrarySuggestionsTagNotInModel:
-            "当前超级个人模型不包含该标签；请先用超级人脑把该标签纳入训练后再试。"
+            "当前学习识别模型不包含该标签；请先用学习识别模型把该标签纳入训练后再试。"
         case .personalAdamWTagLibrarySuggestionsFailed:
-            "超级个人模型建议未完成；现有审核队列保持不变，请稍后重试。"
+            "学习识别模型建议未完成；现有审核队列保持不变，请稍后重试。"
         case let .suggestionThresholdPruned(tagName, methodName, deletedCount):
             "已按当前“\(methodName)”门槛刷新“\(tagName)”待审队列，删除 \(deletedCount) 条。"
         case .suggestionThresholdUpdateFailed:
@@ -17100,15 +18220,15 @@ struct LibraryWorkspaceView: View {
                 Button("确认属于 (P)") {
                     Task { await model.applyReviewDecision(action: .accept) }
                 }
-                .persistentHelp("确认所选照片属于当前审核标签，并进入下一项；快捷键 P。")
+                .persistentHelp("确认所选媒体属于当前审核标签，并进入下一项；快捷键 P。")
                 Button("不属于 (X)") {
                     Task { await model.applyReviewDecision(action: .reject) }
                 }
-                .persistentHelp("确认所选照片不属于当前审核标签，并进入下一项；快捷键 X。")
-                Button("稍后 (U)") {
+                .persistentHelp("确认所选媒体不属于当前审核标签，并进入下一项；快捷键 X。")
+                Button("跳过 (U)") {
                     Task { await model.deferReviewSelection() }
                 }
-                .persistentHelp("暂不处理所选照片并移到队列后面；快捷键 U。")
+                .persistentHelp("跳过所选媒体，不记录标签决定；快捷键 U。")
             }
             .disabled(model.selectedAssetIDs.isEmpty)
         }
@@ -17162,7 +18282,7 @@ struct LibraryWorkspaceView: View {
         case .cleared: "清除"
         case .createdAndApplied: "创建并应用"
         }
-        return "已为 \(count) 张照片\(verb)“\(tagName)”"
+        return "已为 \(count) 项媒体\(verb)“\(tagName)”"
     }
 
     private func errorTitle(_ error: LibraryWorkspaceSafeError) -> String {
@@ -17181,214 +18301,8 @@ struct LibraryWorkspaceView: View {
     }
 }
 
-private struct SinglePhotoReviewView: View {
-    let item: ReviewQueueItemProjection
-    @ObservedObject var model: LibraryWorkspaceModel
-    let onDelete: () -> Void
-    @State private var image: NSImage?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            SinglePhotoNavigationBar(model: model, onDelete: onDelete)
-            Divider()
-            HStack(spacing: 12) {
-                Button("属于 (P)", systemImage: "checkmark.circle") {
-                    Task { await model.applyReviewDecision(action: .accept) }
-                }
-                .persistentHelp("确认当前照片属于审核标签，并进入下一张；快捷键 P。")
-                Button("不属于 (X)", systemImage: "xmark.circle") {
-                    Task { await model.applyReviewDecision(action: .reject) }
-                }
-                .persistentHelp("确认当前照片不属于审核标签，并进入下一张；快捷键 X。")
-                Button("稍后 (U)", systemImage: "arrow.right.circle") {
-                    Task { await model.deferReviewSelection() }
-                }
-                .persistentHelp("暂不处理当前照片并移到队列后面；快捷键 U。")
-            }
-            .buttonStyle(.bordered)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .disabled(model.selectedAssetIDs.isEmpty)
-            .accessibilityIdentifier("singlePhotoReviewActions")
-            Divider()
-            ZStack {
-                Color(nsColor: .windowBackgroundColor)
-                if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(24)
-                } else {
-                    Image(systemName: "photo")
-                        .font(.system(size: 48))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .accessibilityIdentifier("singlePhotoView")
-        .accessibilityLabel(item.fileName ?? "照片")
-        .task(id: item.assetID) {
-            image = nil
-            guard item.availability == .available,
-                  let data = await model.previewData(assetID: item.assetID)
-            else { return }
-            image = NSImage(data: data)
-        }
-    }
-}
-
-private struct SinglePhotoView: View {
-    let item: AssetGridItemProjection
-    @ObservedObject var model: LibraryWorkspaceModel
-    let onDelete: () -> Void
-    @State private var image: NSImage?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            SinglePhotoNavigationBar(model: model, onDelete: onDelete)
-            Divider()
-            ZStack {
-                Color(nsColor: .windowBackgroundColor)
-                if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(24)
-                } else {
-                    Image(systemName: emptySymbol)
-                        .font(.system(size: 48))
-                        .foregroundStyle(.secondary)
-                }
-                if item.mediaKind == .video {
-                    VStack {
-                        Spacer()
-                        Button {
-                            Task { await model.openSelectedOriginal() }
-                        } label: {
-                            Label("使用系统播放器打开", systemImage: "play.fill")
-                                .font(.headline)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(item.availability != .available || model.isOpeningOriginal)
-                        .padding(.bottom, 28)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .accessibilityIdentifier("singlePhotoView")
-        .accessibilityLabel(item.fileName ?? item.mediaKind.displayName)
-        .task(id: item.assetID) {
-            image = nil
-            guard item.availability == .available,
-                  let data = await model.previewData(assetID: item.assetID)
-            else {
-                return
-            }
-            image = NSImage(data: data)
-        }
-    }
-
-    private var emptySymbol: String {
-        if case let .available(assetID) = model.cloudPreviewState, assetID == item.assetID {
-            return "icloud.and.arrow.down"
-        }
-        if case let .downloading(assetID, _) = model.cloudPreviewState, assetID == item.assetID {
-            return "icloud.and.arrow.down"
-        }
-        if case let .failed(assetID) = model.cloudPreviewState, assetID == item.assetID {
-            return "exclamationmark.icloud"
-        }
-        return placeholderIcon
-    }
-
-    private var placeholderIcon: String {
-        switch item.availability {
-        case .available: return "photo"
-        case .missing: return "questionmark.folder"
-        case .unreadable: return "exclamationmark.triangle"
-        case .unsupported: return "nosign"
-        case .recycled: return "trash"
-        }
-    }
-}
-
-private struct SinglePhotoNavigationBar: View {
-    @ObservedObject var model: LibraryWorkspaceModel
-    let onDelete: () -> Void
-
-    var body: some View {
-        if let navigation = model.singlePhotoNavigation {
-            HStack(spacing: 12) {
-                Button("返回网格", systemImage: "square.grid.2x2") {
-                    model.closeSinglePhotoView()
-                }
-                .persistentHelp("关闭单图查看并返回当前照片网格；也可按 Esc。")
-
-                Spacer()
-
-                VStack(spacing: 2) {
-                    Text(navigation.fileName)
-                        .font(.headline)
-                        .lineLimit(1)
-                        .persistentHelp("当前照片文件名：\(navigation.fileName)")
-                    Text("\(navigation.position) / \(navigation.loadedCount)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel(
-                            "第 \(navigation.position) 张，已载入 \(navigation.loadedCount) 张"
-                        )
-                }
-
-                Spacer()
-
-                if let assetID = model.primarySelectedAssetID {
-                    MediaFavoriteButton(
-                        state: model.favoriteState(for: assetID),
-                        isVisible: true
-                    ) {
-                        Task { await model.toggleFavorite(assetID: assetID) }
-                    }
-                }
-
-                Button(
-                    model.selectedMediaKind == .video ? "删除当前视频" : "删除当前照片",
-                    systemImage: "trash",
-                    role: .destructive
-                ) {
-                    onDelete()
-                }
-                .disabled(!model.canDeleteSelectedAssetsImmediately)
-                .tint(.red)
-                .accessibilityIdentifier("singlePhotoDeleteButton")
-                .persistentHelp(
-                    model.selectedAssetDeleteDisabledReason
-                        ?? "打开删除确认；文件夹原始媒体将永久删除，Apple Photos 资产将由系统移入“最近删除”。也可按 Delete。"
-                )
-
-                Button("上一张", systemImage: "chevron.left") {
-                    Task { await model.moveSinglePhotoSelection(by: -1) }
-                }
-                .disabled(!navigation.canMovePrevious)
-                .persistentHelp("显示当前列表中的上一张照片。")
-
-                Button("下一张", systemImage: "chevron.right") {
-                    Task { await model.moveSinglePhotoSelection(by: 1) }
-                }
-                .disabled(!navigation.canMoveNext)
-                .persistentHelp("显示当前列表中的下一张照片。")
-            }
-            .buttonStyle(.borderless)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .accessibilityIdentifier("singlePhotoNavigationBar")
-        }
-    }
-}
-
 struct MediaFavoriteButton: View {
+    var motion = InteractionMotion()
     let state: MediaFavoriteState
     let isVisible: Bool
     let action: () -> Void
@@ -17398,6 +18312,8 @@ struct MediaFavoriteButton: View {
             Button(action: action) {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: state.isFavorite ? "heart.fill" : "heart")
+                        .contentTransition(.opacity)
+                        .animation(motion.feedback, value: state.isFavorite)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(state.isFavorite ? Color.red : Color.white)
                         .shadow(color: .black.opacity(0.45), radius: 2)
@@ -17517,27 +18433,17 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
                     .padding(6)
                 }
             }
-            .overlay(alignment: .topTrailing) {
-                MediaFavoriteButton(
-                    state: state.favoriteState,
-                    isVisible: isHovered || isSelected
-                ) {
-                    Task { await model.toggleFavorite(assetID: item.assetID) }
-                }
-                .padding(6)
-            }
             .accessibilityLabel(item.fileName ?? item.mediaKind.displayName)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
         .aspectRatio(thumbnailFrameAspectRatio, contentMode: .fit)
         .contentShape(Rectangle())
-        .gesture(
-            TapGesture(count: 2)
-                .onEnded { onOpen() }
-                .exclusively(
-                    before: TapGesture().onEnded { onSelect() }
-                )
-        )
+        .gesture(TapGesture().onEnded {
+            // macOS selects on the first click. The second click opens that selection.
+            guard (NSApp.currentEvent?.clickCount ?? 1) < 2 else { return }
+            onSelect()
+        })
+        .simultaneousGesture(TapGesture(count: 2).onEnded { onOpen() })
         .accessibilityAddTraits(.isButton)
         .accessibilityValue(isSelected ? "已选择" : "未选择")
         .accessibilityHint(
@@ -17580,6 +18486,15 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
                 Task { await model.toggleFavorite(assetID: item.assetID) }
             }
         }
+        .overlay(alignment: .topTrailing) {
+            MediaFavoriteButton(
+                state: state.favoriteState,
+                isVisible: isHovered || isSelected
+            ) {
+                Task { await model.toggleFavorite(assetID: item.assetID) }
+            }
+            .padding(6)
+        }
         .task(id: thumbnailLoadID) {
             await loadGridThumbnailWhileVisible()
         }
@@ -17606,18 +18521,20 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
         let aspectMode = state.aspectMode
         if let cachedImage = model.cachedThumbnailImage(
             for: item.assetID,
+            contentRevision: item.contentRevision,
             aspectMode: aspectMode
         ) {
             image = cachedImage
             return
         }
         if aspectMode == .square,
-           let cached = model.cachedThumbnailData(for: item.assetID),
+           let cached = model.cachedThumbnailData(for: item.assetID, contentRevision: item.contentRevision),
            let cachedImage = LibraryGridThumbnailImageFactory.image(from: cached)
         {
             model.rememberThumbnailImage(
                 cachedImage,
                 for: item.assetID,
+                contentRevision: item.contentRevision,
                 aspectMode: aspectMode
             )
             image = cachedImage
@@ -17628,17 +18545,16 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
         while !Task.isCancelled {
             switch await model.loadThumbnailResultWithRetry(
                 assetID: item.assetID,
+                contentRevision: item.contentRevision,
                 aspectMode: aspectMode
             ) {
             case let .loaded(data):
                 guard !Task.isCancelled else { return }
                 if let decoded = LibraryGridThumbnailImageFactory.image(from: data) {
-                    if aspectMode == .square {
-                        model.rememberThumbnailData(data, for: item.assetID)
-                    }
                     model.rememberThumbnailImage(
                         decoded,
                         for: item.assetID,
+                        contentRevision: item.contentRevision,
                         aspectMode: aspectMode
                     )
                     image = decoded
@@ -17680,6 +18596,8 @@ private struct AssetThumbnailView: View, @MainActor Equatable {
     private var thumbnailLoadID: AssetThumbnailLoadID {
         return AssetThumbnailLoadID(
             assetID: item.assetID,
+            contentRevision: item.contentRevision,
+            availability: item.availability,
             usesDownloadedCloudPreview: state.usesDownloadedCloudPreview,
             cacheVersion: state.cacheVersion,
             aspectMode: state.aspectMode,
@@ -17779,6 +18697,8 @@ enum VideoDurationText {
 
 private struct AssetThumbnailLoadID: Hashable {
     let assetID: UUID
+    let contentRevision: Int
+    let availability: AssetAvailability
     let usesDownloadedCloudPreview: Bool
     let cacheVersion: Int
     let aspectMode: LibraryThumbnailAspectMode

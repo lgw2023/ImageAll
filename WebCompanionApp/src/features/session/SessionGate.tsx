@@ -14,6 +14,15 @@ export function SessionGate({ children }: { children: ReactNode }) {
       </main>
     );
   }
+  if (session.phase === 'signingOut') {
+    return (
+      <main className="boot-screen" id="main-content" aria-busy="true">
+        <div className="boot-mark" aria-hidden="true" />
+        <h1>当前页面已锁定</h1>
+        <p>正在等待 Mac 确认退出…</p>
+      </main>
+    );
+  }
   if (session.phase === 'unauthenticated') {
     return (
       <AuthenticationScreen

@@ -1,5 +1,5 @@
 import { resolvedMediaKind } from '@/api/contracts/mediaKind';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { useQuery } from '@tanstack/react-query';
 import { Heart, Maximize2, Trash2, X } from 'lucide-react';
@@ -14,6 +14,12 @@ import type {
 } from '@/api/contracts/tag';
 import { errorMessage } from '@/api/errors';
 import { groupTagsByHostCatalog } from '@/features/tags/tagGrouping';
+
+import {
+  freezeGalleryTagDecision,
+  type FrozenGalleryTagDecision,
+  type GalleryTagDecisionResult,
+} from './galleryTagSubmission';
 
 const availabilityCopy: Record<AssetAvailability, string> = {
   available: '可用',
@@ -63,12 +69,7 @@ type GallerySelectionInspectorProps = {
   onDelete: () => void;
   onFavorite: (assetIDs: string[], isFavorite: boolean) => Promise<void>;
   onOpen: (assetID: string) => void;
-  onTagDecision: (
-    tagID: string,
-    assetIDs: string[],
-    action: TagDecisionAction,
-    operationID: string,
-  ) => Promise<boolean>;
+  onTagDecision: (request: FrozenGalleryTagDecision) => Promise<GalleryTagDecisionResult>;
   statusMessage: string;
   tagCatalog: TagSummary[];
   tagGroups: TagGroupSummary[];
@@ -88,11 +89,9 @@ export function GallerySelectionInspector({
   tagGroups,
 }: GallerySelectionInspectorProps) {
   const [returnFocusTagID, setReturnFocusTagID] = useState<string | null>(null);
-  const [retryDecision, setRetryDecision] = useState<{
-    tagID: string;
-    action: TagDecisionAction;
-    operationID: string;
-  } | null>(null);
+  const [retryDecision, setRetryDecision] = useState<FrozenGalleryTagDecision | null>(null);
+  const [tagDecisionFailure, setTagDecisionFailure] = useState('');
+  const submittingTagDecision = useRef(false);
   const singleAsset = assets.length === 1 ? assets[0] : null;
   const detail = useQuery({
     queryKey: ['asset', singleAsset?.id],
@@ -115,14 +114,27 @@ export function GallerySelectionInspector({
     return () => cancelAnimationFrame(frame);
   }, [mutationPending, returnFocusTagID]);
 
-  async function decide(
-    tagID: string,
-    action: TagDecisionAction,
-    operationID: string = crypto.randomUUID(),
-  ) {
-    setReturnFocusTagID(tagID);
-    const succeeded = await onTagDecision(tagID, assetIDs, action, operationID);
-    setRetryDecision(succeeded ? null : { tagID, action, operationID });
+  async function submitDecision(request: FrozenGalleryTagDecision) {
+    if (mutationPending || submittingTagDecision.current) return;
+    submittingTagDecision.current = true;
+    setReturnFocusTagID(request.tagID);
+    setTagDecisionFailure('');
+    try {
+      const result = await onTagDecision(request);
+      setRetryDecision(!result.applied && result.retryable ? request : null);
+      if (!result.applied) setTagDecisionFailure(result.message);
+    } finally {
+      submittingTagDecision.current = false;
+    }
+  }
+
+  function decide(tagID: string, action: TagDecisionAction) {
+    // A second click on the same unresolved decision is a retry, not a new write.
+    const request =
+      retryDecision?.tagID === tagID && retryDecision.action === action
+        ? retryDecision
+        : freezeGalleryTagDecision(tagID, action, assetIDs);
+    return submitDecision(request);
   }
 
   function handleTagKeyboard(tagID: string, event: React.KeyboardEvent<HTMLButtonElement>) {
@@ -335,13 +347,16 @@ export function GallerySelectionInspector({
       ) : null}
 
       {statusMessage ? <p className="context-inspector-message">{statusMessage}</p> : null}
+      {tagDecisionFailure ? (
+        <p className="context-inspector-message" role="status">
+          {tagDecisionFailure}
+        </p>
+      ) : null}
       {retryDecision ? (
         <button
           className="button"
           disabled={mutationPending}
-          onClick={() =>
-            void decide(retryDecision.tagID, retryDecision.action, retryDecision.operationID)
-          }
+          onClick={() => void submitDecision(retryDecision)}
           type="button"
         >
           重试标签决定

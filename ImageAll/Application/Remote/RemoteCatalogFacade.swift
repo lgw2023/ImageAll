@@ -61,13 +61,41 @@ actor RemoteCatalogFacade {
         self.certificateFingerprintSHA256 = certificateFingerprintSHA256
     }
 
-    func capabilities() -> RemoteCapabilities {
+    func capabilities(
+        supportsLocalLibrarySnapshot: Bool = false,
+        supportsMigrationTransfer: Bool = false,
+        supportsMigrationHandoff: Bool = false,
+        supportsRevisionedVideoRanges: Bool = false
+    ) -> RemoteCapabilities {
         RemoteCapabilities(
             hostAppVersion: hostAppVersion,
+            capabilities: RemoteCapability.allCases.filter {
+                $0 != .localLibrarySnapshot && $0 != .localLibraryTagOperations
+                    && $0 != .localLibraryTagChanges
+                    && $0 != .localLibraryCollectionRename
+                    && $0 != .localLibraryCollectionMembership
+                    && $0 != .localLibraryCollectionChanges
+                    && $0 != .localLibraryFavoriteTarget
+                    && $0 != .localLibraryFavoriteChanges
+                    && $0 != .migrationTransfer
+            } + (supportsLocalLibrarySnapshot
+                ? [.localLibrarySnapshot, .localLibraryTagOperations,
+                   .localLibraryTagChanges, .localLibraryCollectionMembership, .localLibraryCollectionRename,
+                   .localLibraryCollectionChanges, .localLibraryFavoriteTarget,
+                   .localLibraryFavoriteChanges] : [])
+                + (supportsMigrationTransfer ? [.migrationTransfer, .migrationResourceVerification] : []),
             listenPort: listenPort,
             usesTLS: usesTLS,
             hostID: hostID,
-            certificateFingerprintSHA256: certificateFingerprintSHA256
+            certificateFingerprintSHA256: certificateFingerprintSHA256,
+            localLibrarySnapshotChunkBytes: supportsLocalLibrarySnapshot
+                ? RemoteLocalLibrarySnapshotChunk.maximumChunkBytes : nil,
+            videoRangeStreamingVersion: supportsRevisionedVideoRanges ? 1 : nil,
+            videoQueryVersion: 1,
+            worldMapMediaScopeVersion: 1,
+            worldMapBackfillMediaScopeVersion: 1,
+            migrationAlbumCatalogVersion: supportsMigrationTransfer ? 1 : nil,
+            migrationHandoffVersion: supportsMigrationHandoff ? 1 : nil
         )
     }
 
@@ -694,11 +722,13 @@ actor RemoteCatalogFacade {
 
     func fetchWorldMapSnapshot(
         bounds: RemoteWorldMapBounds?,
-        maximumClusters: Int = 2_000
+        maximumClusters: Int = 2_000,
+        mediaScope: RemoteWorldMapMediaScope? = nil
     ) throws -> RemoteWorldMapSnapshot {
         let query = WorldMapCatalogQuery(
             bounds: bounds.map(Self.mapWorldMapBounds),
-            maximumClusters: max(1, min(maximumClusters, WorldMapCatalogQuery.maximumClusterLimit))
+            maximumClusters: max(1, min(maximumClusters, WorldMapCatalogQuery.maximumClusterLimit)),
+            mediaScope: mediaScope.flatMap { WorldMapMediaScope(rawValue: $0.rawValue) }
         )
         do {
             let snapshot = try catalog.fetchWorldMapSnapshot(query: query)
@@ -733,7 +763,8 @@ actor RemoteCatalogFacade {
                         fileName: asset.fileName,
                         availability: Self.mapAvailability(detail.availability),
                         contentRevision: detail.contentRevision,
-                        favorite: favoriteStates[asset.assetID].map(Self.mapFavorite)
+                        favorite: favoriteStates[asset.assetID].map(Self.mapFavorite),
+                        mediaKind: asset.mediaKind == .video ? .video : .image
                     )
                 } catch {
                     return RemoteWorldMapAsset(
@@ -741,7 +772,8 @@ actor RemoteCatalogFacade {
                         fileName: asset.fileName,
                         availability: .missing,
                         contentRevision: 0,
-                        favorite: favoriteStates[asset.assetID].map(Self.mapFavorite)
+                        favorite: favoriteStates[asset.assetID].map(Self.mapFavorite),
+                        mediaKind: asset.mediaKind == .video ? .video : .image
                     )
                 }
             }
@@ -756,13 +788,15 @@ actor RemoteCatalogFacade {
         }
     }
 
-    func fetchWorldMapLocationBackfillSnapshots() throws
+    func fetchWorldMapLocationBackfillSnapshots(
+        mediaScope: RemoteWorldMapMediaScope? = nil
+    ) throws
         -> [RemoteWorldMapLocationBackfillSnapshot]
     {
         do {
-            return try catalog.fetchWorldMapLocationBackfillSnapshots().map(
-                Self.mapWorldMapLocationBackfillSnapshot
-            )
+            return try catalog.fetchWorldMapLocationBackfillSnapshots(
+                mediaScope: WorldMapMediaScope(rawValue: (mediaScope ?? .photos).rawValue)!
+            ).map { Self.mapWorldMapLocationBackfillSnapshot($0, mediaScope: mediaScope) }
         } catch {
             throw RemoteAPIError(code: .internalError, message: "位置目录状态读取失败")
         }
@@ -772,23 +806,26 @@ actor RemoteCatalogFacade {
         _ request: RemoteWorldMapLocationBackfillCommandRequest
     ) async throws -> RemoteWorldMapLocationBackfillCommandResponse {
         let catalog = self.catalog
+        let mediaScope = WorldMapMediaScope(rawValue: (request.mediaScope ?? .photos).rawValue)!
         let key = RemoteIdempotencyStore.MutationKey(
             kind: "worldMapLocationBackfill",
             subject: request.sourceID.uuidString.lowercased(),
             assetIDs: [],
-            action: request.action.rawValue
+            action: request.action.rawValue + (mediaScope == .photos ? "" : ":" + mediaScope.rawValue)
         )
         do {
             let (snapshot, replayed): (RemoteWorldMapLocationBackfillSnapshot, Bool) =
                 try await idempotency.perform(operationID: request.operationID, key: key) {
                     switch request.action {
                     case .start:
-                        try catalog.startWorldMapLocationBackfill(sourceID: request.sourceID)
+                        try catalog.startWorldMapLocationBackfill(
+                            sourceID: request.sourceID, mediaScope: mediaScope
+                        )
                     case .cancel:
                         try catalog.cancelWorldMapLocationBackfill(sourceID: request.sourceID)
                     }
                     guard let snapshot = try catalog
-                        .fetchWorldMapLocationBackfillSnapshots()
+                        .fetchWorldMapLocationBackfillSnapshots(mediaScope: mediaScope)
                         .first(where: { $0.sourceID == request.sourceID })
                     else {
                         throw ProductionLibraryWorkspaceError
@@ -802,7 +839,9 @@ actor RemoteCatalogFacade {
                             )
                         }
                     }
-                    return Self.mapWorldMapLocationBackfillSnapshot(snapshot)
+                    return Self.mapWorldMapLocationBackfillSnapshot(
+                        snapshot, mediaScope: request.mediaScope
+                    )
                 }
             return RemoteWorldMapLocationBackfillCommandResponse(
                 operationID: request.operationID,
@@ -811,7 +850,7 @@ actor RemoteCatalogFacade {
             )
         } catch ProductionLibraryWorkspaceError.worldMapLocationBackfillSourceUnavailable,
                 CatalogQueryError.notFound {
-            throw RemoteAPIError(code: .notFound, message: "照片来源当前不可用")
+            throw RemoteAPIError(code: .notFound, message: "媒体来源当前不可用")
         } catch RemoteIdempotencyStore.IdempotencyError.conflict {
             throw RemoteAPIError(code: .conflict, message: "operationID 已用于不同的位置目录操作")
         } catch let error as RemoteAPIError {
@@ -1232,6 +1271,10 @@ actor RemoteCatalogFacade {
             throw RemoteAPIError(code: .notFound, message: "图库瘦身来源维护当前不可用")
         }
         let sourceIDs = Array(Set(request.sourceIDs)).sorted(by: Self.uuidLessThan)
+        guard !sourceIDs.isEmpty,
+              request.action != .initializeSimilarityIndex || sourceIDs.count == 1 else {
+            throw RemoteAPIError(code: .badRequest, message: "图库瘦身分析范围无效")
+        }
         let key = RemoteIdempotencyStore.MutationKey(
             kind: "librarySlimmingSourceMaintenance",
             subject: [request.mediaKind.rawValue, sourceIDs.map(\.uuidString).joined(separator: ",")]
@@ -1240,41 +1283,42 @@ actor RemoteCatalogFacade {
             action: request.action.rawValue
         )
         do {
-            if let prior: RemoteLibrarySlimmingSourceMaintenanceResponse = try await idempotency.replay(
+            let (response, replayed) = try await idempotency.performWithDurableReceipt(
                 operationID: request.operationID,
                 key: key
             ) {
+                let setup = try await librarySlimmingCommands.maintainSources(
+                    LibrarySlimmingSourceMaintenanceCommand(
+                        action: request.action == .refreshCatalog
+                            ? .refreshCatalog : .initializeSimilarityIndex,
+                        mediaKind: Self.mapMediaKind(request.mediaKind),
+                        sourceIDs: sourceIDs
+                    )
+                )
                 return RemoteLibrarySlimmingSourceMaintenanceResponse(
-                    operationID: prior.operationID,
-                    action: prior.action,
-                    mediaKind: prior.mediaKind,
-                    sourceIDs: prior.sourceIDs,
-                    setup: prior.setup,
-                    replayed: true
+                    operationID: request.operationID,
+                    action: request.action,
+                    mediaKind: request.mediaKind,
+                    sourceIDs: sourceIDs,
+                    setup: Self.mapLibrarySlimmingSetup(setup, mediaKind: request.mediaKind),
+                    replayed: false
                 )
             }
-            let setup = try await librarySlimmingCommands.maintainSources(
-                LibrarySlimmingSourceMaintenanceCommand(
-                    action: request.action == .refreshCatalog
-                        ? .refreshCatalog : .initializeSimilarityIndex,
-                    mediaKind: Self.mapMediaKind(request.mediaKind),
-                    sourceIDs: sourceIDs
-                )
+            return RemoteLibrarySlimmingSourceMaintenanceResponse(
+                operationID: response.operationID,
+                action: response.action,
+                mediaKind: response.mediaKind,
+                sourceIDs: response.sourceIDs,
+                setup: response.setup,
+                replayed: replayed
             )
-            let response = RemoteLibrarySlimmingSourceMaintenanceResponse(
-                operationID: request.operationID,
-                action: request.action,
-                mediaKind: request.mediaKind,
-                sourceIDs: sourceIDs,
-                setup: Self.mapLibrarySlimmingSetup(setup, mediaKind: request.mediaKind),
-                replayed: false
+        } catch RemoteIdempotencyStore.DurableReceiptError.unavailable {
+            throw RemoteAPIError(code: .internalError, message: "无法保存来源维护请求，本次未执行。")
+        } catch RemoteIdempotencyStore.DurableReceiptError.outcomeUnknown {
+            throw RemoteAPIError(
+                code: .conflict,
+                message: "来源维护结果未确认。请先在 Mac 查看来源或任务状态，不要重复发起。"
             )
-            try await idempotency.record(
-                operationID: request.operationID,
-                key: key,
-                response: response
-            )
-            return response
         } catch {
             throw Self.mapLibrarySlimmingCommandError(error)
         }
@@ -2287,6 +2331,11 @@ actor RemoteCatalogFacade {
                 restoredAssetCount: restoredAssetCount,
                 replayed: replayed
             )
+        } catch CatalogQueryError.tagUndoConflict {
+            throw RemoteAPIError(
+                code: .conflict,
+                message: "这批标签已被其他操作更改，没有撤销任何一项。请刷新后查看当前决定。"
+            )
         } catch is RemoteIdempotencyStore.IdempotencyError {
             throw RemoteAPIError(code: .conflict, message: "operationID was already used for a different mutation")
         }
@@ -2321,6 +2370,11 @@ actor RemoteCatalogFacade {
                 operationID: request.operationID,
                 restoredAssetCount: restoredAssetCount,
                 replayed: replayed
+            )
+        } catch CatalogQueryError.tagUndoConflict {
+            throw RemoteAPIError(
+                code: .conflict,
+                message: "这批标签已被其他操作更改，没有撤销任何一项。请刷新后查看当前决定。"
             )
         } catch is RemoteIdempotencyStore.IdempotencyError {
             throw RemoteAPIError(
@@ -2817,6 +2871,7 @@ actor RemoteCatalogFacade {
             sourceName: item.sourceDisplayName,
             fileName: item.fileName,
             mediaType: item.mediaType,
+            mediaKind: item.mediaKind == .video ? .video : .image,
             availability: mapAvailability(item.availability),
             contentRevision: item.contentRevision,
             acceptedTagCount: item.acceptedTagCount,
@@ -2844,6 +2899,7 @@ actor RemoteCatalogFacade {
             fileName: detail.fileName,
             relativePath: detail.relativePath,
             mediaType: detail.mediaType,
+            mediaKind: detail.mediaKind == .video ? .video : .image,
             availability: mapAvailability(detail.availability),
             contentRevision: detail.contentRevision,
             acceptedTagCount: detail.acceptedTagCount,
@@ -2854,6 +2910,10 @@ actor RemoteCatalogFacade {
             width: detail.width,
             height: detail.height,
             durationMs: detail.durationMs,
+            videoTechnicalMetadata: detail.videoTechnicalMetadata.map {
+                RemoteVideoTechnicalMetadata(codec: $0.codec, nominalFrameRate: $0.nominalFrameRate,
+                                             estimatedDataRate: $0.estimatedDataRate, audioTrackCount: $0.audioTrackCount)
+            },
             fingerprintSizeBytes: detail.fingerprintSizeBytes,
             favorite: mapFavorite(favorite),
             tags: detail.tags.map(mapInspectorTagState),
@@ -2990,6 +3050,8 @@ actor RemoteCatalogFacade {
             },
             mediaKinds: request.mediaKinds.map(Self.mapMediaKind),
             mediaTypes: request.mediaTypes,
+            videoDuration: request.videoDuration.flatMap { VideoDurationFilter(rawValue: $0.rawValue) } ?? .any,
+            videoOrientation: request.videoOrientation.flatMap { VideoOrientationFilter(rawValue: $0.rawValue) } ?? .any,
             tagPresence: {
                 switch request.tagPresence {
                 case .any: .any
@@ -3029,7 +3091,8 @@ actor RemoteCatalogFacade {
             maximumAssets: max(
                 1,
                 min(query.maximumAssets, WorldMapCatalogSelectionQuery.maximumAssetLimit)
-            )
+            ),
+            mediaScope: query.mediaScope.flatMap { WorldMapMediaScope(rawValue: $0.rawValue) }
         )
     }
 
@@ -3048,7 +3111,8 @@ actor RemoteCatalogFacade {
                     north: $0.north
                 )
             },
-            maximumAssets: query.maximumAssets
+            maximumAssets: query.maximumAssets,
+            mediaScope: query.mediaScope.flatMap { RemoteWorldMapMediaScope(rawValue: $0.rawValue) }
         )
     }
 
@@ -3068,7 +3132,8 @@ actor RemoteCatalogFacade {
     }
 
     private static func mapWorldMapLocationBackfillSnapshot(
-        _ snapshot: WorldMapLocationBackfillSnapshot
+        _ snapshot: WorldMapLocationBackfillSnapshot,
+        mediaScope: RemoteWorldMapMediaScope? = nil
     ) -> RemoteWorldMapLocationBackfillSnapshot {
         RemoteWorldMapLocationBackfillSnapshot(
             sourceID: snapshot.sourceID,
@@ -3099,7 +3164,8 @@ actor RemoteCatalogFacade {
                 )
             },
             canStart: snapshot.canStart,
-            canCancel: snapshot.canCancel
+            canCancel: snapshot.canCancel,
+            mediaScope: mediaScope
         )
     }
 
@@ -3361,6 +3427,7 @@ actor RemoteCatalogFacade {
         switch problem {
         case .sourceAuthorizationRequired: .sourceAuthorizationRequired
         case .sourceAuthorizationInvalid: .sourceAuthorizationInvalid
+        case .migrationProtected: .unknown // Older clients still receive the precise message below.
         case .sourceChanged: .sourceChanged
         case .photosAuthorizationRequired: .photosAuthorizationRequired
         case .photosAssetNotFound: .photosAssetNotFound
@@ -3397,6 +3464,7 @@ actor RemoteCatalogFacade {
         switch problem {
         case .sourceAuthorizationRequired: "需要文件夹回收权限"
         case .sourceAuthorizationInvalid: "原有文件夹回收权限已失效"
+        case .migrationProtected: "迁移归档、恢复副本或备份受保护，未执行删除"
         case .sourceChanged: "来源文件已变化，已停止处理以避免误删"
         case .photosAuthorizationRequired: "需要 Apple Photos 完整读写权限"
         case .photosAssetNotFound: "Photos 中已找不到同一媒体，未提交删除"
@@ -3427,6 +3495,8 @@ actor RemoteCatalogFacade {
             return switch entry.problem {
             case .sourceAuthorizationRequired, .sourceAuthorizationInvalid:
                 "原文件未因本次失败而被修改"
+            case .migrationProtected:
+                "此目录不能通过图库瘦身清理；重复分析不会解除保护"
             case .sourceChanged:
                 "原文件未删除；刷新来源并重新分析后再试"
             case .photosAuthorizationRequired,
@@ -3460,6 +3530,8 @@ actor RemoteCatalogFacade {
             "文件操作尚未开始，原文件没有修改。请更新来源回收权限后回到分析结果重试；也可以移除这条失败记录。"
         case .sourceAuthorizationInvalid:
             "已保存的来源回收权限失效。请重新选择原来源更新权限，再回到分析结果重试。"
+        case .migrationProtected:
+            "迁移归档、恢复副本或备份受保护，原文件未删除。重复分析不会解除保护。"
         case .sourceChanged:
             "目录中的文件与分析时记录不一致，ImageAll 已停止删除以避免误删。请刷新来源、等待完成、重新分析后再试。"
         case .photosAuthorizationRequired:
@@ -4528,6 +4600,10 @@ actor RemoteCatalogFacade {
         case .fileModifiedNewest: .fileModifiedNewest
         case .fileModifiedOldest: .fileModifiedOldest
         case .fileNameAscending: .fileNameAscending
+        case .durationShortest: .durationShortest
+        case .durationLongest: .durationLongest
+        case .fileSizeSmallest: .fileSizeSmallest
+        case .fileSizeLargest: .fileSizeLargest
         }
     }
 

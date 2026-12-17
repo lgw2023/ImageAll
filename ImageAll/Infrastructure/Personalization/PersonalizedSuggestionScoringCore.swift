@@ -13,6 +13,26 @@ enum PersonalizedSuggestionScoringCore {
         let contentRevision: Int
     }
 
+    /// These published models explicitly use the legacy representation. A new
+    /// video input needs a separately selected and persisted model identity.
+    static func validateIdentity(_ payload: FeatureVectorPayload, assetID: UUID,
+                                 representation: PersonalizationRepresentation = .legacy) throws {
+        let identity = payload.identity
+        guard identity.assetID == assetID,
+              identity.provider == PersonalizationConstants.provider,
+              identity.requestRevision == PersonalizationConstants.requestRevision,
+              identity.preprocessingRevision == representation.preprocessingRevision else {
+            throw PersonalizedSuggestionError.incompatibleFeatureIdentity
+        }
+        if let evidence = payload.videoEvidence {
+            guard representation == .videoMultiFrame,
+                  evidence.isValid(assetID: assetID, revision: identity.contentRevision),
+                  evidence.vectorSHA256 == payload.vectorSHA256 else {
+                throw PersonalizedSuggestionError.incompatibleFeatureIdentity
+            }
+        }
+    }
+
     static func decode(_ payload: FeatureVectorPayload) throws -> [Float] {
         guard payload.elementCount > 0,
               payload.vectorData.count == payload.elementCount * MemoryLayout<Float>.size
@@ -54,12 +74,14 @@ enum PersonalizedSuggestionScoringCore {
 
     static func registrations(
         positives: [LoadedSample],
-        negatives: [LoadedSample]
+        negatives: [LoadedSample],
+        representation: PersonalizationRepresentation = .legacy
     ) -> [ModelSampleRegistration] {
         positives.enumerated().map { index, sample in
             ModelSampleRegistration(
                 identity: FeatureIdentity(
                     assetID: sample.assetID,
+                    preprocessingRevision: representation.preprocessingRevision,
                     contentRevision: sample.contentRevision
                 ),
                 role: .positive,
@@ -69,6 +91,7 @@ enum PersonalizedSuggestionScoringCore {
             ModelSampleRegistration(
                 identity: FeatureIdentity(
                     assetID: sample.assetID,
+                    preprocessingRevision: representation.preprocessingRevision,
                     contentRevision: sample.contentRevision
                 ),
                 role: .negative,

@@ -18,7 +18,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { fetchSources } from '@/api/assets';
 import { fetchCapabilities } from '@/api/capabilities';
 import type { ReviewDecisionAction } from '@/api/contracts/review';
-import { errorMessage } from '@/api/errors';
+import { APIError, errorMessage } from '@/api/errors';
 import { fetchGeneralSettings } from '@/api/management';
 import {
   applyReviewDecision,
@@ -36,6 +36,7 @@ import {
   formatSuggestionScore,
   reviewItemKey,
   reviewOriginLabels,
+  reviewQueueEmptyState,
   reviewTaskStatusText,
 } from './reviewPresentation';
 import { ReviewSinglePhotoDialog } from './ReviewSinglePhotoDialog';
@@ -303,6 +304,20 @@ function ReviewOverview({
   );
 }
 
+type ReviewDecisionIntent = { assetIDs: string[]; action: ReviewDecisionAction };
+
+function reviewDecisionResultUnconfirmed(error: unknown): boolean {
+  if (error instanceof APIError) {
+    // A transport failure, gateway timeout, server error, or unreadable 2xx
+    // can arrive after the host applied the decision.
+    const { status } = error;
+    return status === 0 || status === 408 || (status >= 500 && status < 600)
+      || (status >= 200 && status < 300);
+  }
+  // Reading or decoding the successful response body can also fail.
+  return error instanceof SyntaxError || error instanceof TypeError;
+}
+
 function ReviewQueue({
   tagID,
   sourceIDs,
@@ -322,24 +337,25 @@ function ReviewQueue({
   const [dismissed, setDismissed] = useScopedSet(queueScopeKey);
   const [message, setMessage] = useState('');
   const [undoID, setUndoID] = useState<string | null>(null);
+  const [retryDecision, setRetryDecision] = useState<ReviewDecisionIntent | null>(null);
+  const unconfirmedDecisions = useRef(new Map<string, { operationID: string; assetIDs: string[] }>());
+  const decisionInFlight = useRef(false);
   const [activeItemKey, setActiveItemKey] = useState<string | null>(null);
   const [previewItemKey, setPreviewItemKey] = useState<string | null>(null);
   const overview = useQuery({
     queryKey: ['review-overview', sourceScopeKey],
     queryFn: ({ signal }) => fetchReviewOverview(sourceIDs, signal, mediaKind),
-    placeholderData: (previous) => previous,
   });
   const queue = useInfiniteQuery({
     queryKey: ['review-queue', tagID, sourceScopeKey],
     queryFn: ({ pageParam, signal }) => fetchReviewQueue(tagID, sourceIDs, pageParam, signal, mediaKind),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor ?? undefined,
-    placeholderData: (previous) => previous,
   });
   const items = useMemo(
     () =>
       (queue.data?.pages.flatMap((page) => page.items) ?? []).filter(
-        (item) => !dismissed.has(item.assetID),
+        (item) => !dismissed.has(item.assetID.toLowerCase()),
       ),
     [dismissed, queue.data],
   );
@@ -355,28 +371,112 @@ function ReviewQueue({
     ? items.findIndex((item) => reviewItemKey(item) === previewItemKey)
     : -1;
   const previewItem = previewIndex >= 0 ? items[previewIndex] : null;
-  const tagOverview = overview.data?.tags.find((tag) => tag.id === tagID) ?? null;
+  const tagOverview = overview.isSuccess && !overview.isPlaceholderData
+    ? overview.data.tags.find((tag) => tag.id === tagID)
+    : undefined;
+  const queueLoading = queue.isPending || queue.isPlaceholderData;
+  const refreshingScope = queue.isFetching && !queue.isFetchingNextPage;
+  async function reconcileReviewQueue() {
+    void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+    const updated = await queue.refetch();
+    if (updated.isSuccess) setDismissed(new Set());
+    return updated.isSuccess;
+  }
+
   const decision = useMutation({
-    mutationFn: ({ assetIDs, action }: { assetIDs: string[]; action: ReviewDecisionAction }) =>
-      applyReviewDecision(tagID, assetIDs, action),
-    onSuccess: (response, variables) => {
-      setDismissed((current) => new Set([...current, ...variables.assetIDs]));
+    mutationFn: async (intent: ReviewDecisionIntent & {
+      key: string;
+      operationID: string;
+      retry: boolean;
+    }) => {
+      const { assetIDs, action, key, operationID } = intent;
+      try {
+        const receipt = await applyReviewDecision(tagID, assetIDs, action, operationID);
+        if (receipt.appliedAssetCount <= assetIDs.length) {
+          unconfirmedDecisions.current.delete(key);
+          if (!receipt.replayed && receipt.appliedAssetCount > 0) {
+            // A newer confirmed write can supersede an older unknown request.
+            // With a partial count the affected IDs are unknown, so invalidate
+            // every old intent overlapping the newer requested set.
+            const affected = new Set(assetIDs);
+            for (const [oldKey, old] of unconfirmedDecisions.current) {
+              if (old.assetIDs.some((id) => affected.has(id))) {
+                unconfirmedDecisions.current.delete(oldKey);
+              }
+            }
+          }
+        }
+        return receipt;
+      } catch (error) {
+        if (!reviewDecisionResultUnconfirmed(error)) unconfirmedDecisions.current.delete(key);
+        throw error;
+      }
+    },
+    onSuccess: async (response, variables) => {
+      const requested = variables.assetIDs.length;
+      const applied = response.appliedAssetCount;
       setSelected(new Set());
-      setUndoID(response.undoID);
-      setMessage(`已处理 ${String(response.appliedAssetCount)} 项建议。`);
-      void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+      if (applied === requested) {
+        setUndoID(response.undoID);
+        if (variables.retry || response.replayed) {
+          // A replay proves what happened to the original request, not which
+          // suggestions are still pending after any later edits.
+          const confirmed = `Mac 已确认该请求处理 ${String(applied)} 项建议。`;
+          setMessage(confirmed);
+          const updated = await reconcileReviewQueue();
+          if (updated) setMessage(`${confirmed}已重新读取当前队列。`);
+        } else {
+          setDismissed((current) => new Set([...current, ...variables.assetIDs]));
+          setMessage(`已处理 ${String(applied)} 项建议。`);
+          void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+        }
+        return;
+      }
+
+      // The receipt gives a count, not an asset list. The latest server queue
+      // decides which items remain; don't locally hide or advance past them.
+      setUndoID(applied > 0 && applied < requested ? response.undoID : null);
+      if (applied > requested) setRetryDecision({ assetIDs: variables.assetIDs, action: variables.action });
+      const result =
+        applied > requested
+          ? 'Mac 回报的处理数量与请求不符，结果未确认。'
+          : applied === 0
+            ? 'Mac 未确认处理任何一项建议。'
+            : `Mac 确认处理 ${String(applied)} / ${String(requested)} 项，未说明具体项目。`;
+      setMessage(result);
+      const updated = await reconcileReviewQueue();
+      if (updated) setMessage(`${result}已重新读取当前队列。`);
     },
   });
   const undo = useMutation({
     mutationFn: (id: string) => undoReviewDecision(id),
-    onSuccess: (response) => {
-      setDismissed(new Set());
-      setUndoID(null);
-      setMessage(`已撤销并恢复 ${String(response.restoredAssetCount)} 项。`);
-      void queryClient.invalidateQueries({ queryKey: ['review-queue', tagID] });
-      void queryClient.invalidateQueries({ queryKey: ['review-overview'] });
+    onSuccess: async (response, id) => {
+      setUndoID((current) => current === id ? null : current);
+      setSelected(new Set());
+      const result = response.restoredAssetCount > 0
+        ? `已撤销并恢复 ${String(response.restoredAssetCount)} 项。`
+        : 'Mac 未确认恢复任何一项建议。';
+      setMessage(result);
+      await reconcileReviewQueue();
+    },
+    onError: async (error, id) => {
+      const terminal = error instanceof APIError && (error.status === 409 || error.status === 404);
+      if (!terminal) {
+        setMessage(errorMessage(error));
+        return;
+      }
+      setUndoID((current) => current === id ? null : current);
+      setSelected(new Set());
+      const result = error.status === 409
+        ? `未撤销：${errorMessage(error)}`
+        : '未撤销：这次撤销已过期。';
+      setMessage(result);
+      const updated = await reconcileReviewQueue();
+      if (updated) setMessage(`${result}已重新读取当前队列。`);
     },
   });
+
+  const pending = decision.isPending || undo.isPending || queueLoading || queue.isError || refreshingScope;
 
   const apply = useCallback(
     async (
@@ -385,30 +485,49 @@ function ReviewQueue({
       continueFromItemKey: string | null = null,
       keepPreviewOpen = false,
     ) => {
-      if (!assetIDs.length) return;
-      const uniqueAssetIDs = [...new Set(assetIDs)];
+      if (pending || decisionInFlight.current || !assetIDs.length) return;
+      const uniqueAssetIDs = [...new Set(assetIDs.map((id) => id.toLowerCase()))].sort();
+      const requestedIDs = new Set(uniqueAssetIDs);
       const currentIndex = continueFromItemKey
         ? items.findIndex((item) => reviewItemKey(item) === continueFromItemKey)
         : -1;
-      const remaining = items.filter((item) => !uniqueAssetIDs.includes(item.assetID));
+      const remaining = items.filter((item) => !requestedIDs.has(item.assetID.toLowerCase()));
       const continuation =
         currentIndex >= 0
-          ? (items.slice(currentIndex + 1).find((item) => !uniqueAssetIDs.includes(item.assetID)) ??
-            items.slice(0, currentIndex).find((item) => !uniqueAssetIDs.includes(item.assetID)) ??
+          ? (items.slice(currentIndex + 1).find((item) => !requestedIDs.has(item.assetID.toLowerCase())) ??
+            items.slice(0, currentIndex).find((item) => !requestedIDs.has(item.assetID.toLowerCase())) ??
             null)
           : null;
+      const key = JSON.stringify([tagID, sourceScopeKey, uniqueAssetIDs, action]);
+      const previousID = unconfirmedDecisions.current.get(key)?.operationID;
+      const operationID = previousID ?? crypto.randomUUID();
+      const retry = previousID !== undefined;
+      unconfirmedDecisions.current.set(key, { operationID, assetIDs: uniqueAssetIDs });
+      decisionInFlight.current = true;
+      setRetryDecision(null);
       setMessage('');
       try {
-        await decision.mutateAsync({ assetIDs: uniqueAssetIDs, action });
+        const response = await decision.mutateAsync({
+          assetIDs: uniqueAssetIDs, action, key, operationID, retry,
+        });
+        if (retry || response.replayed || response.appliedAssetCount !== uniqueAssetIDs.length) return;
         const nextItem = continuation ?? remaining[0] ?? null;
         const nextItemKey = nextItem ? reviewItemKey(nextItem) : null;
         setActiveItemKey(nextItemKey);
         if (keepPreviewOpen) setPreviewItemKey(nextItemKey);
       } catch (error) {
-        setMessage(errorMessage(error));
+        if (unconfirmedDecisions.current.get(key)?.operationID === operationID) {
+          setRetryDecision({ assetIDs: uniqueAssetIDs, action });
+          const verb = action === 'accept' ? '接受' : action === 'reject' ? '拒绝' : '清除';
+          setMessage(`Mac 未确认“${verb} ${String(uniqueAssetIDs.length)} 项”的结果（${errorMessage(error)}）。重试将沿用原请求编号。`);
+        } else {
+          setMessage(errorMessage(error));
+        }
+      } finally {
+        decisionInFlight.current = false;
       }
     },
-    [decision, items],
+    [decision, items, pending, sourceScopeKey, tagID],
   );
 
   const moveActive = useCallback(
@@ -436,7 +555,8 @@ function ReviewQueue({
       const nextItemKey = nextItem ? reviewItemKey(nextItem) : null;
       setActiveItemKey(nextItemKey);
       if (showPreview) setPreviewItemKey(nextItemKey);
-      setMessage('已将当前项目留到稍后处理。');
+      setRetryDecision(null);
+      setMessage('稍后处理：本项仍待审核，未提交接受或拒绝。');
     },
     [activeIndex, items],
   );
@@ -449,7 +569,7 @@ function ReviewQueue({
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
-      if (previewItemKey) return;
+      if (queueLoading || previewItemKey) return;
       const target = event.target as HTMLElement | null;
       if (target?.matches('input, select, textarea, button, a')) return;
       const key = event.key.toLowerCase();
@@ -458,6 +578,7 @@ function ReviewQueue({
       const currentItemKey = current ? reviewItemKey(current) : null;
       const currentIDs = selected.size ? [...selected] : current ? [current.assetID] : [];
       if ((event.metaKey || event.ctrlKey) && key === 'a') {
+        if (pending) return;
         setSelected(new Set(items.map((item) => item.assetID)));
       } else if (key === 'p') {
         void apply(currentIDs, 'accept', currentItemKey);
@@ -478,32 +599,40 @@ function ReviewQueue({
     deferAsset,
     items,
     moveActive,
+    pending,
     previewItemKey,
+    queueLoading,
     resolvedActiveItemKey,
     selected,
     setSelected,
   ]);
 
-  if (queue.isPending)
+  if (queueLoading)
     return (
       <div className="workspace-state" role="status">
         正在载入审查队列…
       </div>
     );
-  if (queue.isError) {
+  if (queue.isError && queue.data === undefined) {
     return (
       <div className="workspace-state workspace-state-error" role="alert">
         <strong>无法载入审查队列</strong>
         <p>{errorMessage(queue.error)}</p>
-        <button className="button" onClick={() => void queue.refetch()} type="button">
+        <button className="button" onClick={() => void reconcileReviewQueue()} type="button">
           重试
         </button>
       </div>
     );
   }
 
-  const refreshingScope = queue.isFetching && !queue.isFetchingNextPage;
-  const pending = decision.isPending || undo.isPending || refreshingScope;
+  const emptyState = reviewQueueEmptyState({
+    queueRefresh: queue.isError ? 'failed' : refreshingScope ? 'loading' : 'idle',
+    overviewRead: overview.isFetching || overview.isPending || overview.isPlaceholderData
+      ? 'loading'
+      : overview.isError ? 'failed' : 'ready',
+    tag: tagOverview,
+    hasNextPage: queue.hasNextPage,
+  });
   const updateView = (key: 'density' | 'aspect', value: string | null) => {
     const next = new URLSearchParams(viewParameters);
     if (value === null) next.delete(key);
@@ -575,9 +704,18 @@ function ReviewQueue({
         </div>
       </header>
 
-      {refreshingScope ? (
+      {queue.isError ? (
+        <div className="workspace-state workspace-state-error" role="alert">
+          <strong>审查队列刷新失败</strong>
+          <p>{errorMessage(queue.error)}</p>
+          <p>保留上次载入的页面；重新读取前不能提交决定。</p>
+          <button className="button" onClick={() => void reconcileReviewQueue()} type="button">
+            重试刷新
+          </button>
+        </div>
+      ) : refreshingScope ? (
         <p className="review-scope-refresh" role="status">
-          正在切换来源范围…
+          正在刷新待审队列…
         </p>
       ) : null}
 
@@ -615,6 +753,7 @@ function ReviewQueue({
                 <label className="review-select">
                   <input
                     checked={checked}
+                    disabled={pending}
                     onChange={() =>
                       setSelected((current) => {
                         const next = new Set(current);
@@ -672,35 +811,26 @@ function ReviewQueue({
           })}
         </div>
       ) : (
-        <div className="workspace-state">
-          {tagOverview?.taskStatus === 'running' || tagOverview?.taskStatus === 'waiting' ? (
-            <ScanSearch aria-hidden="true" size={26} />
-          ) : (
+        <div className="workspace-state" role={emptyState.kind === 'error' ? 'alert' : 'status'}>
+          {emptyState.kind === 'empty' ? (
             <Check aria-hidden="true" size={26} />
+          ) : (
+            <ScanSearch aria-hidden="true" size={26} />
           )}
-          <strong>
-            {overview.isPending
-              ? '正在确认队列状态'
-              : tagOverview?.taskStatus === 'running' || tagOverview?.taskStatus === 'waiting'
-                ? '建议仍在生成'
-                : tagOverview?.pendingSuggestionCount
-                  ? '当前已载入页面没有可见项目'
-                  : '当前没有待审建议'}
-          </strong>
-          <p>
-            {overview.isError
-              ? 'Host 状态暂时不可用；可重试队列或返回概览。'
-              : tagOverview?.taskStatus === 'running' || tagOverview?.taskStatus === 'waiting'
-                ? '任务继续运行时，新建议会进入待审队列。'
-                : '返回概览选择其他标签，或等待下一次建议任务。'}
-          </p>
+          <strong>{emptyState.title}</strong>
+          <p>{emptyState.hint}</p>
+          {emptyState.kind === 'error' ? (
+            <button className="button" onClick={() => void overview.refetch()} type="button">
+              重试读取概览
+            </button>
+          ) : null}
         </div>
       )}
 
       {queue.hasNextPage ? (
         <button
           className="button load-more-button"
-          disabled={queue.isFetchingNextPage}
+          disabled={queue.isFetchingNextPage || queue.isError}
           onClick={() => void queue.fetchNextPage()}
           type="button"
         >
@@ -736,15 +866,21 @@ function ReviewQueue({
       {message ? (
         <div className="action-toast" role="status">
           <span>{message}</span>
-          {undoID ? (
+          {retryDecision ? (
             <button
               className="button"
-              disabled={undo.isPending}
-              onClick={() =>
-                void undo
-                  .mutateAsync(undoID)
-                  .catch((error: unknown) => setMessage(errorMessage(error)))
-              }
+              disabled={pending}
+              onClick={() => void apply(retryDecision.assetIDs, retryDecision.action)}
+              type="button"
+            >
+              <RotateCcw aria-hidden="true" size={14} /> 重试同一决定
+            </button>
+          ) : null}
+          {undoID && !retryDecision ? (
+            <button
+              className="button"
+              disabled={pending}
+              onClick={() => undo.mutate(undoID)}
               type="button"
             >
               <RotateCcw aria-hidden="true" size={14} /> 撤销
@@ -753,7 +889,10 @@ function ReviewQueue({
           <button
             aria-label="关闭消息"
             className="icon-button"
-            onClick={() => setMessage('')}
+            onClick={() => {
+              setMessage('');
+              setRetryDecision(null);
+            }}
             type="button"
           >
             ×

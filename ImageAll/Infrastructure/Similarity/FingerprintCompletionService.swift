@@ -2,11 +2,26 @@ import CryptoKit
 import Foundation
 import GRDB
 
+enum SimilarityFingerprintSQL {
+    static let completedCondition = """
+        length(p.content_sha256) = 32
+        AND length(p.perceptual_hash) = 8
+        AND length(p.verification_signature) = 768
+        AND p.pixel_width > 0 AND p.pixel_height > 0
+        AND p.content_digest_origin IN (
+            '\(AssetContentDigestOrigin.verifiedOriginalBytes.rawValue)',
+            '\(AssetContentDigestOrigin.visualDerivative.rawValue)',
+            '\(AssetContentDigestOrigin.unverifiedLegacy.rawValue)'
+        )
+        """
+}
+
 struct FingerprintCompletionService: FingerprintCompletionPort {
     let database: CatalogDatabase
     let sourceAccess: FolderReconcileSourceAccessService
     let sourceReader: DerivedImageSourceReader
     let photosOriginals: (any PhotosOriginalContentPort)?
+    let photosVideoOriginals: (any PhotosOriginalVideoContentPort)?
     let photosOriginalCache: PhotosOriginalCacheService?
     let photosFeatureImages: (any PhotosFeaturePrintImagePort)?
     let downloadedPreviews: (any DownloadedPreviewCachePort)?
@@ -20,6 +35,7 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
         sourceAccess: FolderReconcileSourceAccessService,
         sourceReader: DerivedImageSourceReader = DerivedImageSourceReader(),
         photosOriginals: (any PhotosOriginalContentPort)? = nil,
+        photosVideoOriginals: (any PhotosOriginalVideoContentPort)? = nil,
         photosOriginalCache: PhotosOriginalCacheService? = nil,
         photosFeatureImages: (any PhotosFeaturePrintImagePort)? = nil,
         downloadedPreviews: (any DownloadedPreviewCachePort)? = nil,
@@ -33,6 +49,7 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
         self.sourceAccess = sourceAccess
         self.sourceReader = sourceReader
         self.photosOriginals = photosOriginals
+        self.photosVideoOriginals = photosVideoOriginals ?? (photosOriginals as? any PhotosOriginalVideoContentPort)
         self.photosOriginalCache = photosOriginalCache
         self.photosFeatureImages = photosFeatureImages
         self.downloadedPreviews = downloadedPreviews
@@ -42,12 +59,87 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
         self.videoPosterGenerator = videoPosterGenerator
     }
 
+    func completeExplicitAnalysisAsset(assetID: UUID, checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void) throws {
+        try completeExplicitAnalysisAsset(assetID: assetID, includePhotosOriginals: false,
+            checkCancellation: checkCancellation, onByteProgress: onByteProgress)
+    }
+
+    func completeExplicitAnalysisAsset(assetID: UUID, includePhotosOriginals: Bool,
+        checkCancellation: () throws -> Void, onByteProgress: (Int64, Int64) -> Void) throws {
+        try checkCancellation()
+        if includePhotosOriginals, let photosVideoOriginals,
+           try loadLocatorKind(assetID: assetID) == .photos,
+           try loadPhotosContext(assetID: assetID).mediaKind == .video {
+            try PhotosOriginalVideoDigestService(database: database, reader: photosVideoOriginals, clock: clock)
+                .complete(assetID: assetID, checkCancellation: checkCancellation, onByteProgress: onByteProgress)
+        }
+        if let context = try assetRepository.fetchGenerationContext(assetID: assetID),
+           context.mediaKind == .video, context.locatorKind == AssetLocatorKind.file.rawValue {
+            let originals = OriginalVideoDigestService(database: database, sourceAccess: sourceAccess, clock: clock)
+            _ = try originals.completeFolderVideo(assetID: assetID,
+                checkCancellation: checkCancellation, onProgress: onByteProgress)
+        }
+        try checkCancellation()
+        _ = try completeAsset(assetID: assetID)
+    }
+
     func completeAsset(assetID: UUID) throws -> AssetContentFingerprint {
         switch try loadLocatorKind(assetID: assetID) {
         case .file:
             return try completeFolderAsset(assetID: assetID)
         case .photos:
             return try completePhotosAsset(assetID: assetID)
+        }
+    }
+
+    func completedAssetIDs(in assetIDs: [UUID]) throws -> Set<UUID> {
+        guard !assetIDs.isEmpty, database.pool === assetRepository.database.pool else { return [] }
+        let batchSize = 128
+        return try database.pool.read { db in
+            var completed = Set<UUID>()
+            for offset in stride(from: 0, to: assetIDs.count, by: batchSize) {
+                let keys = assetIDs[offset..<min(offset + batchSize, assetIDs.count)].map { $0.uuidString.lowercased() }
+                let values = Array(repeating: "(?)", count: keys.count).joined(separator: ",")
+                // Drive the join with the requested IDs. The digest-origin index
+                // can otherwise make each batch visit the entire fingerprint table.
+                let rows = try Row.fetchCursor(db, sql: """
+                    WITH requested(id) AS (VALUES \(values))
+                    SELECT a.id, a.locator_kind
+                    FROM requested r
+                    CROSS JOIN asset a ON a.id = r.id
+                    CROSS JOIN asset_similarity_fingerprint p ON p.asset_id = a.id
+                    CROSS JOIN source s ON s.id = a.source_id
+                    WHERE a.locator_state = 'current' AND a.availability = 'available'
+                      AND p.content_revision = a.content_revision
+                      AND p.algo_version = CASE a.media_kind WHEN 'video' THEN ? ELSE ? END
+                      AND \(SimilarityFingerprintSQL.completedCondition)
+                      AND (a.locator_kind = 'file' OR (
+                          a.locator_kind = 'photos' AND s.kind = 'photos' AND s.state = 'active'
+                          AND a.photos_local_identifier IS NOT NULL
+                          AND (a.media_kind = 'video' OR p.content_digest_origin = ?)
+                      ))
+                    """, arguments: StatementArguments(keys + [
+                        IdenticalDuplicatePolicy.videoPosterPerceptualAlgoVersion,
+                        IdenticalDuplicatePolicy.perceptualAlgoVersion,
+                        AssetContentDigestOrigin.verifiedOriginalBytes.rawValue,
+                    ]))
+                var folderKeys: [String] = []
+                while let row = try rows.next() {
+                    let key: String = row["id"]
+                    if (row["locator_kind"] as String) == AssetLocatorKind.file.rawValue {
+                        folderKeys.append(key)
+                    } else if let assetID = UUID(uuidString: key) {
+                        completed.insert(assetID)
+                    }
+                }
+                for context in try assetRepository.fetchGenerationContexts(db, assetKeys: folderKeys)
+                    where context.isEligibleForGeneration
+                {
+                    completed.insert(context.assetID)
+                }
+            }
+            return completed
         }
     }
 
@@ -384,12 +476,9 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
                     p.content_revision
                 FROM asset_similarity_fingerprint p
                 WHERE p.asset_id = ?
-                  AND p.content_sha256 IS NOT NULL
-                  AND p.verification_signature IS NOT NULL
-                  AND p.pixel_width IS NOT NULL
-                  AND p.pixel_height IS NOT NULL
                   AND p.content_revision = ?
                   AND p.algo_version = ?
+                  AND \(SimilarityFingerprintSQL.completedCondition)
                 """,
                 arguments: [
                     assetID.uuidString.lowercased(),
@@ -410,14 +499,6 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
             let pixelWidth: Int = row["pixel_width"]
             let pixelHeight: Int = row["pixel_height"]
             let algo: String = row["algo_version"]
-            guard sha256.count == 32,
-                  perceptual.count == 8,
-                  verification.count == 768,
-                  pixelWidth > 0,
-                  pixelHeight > 0
-            else {
-                return nil
-            }
             return AssetContentFingerprint(
                 assetID: assetID,
                 contentRevision: contentRevision,
@@ -831,6 +912,9 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
                     (resource_id IS NULL AND ? IS NULL)
                     OR resource_id = ?
                   )
+                  AND EXISTS (
+                    SELECT 1 FROM asset WHERE id = file_fingerprint.asset_id AND content_revision = ?
+                  )
                 """,
                 arguments: [
                     fileSHA256,
@@ -839,6 +923,7 @@ struct FingerprintCompletionService: FingerprintCompletionPort {
                     expectedModifiedAtNs,
                     expectedResourceID,
                     expectedResourceID,
+                    contentRevision,
                 ]
             )
             guard db.changesCount == 1 else {

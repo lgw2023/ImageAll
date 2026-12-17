@@ -17,6 +17,8 @@ struct FolderMediaMetadata: Equatable, Sendable {
     let width: Int?
     let height: Int?
     let mediaCreatedAtMs: Int64?
+    let videoTechnicalMetadata: VideoTechnicalMetadata?
+    let videoMetadataVersion: Int
     let location: AssetLocationCoordinate?
     let sizeBytes: Int64?
     let modifiedAtNs: Int64?
@@ -31,6 +33,8 @@ struct FolderMediaMetadata: Equatable, Sendable {
         height: Int?,
         mediaCreatedAtMs: Int64?,
         location: AssetLocationCoordinate? = nil,
+        videoMetadataVersion: Int = 0,
+        videoTechnicalMetadata: VideoTechnicalMetadata? = nil,
         sizeBytes: Int64?,
         modifiedAtNs: Int64?,
         resourceID: Data?,
@@ -43,6 +47,8 @@ struct FolderMediaMetadata: Equatable, Sendable {
         self.height = height
         self.mediaCreatedAtMs = mediaCreatedAtMs
         self.location = location
+        self.videoMetadataVersion = videoMetadataVersion
+        self.videoTechnicalMetadata = videoTechnicalMetadata
         self.sizeBytes = sizeBytes
         self.modifiedAtNs = modifiedAtNs
         self.resourceID = resourceID
@@ -60,6 +66,8 @@ struct FolderVideoMetadata: Equatable, Sendable {
     let height: Int
     let durationMs: Int64
     let mediaCreatedAtMs: Int64?
+    var location: AssetLocationCoordinate? = nil
+    var technicalMetadata: VideoTechnicalMetadata? = nil
 }
 
 protocol FolderVideoMetadataReading: Sendable {
@@ -67,6 +75,7 @@ protocol FolderVideoMetadataReading: Sendable {
 }
 
 struct AVFoundationFolderVideoMetadataReader: FolderVideoMetadataReading {
+    static let policyVersion = 2
     func metadata(fileURL: URL, declaredType: String) -> FolderVideoMetadata? {
         autoreleasepool {
             let asset = AVURLAsset(url: fileURL)
@@ -90,9 +99,70 @@ struct AVFoundationFolderVideoMetadataReader: FolderVideoMetadataReading {
                 width: width,
                 height: height,
                 durationMs: max(1, Int64((durationSeconds * 1_000).rounded())),
-                mediaCreatedAtMs: nil
+                mediaCreatedAtMs: Self.embeddedDate(asset.metadata),
+                location: Self.embeddedLocation(asset.metadata),
+                technicalMetadata: VideoTechnicalMetadata(
+                    codec: (track.formatDescriptions as? [CMFormatDescription])?.first.map {
+                        let code = CMFormatDescriptionGetMediaSubType($0)
+                        return String(bytes: [UInt8((code >> 24) & 255), UInt8((code >> 16) & 255),
+                                              UInt8((code >> 8) & 255), UInt8(code & 255)], encoding: .ascii)
+                    } ?? nil,
+                    nominalFrameRate: Self.positiveFinite(track.nominalFrameRate),
+                    estimatedDataRate: Self.positiveFinite(track.estimatedDataRate),
+                    audioTrackCount: asset.tracks(withMediaType: .audio).count
+                )
             )
         }
+    }
+
+    private static func positiveFinite(_ value: Float) -> Double? {
+        value.isFinite && value > 0 ? Double(value) : nil
+    }
+
+    // Only explicit, timezone-qualified container dates represent capture time.
+    // No filesystem date or local-timezone fallback is used.
+    static func parseEmbeddedDate(_ raw: String) -> Int64? {
+        guard raw.count <= 128,
+              raw.range(of: #"(Z|[+-][0-9]{2}:?[0-9]{2})$"#, options: .regularExpression) != nil else { return nil }
+        let formatter = ISO8601DateFormatter()
+        for options: ISO8601DateFormatter.Options in [[.withInternetDateTime, .withFractionalSeconds], [.withInternetDateTime]] {
+            formatter.formatOptions = options
+            if let date = formatter.date(from: raw) {
+                let ms = date.timeIntervalSince1970 * 1_000
+                guard ms.isFinite, ms > Double(Int64.min), ms < Double(Int64.max) else { return nil }
+                return Int64(ms.rounded())
+            }
+        }
+        return nil
+    }
+
+    static func parseISO6709(_ raw: String) -> AssetLocationCoordinate? {
+        // Decimal degrees only. Optional altitude is ignored; malformed suffixes
+        // and degrees/minutes variants are not guessed into coordinates.
+        guard raw.count <= 128,
+              let regex = try? NSRegularExpression(pattern: #"^([+-][0-9]{2}(?:\.[0-9]+)?)([+-][0-9]{3}(?:\.[0-9]+)?)(?:[+-][0-9]+(?:\.[0-9]+)?)?/$"#),
+              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+              let latRange = Range(match.range(at: 1), in: raw),
+              let lonRange = Range(match.range(at: 2), in: raw),
+              let latitude = Double(raw[latRange]), let longitude = Double(raw[lonRange]),
+              (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
+        return AssetLocationCoordinate(latitude: latitude, longitude: longitude)
+    }
+
+    private static func embeddedDate(_ items: [AVMetadataItem]) -> Int64? {
+        for identifier in [AVMetadataIdentifier.quickTimeMetadataCreationDate, .commonIdentifierCreationDate] {
+            for item in AVMetadataItem.metadataItems(from: items, filteredByIdentifier: identifier) {
+                if let value = item.stringValue, let date = parseEmbeddedDate(value) { return date }
+            }
+        }
+        return nil
+    }
+
+    private static func embeddedLocation(_ items: [AVMetadataItem]) -> AssetLocationCoordinate? {
+        for item in AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .quickTimeMetadataLocationISO6709) {
+            if let value = item.stringValue, let coordinate = parseISO6709(value) { return coordinate }
+        }
+        return nil
     }
 }
 
@@ -111,19 +181,14 @@ struct FolderMediaClassifier: Sendable {
         self.videoMetadataReader = videoMetadataReader
     }
 
-    func classify(fileURL: URL, fileName: String, relativePath: String? = nil) -> FolderMediaClassification {
-        let rel = relativePath ?? fileName
+    func classify(fileURL: URL, fileName: String) -> FolderMediaClassification {
         let ext = (fileName as NSString).pathExtension
         guard let declaredType = UTType(filenameExtension: ext) else {
             return .ignored
         }
 
         let candidateUTI = declaredType.identifier
-        let fingerprint = (
-            sizeBytes: fileSizeBytes(fileURL, relativePath: rel),
-            modifiedAtNs: modifiedAtNs(fileURL, relativePath: rel),
-            resourceID: resourceIdentifier(fileURL)
-        )
+        let fingerprint = resourceReader.snapshot(for: fileURL)
 
         if ApprovedSourceMediaTypes.isVideoMediaType(candidateUTI) {
             if let video = videoMetadataReader.metadata(
@@ -138,6 +203,9 @@ struct FolderMediaClassifier: Sendable {
                         width: video.width,
                         height: video.height,
                         mediaCreatedAtMs: video.mediaCreatedAtMs,
+                        location: video.location,
+                        videoMetadataVersion: AVFoundationFolderVideoMetadataReader.policyVersion,
+                        videoTechnicalMetadata: video.technicalMetadata,
                         sizeBytes: fingerprint.sizeBytes,
                         modifiedAtNs: fingerprint.modifiedAtNs,
                         resourceID: fingerprint.resourceID
@@ -151,6 +219,7 @@ struct FolderMediaClassifier: Sendable {
                     width: nil,
                     height: nil,
                     mediaCreatedAtMs: nil,
+                    videoMetadataVersion: AVFoundationFolderVideoMetadataReader.policyVersion,
                     sizeBytes: fingerprint.sizeBytes,
                     modifiedAtNs: fingerprint.modifiedAtNs,
                     resourceID: fingerprint.resourceID,
@@ -214,12 +283,11 @@ struct FolderMediaClassifier: Sendable {
         if !isCameraRaw {
             if count != 1 || cascade.isAnimatedStaticDisallowed(source: source, type: actualType) {
                 return .unsupported(
-                    metadataOrFallback(
+                    imageMetadata(
                         fileURL: fileURL,
                         mediaType: actualType,
                         source: source,
-                        index: 0,
-                        relativePath: rel
+                        index: 0
                     )
                 )
             }
@@ -227,26 +295,19 @@ struct FolderMediaClassifier: Sendable {
 
         guard ApprovedSourceMediaTypes.contains(actualType) || isCameraRaw else {
             return .unsupported(
-                metadataOrFallback(
+                imageMetadata(
                     fileURL: fileURL,
                     mediaType: actualType,
                     source: source,
-                    index: 0,
-                    relativePath: rel
+                    index: 0
                 )
             )
         }
 
         let frameIndex = cascade.primaryFrameIndex(source: source, isCameraRaw: isCameraRaw)
-        guard let metadata = makeMetadata(
-            fileURL: fileURL,
-            mediaType: actualType,
-            source: source,
-            index: frameIndex,
-            allowNilDimensions: false,
-            relativePath: rel
-        ), metadata.width != nil, metadata.height != nil
-        else {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, frameIndex, nil) as? [CFString: Any]
+        let dimensions = logicalDimensions(properties)
+        guard dimensions.width != nil, dimensions.height != nil else {
             if isCameraRaw {
                 return classifyWithCascadeFallback(
                     fileURL: fileURL,
@@ -260,8 +321,8 @@ struct FolderMediaClassifier: Sendable {
                     mediaType: actualType,
                     width: nil,
                     height: nil,
-                    mediaCreatedAtMs: mediaCreatedAtMs(source: source, index: frameIndex),
-                    location: location(source: source, index: frameIndex),
+                    mediaCreatedAtMs: mediaCreatedAtMs(properties),
+                    location: location(properties),
                     sizeBytes: fingerprint.sizeBytes,
                     modifiedAtNs: fingerprint.modifiedAtNs,
                     resourceID: fingerprint.resourceID,
@@ -270,13 +331,15 @@ struct FolderMediaClassifier: Sendable {
             )
         }
 
-        return .available(metadata)
+        return .available(
+            makeMetadata(fileURL: fileURL, mediaType: actualType, properties: properties, dimensions: dimensions)
+        )
     }
 
     private func classifyWithCascadeFallback(
         fileURL: URL,
         candidateUTI: String,
-        fingerprint: (sizeBytes: Int64?, modifiedAtNs: Int64?, resourceID: Data?),
+        fingerprint: FolderFileResourceSnapshot,
         failureReason: FolderMediaClassificationFailureReason
     ) -> FolderMediaClassification {
         let rawLikely = ApprovedSourceMediaTypes.isCameraRaw(candidateUTI)
@@ -310,74 +373,56 @@ struct FolderMediaClassifier: Sendable {
         )
     }
 
-    private func metadataOrFallback(
+    private func imageMetadata(
         fileURL: URL,
         mediaType: String,
         source: CGImageSource,
-        index: Int,
-        relativePath: String
+        index: Int
     ) -> FolderMediaMetadata {
-        makeMetadata(
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+        return makeMetadata(
             fileURL: fileURL,
             mediaType: mediaType,
-            source: source,
-            index: index,
-            allowNilDimensions: true,
-            relativePath: relativePath
-        ) ?? FolderMediaMetadata(
-            mediaType: mediaType,
-            width: nil,
-            height: nil,
-            mediaCreatedAtMs: mediaCreatedAtMs(source: source, index: index),
-            location: location(source: source, index: index),
-            sizeBytes: fileSizeBytes(fileURL, relativePath: relativePath),
-            modifiedAtNs: modifiedAtNs(fileURL, relativePath: relativePath),
-            resourceID: resourceIdentifier(fileURL)
+            properties: properties,
+            dimensions: logicalDimensions(properties)
         )
     }
 
     private func makeMetadata(
         fileURL: URL,
         mediaType: String,
-        source: CGImageSource,
-        index: Int,
-        allowNilDimensions: Bool,
-        relativePath: String
-    ) -> FolderMediaMetadata? {
-        let dimensions = logicalDimensions(source: source, index: index)
-        if !allowNilDimensions, dimensions.width == nil || dimensions.height == nil {
-            return nil
-        }
+        properties: [CFString: Any]?,
+        dimensions: (width: Int?, height: Int?)
+    ) -> FolderMediaMetadata {
+        let fingerprint = resourceReader.snapshot(for: fileURL)
         return FolderMediaMetadata(
             mediaType: mediaType,
             width: dimensions.width,
             height: dimensions.height,
-            mediaCreatedAtMs: mediaCreatedAtMs(source: source, index: index),
-            location: location(source: source, index: index),
-            sizeBytes: fileSizeBytes(fileURL, relativePath: relativePath),
-            modifiedAtNs: modifiedAtNs(fileURL, relativePath: relativePath),
-            resourceID: resourceIdentifier(fileURL)
+            mediaCreatedAtMs: mediaCreatedAtMs(properties),
+            location: location(properties),
+            sizeBytes: fingerprint.sizeBytes,
+            modifiedAtNs: fingerprint.modifiedAtNs,
+            resourceID: fingerprint.resourceID
         )
     }
 
-    private func logicalDimensions(source: CGImageSource, index: Int) -> (width: Int?, height: Int?) {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int
+    private func logicalDimensions(_ properties: [CFString: Any]?) -> (width: Int?, height: Int?) {
+        guard let width = properties?[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties?[kCGImagePropertyPixelHeight] as? Int
         else {
             return (nil, nil)
         }
 
-        let orientationValue = (properties[kCGImagePropertyOrientation] as? Int) ?? 1
+        let orientationValue = (properties?[kCGImagePropertyOrientation] as? Int) ?? 1
         if (5 ... 8).contains(orientationValue) {
             return (height, width)
         }
         return (width, height)
     }
 
-    private func mediaCreatedAtMs(source: CGImageSource, index: Int) -> Int64? {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
-              let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+    private func mediaCreatedAtMs(_ properties: [CFString: Any]?) -> Int64? {
+        guard let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any],
               let dateString = exif[kCGImagePropertyExifDateTimeOriginal] as? String
         else {
             return nil
@@ -396,12 +441,10 @@ struct FolderMediaClassifier: Sendable {
         return nil
     }
 
-    private func location(source: CGImageSource, index: Int) -> AssetLocationCoordinate? {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil)
-            as? [CFString: Any],
-            let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any],
-            let rawLatitude = numericValue(gps[kCGImagePropertyGPSLatitude]),
-            let rawLongitude = numericValue(gps[kCGImagePropertyGPSLongitude])
+    private func location(_ properties: [CFString: Any]?) -> AssetLocationCoordinate? {
+        guard let gps = properties?[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+              let rawLatitude = numericValue(gps[kCGImagePropertyGPSLatitude]),
+              let rawLongitude = numericValue(gps[kCGImagePropertyGPSLongitude])
         else {
             return nil
         }
@@ -445,17 +488,4 @@ struct FolderMediaClassifier: Sendable {
         return Int64(date.timeIntervalSince1970 * 1000)
     }
 
-    private func fileSizeBytes(_ url: URL, relativePath: String) -> Int64? {
-        _ = relativePath
-        return resourceReader.fileSizeBytes(for: url)
-    }
-
-    private func modifiedAtNs(_ url: URL, relativePath: String) -> Int64? {
-        _ = relativePath
-        return resourceReader.modifiedAtNs(for: url)
-    }
-
-    private func resourceIdentifier(_ url: URL) -> Data? {
-        resourceReader.resourceIdentifier(for: url)
-    }
 }

@@ -5,17 +5,20 @@ struct LibrarySourceSummary: Identifiable, Equatable, Sendable {
     let kind: SourceKind
     let displayName: String
     let state: SourceState
+    let isPhoneImport: Bool
 
     init(
         id: UUID,
         kind: SourceKind = .folder,
         displayName: String,
-        state: SourceState
+        state: SourceState,
+        isPhoneImport: Bool = false
     ) {
         self.id = id
         self.kind = kind
         self.displayName = displayName
         self.state = state
+        self.isPhoneImport = isPhoneImport
     }
 }
 
@@ -135,6 +138,7 @@ enum LibraryWorkspaceNotice: Equatable, Sendable {
     case duplicateTagGroup
     case systemTagGroupProtected
     case tagMutationFailed
+    case tagUndoConflict
     case tagSelectionRefreshFailed
     case sourceActionFailed
     case assetAbsolutePathsCopied(copiedCount: Int, unavailableCount: Int)
@@ -145,6 +149,7 @@ enum LibraryWorkspaceNotice: Equatable, Sendable {
         displayName: String,
         blockers: LibrarySourceDeletionBlockers
     )
+    case sourceDisabled(displayName: String)
     case sourceDeleted(displayName: String, assetCount: Int)
     case backgroundScanFailed
     case photosAuthorizationRequired
@@ -353,6 +358,19 @@ final class LibraryVideoPlaybackResource {
 @MainActor
 protocol LibraryVideoPlaybackProviding: Sendable {
     func prepareVideoPlayback(assetID: UUID) async throws -> LibraryVideoPlaybackResource
+    func downloadCloudVideoForPlayback(
+        assetID: UUID, expectedRevision: Int, grant: PhotosCloudDownloadGrant,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> LibraryVideoPlaybackResource
+}
+
+extension LibraryVideoPlaybackProviding {
+    func downloadCloudVideoForPlayback(
+        assetID: UUID, expectedRevision: Int, grant: PhotosCloudDownloadGrant,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> LibraryVideoPlaybackResource {
+        throw LibraryOriginalAssetOpenError.unavailable
+    }
 }
 
 @MainActor
@@ -432,6 +450,11 @@ enum LibraryInspectorTagDecisionState: Equatable, Sendable {
     }
 }
 
+struct LibraryImagePayload: Sendable {
+    let data: Data
+    let contentRevision: Int?
+}
+
 protocol LibraryWorkspacePort: Sendable {
     func startCatalogSourceMonitoring(onChange: @escaping @Sendable () -> Void) throws
     func stopCatalogSourceMonitoring()
@@ -463,11 +486,14 @@ protocol LibraryWorkspacePort: Sendable {
     func fetchGalleryOverview() throws -> GalleryOverviewSnapshot
     func cachedWorldMapSnapshot(query: WorldMapCatalogQuery) -> WorldMapCatalogSnapshot?
     func fetchWorldMapSnapshot(query: WorldMapCatalogQuery) throws -> WorldMapCatalogSnapshot
+    func loadWorldMapSnapshot(query: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot
     func fetchWorldMapSelection(
         query: WorldMapCatalogSelectionQuery
     ) throws -> WorldMapCatalogSelection
     func fetchWorldMapLocationBackfillSnapshots() throws
         -> [WorldMapLocationBackfillSnapshot]
+    func fetchWorldMapLocationBackfillSnapshots(mediaScope: WorldMapMediaScope) throws -> [WorldMapLocationBackfillSnapshot]
+    func startWorldMapLocationBackfill(sourceID: UUID, mediaScope: WorldMapMediaScope) throws
     func startWorldMapLocationBackfill(sourceID: UUID) throws
     func cancelWorldMapLocationBackfill(sourceID: UUID) throws
     func fetchWorldMapPlaceTagResolutions() throws -> [WorldMapPlaceTagResolution]
@@ -481,6 +507,9 @@ protocol LibraryWorkspacePort: Sendable {
         placeID: String
     ) throws -> WorldMapPlaceTagResolution
     func ignoreWorldMapPlaceTag(tagID: UUID) throws -> WorldMapPlaceTagResolution
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport]
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws
     func connectFolder() async throws -> ConnectFolderOutcome
     func connectPhotos() async throws -> ConnectPhotosOutcome
     func syncPhotosLibrary(sourceID: UUID) async throws
@@ -497,6 +526,7 @@ protocol LibraryWorkspacePort: Sendable {
     func deleteLibrarySource(sourceID: UUID) async throws -> DeleteLibrarySourceOutcome
     func enqueueReconcile(sourceIDs: [UUID]) throws
     func hasPendingCatalogReconcileJobs() throws -> Bool
+    func nextCatalogReconcileRetryAtMs() throws -> Int64?
     func sourceIsReconcileClean(sourceID: UUID) throws -> Bool
     func fetchCatalogReconcileProgress() throws -> CatalogReconcileProgress?
     func runPendingReconcileJobs(sourceIDs: Set<UUID>?) throws
@@ -508,10 +538,23 @@ protocol LibraryWorkspacePort: Sendable {
         sort: AssetPageSort,
         cursor: AssetPageCursor?
     ) throws -> AssetPageResult
+    func fetchAssetWindow(
+        filter: AssetPageFilter,
+        sort: AssetPageSort,
+        minimumItemCount: Int
+    ) throws -> AssetPageResult
+    /// The analysis universe is a set. The page sort is used by paged workspace implementations.
+    func fetchLibrarySlimmingAssetIDs(filter: AssetPageFilter, sort: AssetPageSort) throws -> [UUID]
     func fetchFavoriteStates(assetIDs: [UUID]) throws -> [UUID: MediaFavoriteState]
     func setFavorite(assetIDs: [UUID], isFavorite: Bool) throws -> FavoriteMutationSummary
     func retryPendingFavoriteSync(sourceIDs: Set<UUID>?) throws -> FavoriteMutationSummary
     func loadThumbnail(assetID: UUID) async throws -> Data
+    func loadThumbnailPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload
+    func loadOriginalAspectThumbnailPayloadIfCached(
+        assetID: UUID,
+        contentRevision: Int?
+    ) async throws -> LibraryImagePayload?
+    func loadPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload
     /// Reads only an existing square thumbnail. It must not decode the source,
     /// request PhotoKit pixels, download from iCloud, or create a new cache entry.
     func loadThumbnailIfCached(assetID: UUID) async throws -> Data?
@@ -533,7 +576,11 @@ protocol LibraryWorkspacePort: Sendable {
     func installStandardOntologyPackage(
         _ package: StandardOntologyPackageInput
     ) throws -> StandardOntologyInstallResult
+    func fetchSlimmingMemberSourceNames(assetIDs: [UUID]) throws -> [UUID: String]
     func fetchInspectorDetail(assetID: UUID) throws -> AssetInspectorDetail
+    func recordVideoTechnicalMetadata(
+        assetID: UUID, expectedRevision: Int, metadata: VideoTechnicalMetadata
+    ) throws -> Bool
     func selectionAggregate(tagIDs: [UUID], assetIDs: [UUID]) throws -> [TagSelectionAggregate]
     func mutateTag(
         tagID: UUID,
@@ -555,6 +602,56 @@ protocol LibraryWorkspacePort: Sendable {
 }
 
 extension LibraryWorkspacePort {
+    func fetchSlimmingMemberSourceNames(assetIDs: [UUID]) throws -> [UUID: String] {
+        var names: [UUID: String] = [:]
+        for id in assetIDs {
+            try Task.checkCancellation()
+            names[id] = try? fetchInspectorDetail(assetID: id).sourceDisplayName
+        }
+        return names
+    }
+
+    func fetchAssetWindow(
+        filter: AssetPageFilter,
+        sort: AssetPageSort,
+        minimumItemCount: Int
+    ) throws -> AssetPageResult {
+        var items: [AssetGridItemProjection] = []
+        var cursor: AssetPageCursor?
+        repeat {
+            let page = try fetchAssetPage(filter: filter, sort: sort, cursor: cursor)
+            items.append(contentsOf: page.items)
+            if page.items.isEmpty || page.nextCursor == cursor {
+                cursor = nil
+                break
+            }
+            cursor = page.nextCursor
+        } while cursor != nil && items.count < minimumItemCount
+        return AssetPageResult(items: items, nextCursor: cursor)
+    }
+
+    func fetchLibrarySlimmingAssetIDs(filter: AssetPageFilter, sort: AssetPageSort) throws -> [UUID] {
+        var ids: [UUID] = []
+        var cursor: AssetPageCursor?
+        repeat {
+            let page = try fetchAssetPage(filter: filter, sort: sort, cursor: cursor)
+            ids.append(contentsOf: page.items.map(\.assetID))
+            cursor = page.nextCursor
+        } while cursor != nil
+        return ids
+    }
+
+    func importMedia(sourceID: UUID, inputs: [URL]) throws -> FolderMediaImportResult { throw FolderMediaImportError.invalidInput }
+    func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] { [] }
+    func cleanInterruptedImport(sourceID: UUID, batchID: UUID) throws { throw FolderMediaImportError.invalidInput }
+    func recordVideoTechnicalMetadata(
+        assetID: UUID, expectedRevision: Int, metadata: VideoTechnicalMetadata
+    ) throws -> Bool { false }
+
+    func nextCatalogReconcileRetryAtMs() throws -> Int64? {
+        JobActivityRetrySchedule.nextCatalogReconcileRetryAtMs(in: try fetchJobActivity())
+    }
+
     func fetchSourceFolders(sourceID _: UUID) throws -> [LibrarySourceFolder] {
         []
     }
@@ -642,6 +739,15 @@ extension LibraryWorkspacePort {
         .empty
     }
 
+    func loadWorldMapSnapshot(query: WorldMapCatalogQuery) async throws -> WorldMapCatalogSnapshot {
+        try Task.checkCancellation()
+        let snapshot = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
+            try fetchWorldMapSnapshot(query: query)
+        }
+        try Task.checkCancellation()
+        return snapshot
+    }
+
     func fetchWorldMapSelection(
         query _: WorldMapCatalogSelectionQuery
     ) throws -> WorldMapCatalogSelection {
@@ -652,6 +758,16 @@ extension LibraryWorkspacePort {
         -> [WorldMapLocationBackfillSnapshot]
     {
         []
+    }
+
+    func fetchWorldMapLocationBackfillSnapshots(mediaScope: WorldMapMediaScope) throws -> [WorldMapLocationBackfillSnapshot] {
+        guard mediaScope == .photos else { throw WorldMapCatalogError.invalidQuery }
+        return try fetchWorldMapLocationBackfillSnapshots()
+    }
+
+    func startWorldMapLocationBackfill(sourceID: UUID, mediaScope: WorldMapMediaScope) throws {
+        guard mediaScope == .photos else { throw WorldMapCatalogError.invalidQuery }
+        try startWorldMapLocationBackfill(sourceID: sourceID)
     }
 
     func startWorldMapLocationBackfill(sourceID _: UUID) throws {}

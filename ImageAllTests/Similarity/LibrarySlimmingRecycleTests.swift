@@ -1,3 +1,6 @@
+@preconcurrency import AVFoundation
+import AppKit
+import SwiftUI
 import CryptoKit
 import Darwin
 import Foundation
@@ -6,6 +9,576 @@ import XCTest
 @testable import ImageAll
 
 final class LibrarySlimmingRecycleTests: XCTestCase {
+    @MainActor
+    func testInteractiveVideoSlimmingWhenRequested() async throws {
+        guard let path = ProcessInfo.processInfo.environment["IMAGEALL_INTERACTIVE_SLIMMING_EVIDENCE"] else {
+            throw XCTSkip("Explicit synthetic slimming verification only")
+        }
+        let evidence = URL(fileURLWithPath: path, isDirectory: true)
+        let env = try RecycleTestEnv(label: "interactive-video-slimming")
+        defer { env.cleanup() }
+        let source = ProcessInfo.processInfo.environment["IMAGEALL_SYNTHETIC_VIDEO_FIXTURE"]
+            .map { URL(fileURLWithPath: $0) } ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let bytes = try Data(contentsOf: source)
+        let favorite = try env.seedAsset(relativePath: "01-favorite.mp4", contents: bytes)
+        let copy = try env.seedAsset(relativePath: "02-copy.mp4", contents: bytes)
+        for asset in [favorite, copy] { try env.prepareOriginalVideoEvidence(assetID: asset.assetID) }
+        try await env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET duration_ms = 2567, width = 160, height = 90")
+            try db.execute(sql: "INSERT INTO asset_favorite_state (asset_id, desired_value, photos_observed_value, sync_status, intent_revision, requested_at_ms, updated_at_ms) VALUES (?, 1, NULL, 'localOnly', 1, 1, 1)", arguments: [favorite.assetID.uuidString.lowercased()])
+        }
+        let catalog = GRDBAssetCatalogQueryRepository(database: env.database)
+        let items = try catalog.fetchAssetPage(.init(filter: .init(), sort: .fileNameAscending, cursor: nil, limit: 50)).items
+        let workspace = FakeLibraryWorkspaceService(
+            connectedSource: LibrarySourceSummary(id: env.sourceID, displayName: "Synthetic recycle only", state: .active),
+            reconciledItems: items, initialItems: items, startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        workspace.mapFixtureDatabase = env.database
+        let scanner = LibrarySlimmingScanService(database: env.database,
+            identicalScan: IdenticalDuplicateClusterService(database: env.database), fingerprintCompletion: nil,
+            featureLoader: DictionarySlimmingFeatureLoader(vectors: [:]),
+            embeddingLoader: DictionarySlimmingEmbeddingLoader(vectors: [:]))
+        let recycle = env.makeRecycleService(clock: SystemJobClock())
+        let model = LibraryWorkspaceModel(service: workspace, librarySlimming: scanner,
+            librarySlimmingRecycle: recycle,
+            videoPlaybackProvider: SlimmingSyntheticVideoProvider(urls: [favorite.assetID: favorite.fileURL, copy.assetID: copy.fileURL]), idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        await model.setMediaKind(.video)
+        let host = NSHostingView(rootView: LibraryWorkspaceView(model: model,
+            initialSelection: .librarySlimming).environmentObject(ToolbarDisplayModeSettingsModel())
+            .frame(width: 1400, height: 900))
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1400, height: 900),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll Synthetic Video Slimming"
+        window.contentView = host
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.finishLaunching()
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        defer { model.videoViewingSession.stop(); window.close() }
+        var samples: [[String: Any]] = []
+        let finish = evidence.appendingPathComponent("finish"), deadline = Date().addingTimeInterval(600)
+        while Date() < deadline, !FileManager.default.fileExists(atPath: finish.path) {
+            LibraryVideoViewingTests.processPendingAppKitEvents()
+            samples.append(["groups": model.librarySlimmingIdenticalGroupCount,
+                "preview": model.librarySlimmingPreviewAssetID?.uuidString ?? "",
+                "rate": model.videoViewingSession.player.rate,
+                "playerAsset": model.videoViewingSession.identity?.assetID.uuidString ?? "",
+                "recycled": try recycle.listRecycledEntries().count,
+                "favoriteExists": FileManager.default.fileExists(atPath: favorite.fileURL.path),
+                "copyExists": FileManager.default.fileExists(atPath: copy.fileURL.path),
+                "message": model.librarySlimmingStatusMessage ?? ""])
+            try JSONSerialization.data(withJSONObject: samples)
+                .write(to: evidence.appendingPathComponent("slimming-observations.json"), options: .atomic)
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finish.path))
+        XCTAssertTrue(samples.contains { $0["groups"] as? Int == 1 })
+        XCTAssertTrue(samples.contains { ($0["rate"] as? Float ?? 0) > 0 })
+        for id in [favorite.assetID, copy.assetID] {
+            XCTAssertTrue(samples.contains { $0["preview"] as? String == id.uuidString })
+        }
+        XCTAssertTrue(samples.contains { $0["recycled"] as? Int == 1 && $0["copyExists"] as? Bool == false })
+        XCTAssertTrue(samples.allSatisfy { $0["favoriteExists"] as? Bool == true })
+        XCTAssertTrue(try recycle.listRecycledEntries().isEmpty)
+        for asset in [favorite, copy] { XCTAssertEqual(try Data(contentsOf: asset.fileURL), bytes) }
+        XCTAssertNil(model.videoViewingSession.player.currentItem)
+        let frame = try await AVAssetImageGenerator(asset: AVURLAsset(url: copy.fileURL)).image(at: .zero)
+        XCTAssertGreaterThan(frame.image.width, 0)
+        try JSONSerialization.data(withJSONObject: ["favoriteID": favorite.assetID.uuidString,
+            "copyID": copy.assetID.uuidString, "restoredSHA256": SHA256.hash(data: Data(contentsOf: copy.fileURL)).map { String(format: "%02x", $0) }.joined()])
+            .write(to: evidence.appendingPathComponent("slimming-result.json"))
+    }
+
+    func testMigrationReservationsExcludePlansAndBlockStalePhysicalCleanup() throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 29, count: 8000)
+        let archive = try env.seedAsset(relativePath: "Backup/photo.jpg", contents: bytes)
+        let ordinary = try env.seedAsset(relativePath: "Backup-other/photo.jpg", contents: bytes)
+        let hash = Data(SHA256.hash(data: bytes))
+        for id in [archive.assetID, ordinary.assetID] {
+            try env.seedVerifiedSimilarityFingerprint(assetID: id, sha256: hash)
+        }
+        let service = env.makeRecycleService()
+        let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+            memberAssetIDs: [archive.assetID, ordinary.assetID], representativeAssetID: ordinary.assetID,
+            score: 0, modelIdentity: .featurePrintOnly)
+        let stale = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+        XCTAssertEqual(stale.assetIDsToRecycle.count, 1)
+        let protectedRoot = archive.fileURL.deletingLastPathComponent()
+        try MigrationCleanupProtection.reserve(database: env.database, root: protectedRoot,
+            parentBookmark: nil, purpose: "recovery")
+        let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+        XCTAssertTrue(plan.assetIDsToRecycle.isEmpty)
+        XCTAssertEqual(plan.skippedGroupCount, 1)
+        XCTAssertThrowsError(try service.moveIdenticalCleanupAssetsToRecycle(plan: stale, onProgress: { _ in })) {
+            XCTAssertEqual($0 as? LibrarySlimmingRecycleError, .cleanupPlanChanged)
+        }
+        XCTAssertTrue(try MigrationCleanupProtection.isProtected(database: env.database, url: archive.fileURL))
+        XCTAssertFalse(try MigrationCleanupProtection.isProtected(database: env.database, url: ordinary.fileURL))
+        // Direct selection and plans made before reservation use the same final gate.
+        let recycled = try service.moveAssetsToRecycle(assetIDs: [archive.assetID])
+        XCTAssertEqual(recycled.failedAssetIDs, [archive.assetID])
+        XCTAssertEqual(try service.listRecycleBinEntries().first?.problem, .migrationProtected)
+        let deleted = try service.deleteAssetsImmediately(assetIDs: [archive.assetID], onProgress: { _ in })
+        XCTAssertEqual(deleted.failedAssetIDs, [archive.assetID])
+        XCTAssertEqual(try Data(contentsOf: archive.fileURL), bytes)
+        let reopened = try CatalogDatabase.open(at: env.root.appendingPathComponent("catalog.sqlite"))
+        XCTAssertTrue(try MigrationCleanupProtection.isProtected(database: reopened, url: archive.fileURL))
+        // A moved directory remains protected even in a different catalog.
+        try Data("reserved".utf8).write(to: protectedRoot.appendingPathComponent(MigrationCleanupProtection.markerName))
+        let moved = env.root.appendingPathComponent("MovedBackup")
+        try FileManager.default.moveItem(at: protectedRoot, to: moved)
+        let otherDB = try CatalogDatabase.open(at: env.root.appendingPathComponent("other.sqlite"))
+        XCTAssertTrue(try MigrationCleanupProtection.isProtected(database: otherDB, url: moved.appendingPathComponent("photo.jpg")))
+        // A same-prefix sibling remains independently usable.
+        let normal = try service.moveAssetsToRecycle(assetIDs: [ordinary.assetID])
+        XCTAssertEqual(normal.recycledEntryIDs.count, 1)
+    }
+
+    @MainActor
+    func testNativeVideoCleanupComparisonRendersCatalogEvidenceAndRetentionReasons() async throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 33, count: 1_250_000)
+        let reader = RecyclePhotosVideoOriginalReader(bytes: bytes)
+        reader.editedIDs = ["edited"]
+        let edited = try env.seedPhotosVideo(localIdentifier: "edited", reader: reader)
+        let photos = try env.seedPhotosVideo(localIdentifier: "ordinary", reader: reader)
+        let favorite = try env.seedAsset(relativePath: "旅行记录-收藏原件.mp4", contents: bytes)
+        let folder = try env.seedAsset(relativePath: "旅行记录-导出副本.mp4", contents: bytes)
+        for asset in [favorite, folder] { try env.prepareOriginalVideoEvidence(assetID: asset.assetID) }
+        try await env.database.pool.write { db in
+            try db.execute(sql: "UPDATE source SET display_name = 'Mac 合成目录' WHERE kind = 'folder'")
+            try db.execute(sql: "UPDATE asset SET file_name = '旅行记录-剪辑版本.mov' WHERE id = ?", arguments: [edited.uuidString.lowercased()])
+            try db.execute(sql: "UPDATE asset SET file_name = '旅行记录-Photos 原件.mov' WHERE id = ?", arguments: [photos.uuidString.lowercased()])
+            try db.execute(sql: """
+                INSERT INTO asset_favorite_state (asset_id, desired_value, photos_observed_value,
+                    sync_status, intent_revision, requested_at_ms, updated_at_ms)
+                VALUES (?, 1, NULL, 'localOnly', 1, 1, 1)
+                """, arguments: [favorite.assetID.uuidString.lowercased()])
+        }
+        let service = env.makeRecycleService(photosVideoOriginals: reader)
+        let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+            memberAssetIDs: [edited, photos, favorite.assetID, folder.assetID], representativeAssetID: edited,
+            score: 0, modelIdentity: .featurePrintOnly)
+        let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+        let rows = LibrarySlimmingCleanupMemberPresentation.rows(plan: plan)
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertEqual(rows.filter(\.isRetained).count, 2)
+        XCTAssertEqual(rows.first { $0.id == favorite.assetID }?.reason, "红心保护")
+        XCTAssertTrue(rows.first { $0.id == edited }?.reason.contains("已编辑") == true)
+        XCTAssertEqual(rows.first { $0.id == folder.assetID }?.sourceName, "Mac 合成目录")
+        XCTAssertTrue(rows.allSatisfy { !$0.sizeCaption.contains("未记录") && !$0.durationCaption.contains("未记录") })
+        XCTAssertTrue(rows.first { $0.id == photos }?.evidenceCaption.contains("Photos") == true)
+
+        @MainActor
+        func render<V: View>(_ view: V, name: String, size: NSSize) async throws {
+            let host = NSHostingView(rootView: view
+                .frame(width: size.width, height: size.height)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.colorScheme, .light))
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(origin: .zero, size: size)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(png.count, 5_000)
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            if let directory = ProcessInfo.processInfo.environment["IMAGEALL_VIDEO_EVIDENCE_DIR"] {
+                let root = URL(fileURLWithPath: directory, isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                try png.write(to: root.appendingPathComponent(name + ".png"))
+            }
+        }
+        try await render(LibrarySlimmingCleanupComparisonView(plan: plan).padding(20),
+            name: "video-comparison-members", size: NSSize(width: 820, height: 460))
+        try await render(LibrarySlimmingIdenticalCleanupConfirmationSheet(plan: plan,
+            onFastDelete: {}, onRecoverableRecycle: {}, onCancel: {}),
+            name: "video-cleanup-confirmation", size: NSSize(width: 820, height: 720))
+    }
+
+    func testPhotoKitVideoExactCleanupRetainsEditsAndFavoritesThenReconcilesSystemRestore() throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 33, count: 80_000)
+        let reader = RecyclePhotosVideoOriginalReader(bytes: bytes)
+        reader.editedIDs = ["edited"]
+        let edited = try env.seedPhotosVideo(localIdentifier: "edited", reader: reader)
+        let favorite = try env.seedPhotosVideo(localIdentifier: "favorite", reader: reader)
+        let ordinary = try env.seedPhotosVideo(localIdentifier: "ordinary", reader: reader)
+        let folder = try env.seedAsset(relativePath: "copy.mp4", contents: bytes)
+        try env.prepareOriginalVideoEvidence(assetID: folder.assetID)
+        try env.database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO asset_favorite_state (asset_id, desired_value, photos_observed_value,
+                    sync_status, intent_revision, requested_at_ms, updated_at_ms)
+                VALUES (?, 1, NULL, 'localOnly', 1, 1, 1)
+                """, arguments: [favorite.uuidString.lowercased()])
+        }
+        let fake = FakePhotosLibraryMutationPort()
+        fake.presenceByID = ["edited": .available, "favorite": .available, "ordinary": .available]
+        let service = env.makeRecycleService(photosMutation: fake, photosVideoOriginals: reader)
+        let detected = try IdenticalDuplicateClusterService(database: env.database)
+            .clusterIdenticalDuplicates(assetIDs: [edited, favorite, ordinary, folder.assetID], mediaKind: .video)
+        let group = try XCTUnwrap(detected.first)
+        let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+            memberAssetIDs: group.memberAssetIDs, representativeAssetID: group.representativeAssetID,
+            score: 0, modelIdentity: .featurePrintOnly)
+        let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+        XCTAssertEqual(Set(plan.survivorAssetIDs), Set([edited, favorite]))
+        XCTAssertEqual(plan.editProtectedRetainedAssetIDs, [edited])
+        XCTAssertEqual(plan.favoriteRetainedAssetIDs, [favorite])
+        XCTAssertEqual(plan.ordinaryRetainedAssetCount, 0)
+        XCTAssertEqual(Set(plan.assetIDsToRecycle), Set([ordinary, folder.assetID]))
+        let outcome = try service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { _ in })
+        XCTAssertTrue(outcome.failedAssetIDs.isEmpty)
+        XCTAssertEqual(outcome.recycledEntryIDs.count, 2)
+        XCTAssertEqual(fake.moveRequestBatches, [["ordinary"]])
+        XCTAssertEqual(fake.presenceByID["edited"], .available)
+        XCTAssertEqual(fake.presenceByID["favorite"], .available)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.fileURL.path))
+        let entries = try service.listRecycledEntries()
+        let photosEntry = try XCTUnwrap(entries.first { $0.assetID == ordinary })
+        XCTAssertThrowsError(try service.restore(entryID: photosEntry.id)) {
+            XCTAssertEqual($0 as? LibrarySlimmingRecycleError, .photosRestoreRequiresPhotosApp)
+        }
+        fake.presenceByID["ordinary"] = .available // Simulates user restoration in Apple Photos.
+        for entry in entries { try service.restore(entryID: entry.id) }
+        XCTAssertTrue(try service.listRecycledEntries().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: folder.fileURL), bytes)
+        XCTAssertEqual(try env.database.pool.read { db in
+            try String.fetchOne(db, sql: "SELECT availability FROM asset WHERE id = ?",
+                arguments: [ordinary.uuidString.lowercased()])
+        }, "available")
+    }
+
+    func testPhotoKitVideoCleanupRejectsChangedResourcesAndNewEditsBeforeMutation() throws {
+        for change in ["bytes", "identity", "edit", "cloud"] {
+            for immediate in [false, true] {
+                let env = try RecycleTestEnv(label: #function)
+                defer { env.cleanup() }
+                let bytes = Data(repeating: 51, count: 10_000)
+                let reader = RecyclePhotosVideoOriginalReader(bytes: bytes)
+                let photos = try env.seedPhotosVideo(localIdentifier: "photos", reader: reader)
+                let folder = try env.seedAsset(relativePath: "folder.mp4", contents: bytes)
+                try env.prepareOriginalVideoEvidence(assetID: folder.assetID)
+                let fake = FakePhotosLibraryMutationPort()
+                fake.presenceByID["photos"] = .available
+                let service = env.makeRecycleService(photosMutation: fake, photosVideoOriginals: reader)
+                let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+                    memberAssetIDs: [photos, folder.assetID], representativeAssetID: photos,
+                    score: 0, modelIdentity: .featurePrintOnly)
+                let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+                XCTAssertFalse(plan.isEmpty)
+                switch change {
+                case "bytes": reader.bytes = Data(repeating: 52, count: bytes.count)
+                case "identity": reader.identitySuffix = "v2"
+                case "edit": reader.editedIDs = ["photos"]
+                default: reader.cloudIDs = ["photos"]
+                }
+                XCTAssertThrowsError(try immediate
+                    ? service.deleteIdenticalCleanupAssetsImmediately(plan: plan, onProgress: { _ in })
+                    : service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { _ in })) {
+                    XCTAssertEqual($0 as? LibrarySlimmingRecycleError, .cleanupPlanChanged)
+                }
+                XCTAssertTrue(fake.moveRequestBatches.isEmpty)
+                XCTAssertTrue(try service.listRecycleBinEntries().isEmpty)
+                XCTAssertEqual(try Data(contentsOf: folder.fileURL), bytes)
+            }
+        }
+    }
+
+    func testPhotoKitVideoBatchRechecksKeeperAfterFolderMutation() throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 61, count: 10_000)
+        let reader = RecyclePhotosVideoOriginalReader(bytes: bytes)
+        reader.editedIDs = ["keeper"]
+        let keeper = try env.seedPhotosVideo(localIdentifier: "keeper", reader: reader)
+        let photos = try env.seedPhotosVideo(localIdentifier: "remove", reader: reader)
+        let folder = try env.seedAsset(relativePath: "folder.mp4", contents: bytes)
+        try env.prepareOriginalVideoEvidence(assetID: folder.assetID)
+        let fake = FakePhotosLibraryMutationPort()
+        fake.presenceByID = ["keeper": .available, "remove": .available]
+        let service = env.makeRecycleService(photosMutation: fake, photosVideoOriginals: reader)
+        let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+            memberAssetIDs: [keeper, photos, folder.assetID], representativeAssetID: keeper,
+            score: 0, modelIdentity: .featurePrintOnly)
+        let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+        XCTAssertEqual(plan.survivorAssetIDs, [keeper])
+        let outcome = try service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { progress in
+            if progress.phase == .photosSystemMutation { reader.cloudIDs = ["keeper"] }
+        })
+        XCTAssertEqual(outcome.recycledEntryIDs.count, 1)
+        XCTAssertEqual(outcome.sourceChangedAssetIDs, [photos])
+        XCTAssertTrue(fake.moveRequestBatches.isEmpty)
+        XCTAssertEqual(fake.presenceByID["remove"], .available)
+        let entry = try XCTUnwrap(try service.listRecycledEntries().first)
+        XCTAssertEqual(entry.assetID, folder.assetID)
+        try service.restore(entryID: entry.id)
+        XCTAssertEqual(try Data(contentsOf: folder.fileURL), bytes)
+    }
+
+    func testPhotoKitVideoAuthorizationGatePrecedesExpensiveOriginalReads() throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let reader = RecyclePhotosVideoOriginalReader(bytes: Data([1, 2, 3]))
+        let first = try env.seedPhotosVideo(localIdentifier: "a", reader: reader)
+        let second = try env.seedPhotosVideo(localIdentifier: "b", reader: reader)
+        let fake = FakePhotosLibraryMutationPort()
+        fake.authorization = .denied
+        let service = env.makeRecycleService(photosMutation: fake, photosVideoOriginals: reader)
+        let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+            memberAssetIDs: [first, second], representativeAssetID: first,
+            score: 0, modelIdentity: .featurePrintOnly)
+        let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+        reader.calls = 0
+        let outcome = try service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { _ in })
+        XCTAssertEqual(outcome.authorizationDeniedPhotosAssetIDs.count, 1)
+        XCTAssertEqual(reader.calls, 0)
+        XCTAssertTrue(fake.moveRequestBatches.isEmpty)
+    }
+
+    func testOriginalVideoExactGroupKeepsFavoritesRecyclesAndRestoresPlayableCopies() async throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        let bytes = try Data(contentsOf: fixture)
+        let first = try env.seedAsset(relativePath: "favorite-a.mp4", contents: bytes)
+        let second = try env.seedAsset(relativePath: "favorite-b.mp4", contents: bytes)
+        let third = try env.seedAsset(relativePath: "ordinary-a.mp4", contents: bytes)
+        let fourth = try env.seedAsset(relativePath: "ordinary-b.mp4", contents: bytes)
+        let assets = [first, second, third, fourth]
+        for asset in assets { try env.prepareOriginalVideoEvidence(assetID: asset.assetID) }
+        try await env.database.pool.write { db in
+            for id in [first.assetID, second.assetID] {
+                try db.execute(sql: """
+                    INSERT INTO asset_favorite_state (
+                        asset_id, desired_value, photos_observed_value, sync_status,
+                        intent_revision, requested_at_ms, updated_at_ms
+                    ) VALUES (?, 1, NULL, 'localOnly', 1, 1, 1)
+                    """, arguments: [id.uuidString.lowercased()])
+            }
+        }
+        let detected = try IdenticalDuplicateClusterService(database: env.database)
+            .clusterIdenticalDuplicates(assetIDs: assets.map(\.assetID), mediaKind: .video)
+        XCTAssertEqual(detected.count, 1)
+        let exact = try XCTUnwrap(detected.first)
+        XCTAssertEqual(exact.kind, .byteIdentical)
+        let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+            memberAssetIDs: exact.memberAssetIDs, representativeAssetID: exact.representativeAssetID,
+            score: Double(exact.score), modelIdentity: .featurePrintOnly)
+        let service = env.makeRecycleService()
+        let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+        XCTAssertEqual(Set(plan.survivorAssetIDs), Set([first.assetID, second.assetID]))
+        XCTAssertEqual(Set(plan.assetIDsToRecycle), Set([third.assetID, fourth.assetID]))
+        XCTAssertTrue(plan.assetProofs.allSatisfy { $0.mediaKind == .video && $0.originalDescriptorIdentity != nil })
+        let moved = try service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { _ in })
+        XCTAssertEqual(moved.recycledEntryIDs.count, 2)
+        XCTAssertTrue(moved.failedAssetIDs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: first.fileURL), bytes)
+        XCTAssertEqual(try Data(contentsOf: second.fileURL), bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: third.fileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fourth.fileURL.path))
+        for entry in try service.listRecycledEntries() { try service.restore(entryID: entry.id) }
+        for asset in assets { XCTAssertEqual(try Data(contentsOf: asset.fileURL), bytes) }
+        let restored = AVURLAsset(url: third.fileURL)
+        let duration = try await restored.load(.duration)
+        XCTAssertGreaterThan(duration.seconds, 0)
+        let tracks = try await restored.loadTracks(withMediaType: .video)
+        XCTAssertFalse(tracks.isEmpty)
+        let frame = try await AVAssetImageGenerator(asset: restored).image(at: .zero)
+        XCTAssertGreaterThan(frame.image.width, 0)
+        // Restore changes physical identity; an old plan must be rejected until rescan.
+        XCTAssertThrowsError(try service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { _ in }))
+    }
+
+    func testOriginalVideoCleanupRejectsChangedRetainedCopyBeforeAnyMutation() throws {
+        for mutation in ["missing", "rewritten", "revision", "media", "symlink"] {
+            for immediate in [false, true] {
+                let env = try RecycleTestEnv(label: #function)
+                defer { env.cleanup() }
+                let bytes = Data(repeating: 11, count: 30_000)
+                let first = try env.seedAsset(relativePath: "a.mp4", contents: bytes)
+                let second = try env.seedAsset(relativePath: "b.mp4", contents: bytes)
+                for asset in [first, second] { try env.prepareOriginalVideoEvidence(assetID: asset.assetID) }
+                let service = env.makeRecycleService()
+                let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+                    memberAssetIDs: [first.assetID, second.assetID], representativeAssetID: first.assetID,
+                    score: 0, modelIdentity: .featurePrintOnly)
+                let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+                let keeperID = try XCTUnwrap(plan.survivorAssetIDs.first)
+                let keeper = keeperID == first.assetID ? first : second
+                let other = keeperID == first.assetID ? second : first
+                switch mutation {
+                case "missing": try FileManager.default.removeItem(at: keeper.fileURL)
+                case "rewritten":
+                    var before = stat()
+                    XCTAssertEqual(stat(keeper.fileURL.path, &before), 0)
+                    let handle = try FileHandle(forWritingTo: keeper.fileURL)
+                    try handle.write(contentsOf: Data(repeating: 12, count: bytes.count))
+                    try handle.close()
+                    var times = [before.st_atimespec, before.st_mtimespec]
+                    XCTAssertEqual(utimensat(AT_FDCWD, keeper.fileURL.path, &times, 0), 0)
+                case "symlink":
+                    try FileManager.default.removeItem(at: keeper.fileURL)
+                    try FileManager.default.createSymbolicLink(at: keeper.fileURL, withDestinationURL: other.fileURL)
+                default:
+                    try env.database.pool.write { db in
+                        let change = mutation == "revision" ? "content_revision = 2" : "media_kind = 'image'"
+                        try db.execute(sql: "UPDATE asset SET \(change) WHERE id = ?",
+                            arguments: [keeperID.uuidString.lowercased()])
+                    }
+                }
+                XCTAssertThrowsError(try immediate
+                    ? service.deleteIdenticalCleanupAssetsImmediately(plan: plan, onProgress: { _ in })
+                    : service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { _ in })) {
+                    XCTAssertEqual($0 as? LibrarySlimmingRecycleError, .cleanupPlanChanged)
+                }
+                XCTAssertEqual(try Data(contentsOf: other.fileURL), bytes)
+                XCTAssertTrue(try service.listRecycleBinEntries().isEmpty)
+            }
+        }
+    }
+
+    func testOriginalVideoCleanupRejectsPosterAndMixedMediaGroups() throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data("same bytes different media domains".utf8)
+        let first = try env.seedAsset(relativePath: "first.mp4", contents: bytes)
+        let second = try env.seedAsset(relativePath: "second.mp4", contents: bytes)
+        let photo = try env.seedAsset(relativePath: "photo.jpg", contents: bytes)
+        for asset in [first, second] { try env.prepareOriginalVideoEvidence(assetID: asset.assetID) }
+        for asset in [first, second, photo] {
+            try env.seedVerifiedSimilarityFingerprint(assetID: asset.assetID, sha256: Data(SHA256.hash(data: bytes)))
+        }
+        let service = env.makeRecycleService()
+        let poster = SlimmingCluster(id: UUID(), kind: .perceptualDuplicate,
+            memberAssetIDs: [first.assetID, second.assetID], representativeAssetID: first.assetID,
+            score: 1, modelIdentity: .featurePrintOnly)
+        let mixed = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+            memberAssetIDs: [first.assetID, photo.assetID], representativeAssetID: first.assetID,
+            score: 0, modelIdentity: .featurePrintOnly)
+        let plan = try service.makeIdenticalCleanupPlan(clusters: [poster, mixed])
+        XCTAssertTrue(plan.isEmpty)
+        XCTAssertEqual(plan.skippedGroupCount, 2)
+    }
+
+    func testOriginalVideoCleanupStopsRemainingCopiesWhenKeeperDisappearsMidBatch() throws {
+        for immediate in [false, true] {
+            let env = try RecycleTestEnv(label: #function)
+            defer { env.cleanup() }
+            let bytes = Data(repeating: 6, count: 10_000)
+            let first = try env.seedAsset(relativePath: "a.mp4", contents: bytes)
+            let second = try env.seedAsset(relativePath: "b.mp4", contents: bytes)
+            let third = try env.seedAsset(relativePath: "c.mp4", contents: bytes)
+            let assets = [first, second, third]
+            for asset in assets { try env.prepareOriginalVideoEvidence(assetID: asset.assetID) }
+            let service = env.makeRecycleService()
+            let cluster = SlimmingCluster(id: UUID(), kind: .byteIdentical,
+                memberAssetIDs: assets.map(\.assetID), representativeAssetID: first.assetID,
+                score: 0, modelIdentity: .featurePrintOnly)
+            let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+            let keeperID = try XCTUnwrap(plan.survivorAssetIDs.first)
+            let keeperURL = try XCTUnwrap(assets.first { $0.assetID == keeperID }?.fileURL)
+            let progress: LibrarySlimmingRecycleMoveProgressHandler = { value in
+                if value.completedAssetCount == 1 && value.phase == .completedAsset {
+                    try? FileManager.default.removeItem(at: keeperURL)
+                }
+            }
+            let outcome = try immediate
+                ? service.deleteIdenticalCleanupAssetsImmediately(plan: plan, onProgress: progress)
+                : service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: progress)
+            XCTAssertEqual(outcome.sourceChangedAssetIDs.count, 1)
+            XCTAssertEqual(outcome.recycledEntryIDs.count + outcome.permanentlyDeletedAssetIDs.count, 1)
+            let retained = try XCTUnwrap(assets.first { $0.assetID == outcome.sourceChangedAssetIDs.first })
+            XCTAssertEqual(try Data(contentsOf: retained.fileURL), bytes)
+        }
+    }
+
+    func testOriginalVideoEvidenceProtectsMoveRestoreAndRejectsChangedBytesOnFastDelete() throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 7, count: 800_000)
+        let asset = try env.seedAsset(relativePath: "video.mov", contents: bytes)
+        try env.prepareOriginalVideoEvidence(assetID: asset.assetID)
+        let service = env.makeRecycleService()
+        let moved = try service.moveFolderAssetsToRecycle(assetIDs: [asset.assetID])
+        XCTAssertEqual(moved.recycledEntryIDs.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: asset.fileURL.path))
+        let entry = try XCTUnwrap(try service.listRecycledEntries().first)
+        try service.restore(entryID: entry.id)
+        XCTAssertEqual(try Data(contentsOf: asset.fileURL), bytes)
+
+        var before = stat()
+        XCTAssertEqual(stat(asset.fileURL.path, &before), 0)
+        let handle = try FileHandle(forWritingTo: asset.fileURL)
+        try handle.write(contentsOf: Data(repeating: 9, count: bytes.count))
+        try handle.close()
+        var times = [before.st_atimespec, before.st_mtimespec]
+        XCTAssertEqual(utimensat(AT_FDCWD, asset.fileURL.path, &times, 0), 0)
+        let blocked = try service.deleteAssetsImmediately(assetIDs: [asset.assetID], onProgress: { _ in })
+        XCTAssertTrue(blocked.recycledEntryIDs.isEmpty)
+        XCTAssertEqual(blocked.sourceChangedAssetIDs, [asset.assetID])
+        XCTAssertEqual(try Data(contentsOf: asset.fileURL), Data(repeating: 9, count: bytes.count))
+    }
+
+    func testOriginalVideoEvidenceRejectsStaleRevisionBeforeSourceMutation() throws {
+        let env = try RecycleTestEnv(label: #function)
+        defer { env.cleanup() }
+        let bytes = Data(repeating: 5, count: 1_000)
+        let asset = try env.seedAsset(relativePath: "stale.mp4", contents: bytes)
+        try env.prepareOriginalVideoEvidence(assetID: asset.assetID)
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET content_revision = 2 WHERE id = ?", arguments: [asset.assetID.uuidString.lowercased()])
+        }
+        let result = try env.makeRecycleService().moveFolderAssetsToRecycle(assetIDs: [asset.assetID])
+        XCTAssertTrue(result.recycledEntryIDs.isEmpty)
+        XCTAssertEqual(result.sourceChangedAssetIDs, [asset.assetID])
+        XCTAssertEqual(try Data(contentsOf: asset.fileURL), bytes)
+    }
+
+    func testOriginalVideoRejectsRestoredMtimeWriteAfterHashBeforeMoveOrDelete() throws {
+        for deleteImmediately in [false, true] {
+            let env = try RecycleTestEnv(label: "\(#function)-\(deleteImmediately)")
+            defer { env.cleanup() }
+            let bytes = Data(repeating: 3, count: 10_000)
+            let replacement = Data(repeating: 4, count: bytes.count)
+            let asset = try env.seedAsset(relativePath: "race.mp4", contents: bytes)
+            try env.prepareOriginalVideoEvidence(assetID: asset.assetID)
+            var service = env.makeRecycleService()
+            service.quarantineIO.beforeSourceFinalVerification = {
+                var before = stat()
+                XCTAssertEqual(stat(asset.fileURL.path, &before), 0)
+                do {
+                    let handle = try FileHandle(forWritingTo: asset.fileURL)
+                    try handle.write(contentsOf: replacement)
+                    try handle.close()
+                    var times = [before.st_atimespec, before.st_mtimespec]
+                    XCTAssertEqual(utimensat(AT_FDCWD, asset.fileURL.path, &times, 0), 0)
+                } catch { XCTFail("fixture mutation failed: \(error)") }
+            }
+            let result = try deleteImmediately
+                ? service.deleteAssetsImmediately(assetIDs: [asset.assetID], onProgress: { _ in })
+                : service.moveFolderAssetsToRecycle(assetIDs: [asset.assetID])
+            XCTAssertTrue(result.recycledEntryIDs.isEmpty)
+            XCTAssertEqual(result.sourceChangedAssetIDs, [asset.assetID])
+            XCTAssertEqual(try Data(contentsOf: asset.fileURL), replacement)
+        }
+    }
+
     func testIdenticalCleanupRetainsEveryFavoriteAndDeletesOnlyOrdinaryCopies() {
         let favoriteA = UUID()
         let favoriteB = UUID()
@@ -659,6 +1232,55 @@ final class LibrarySlimmingRecycleTests: XCTestCase {
 
         XCTAssertTrue(plan.isEmpty)
         XCTAssertEqual(plan.skippedGroupCount, 1)
+    }
+
+    func testIdenticalCleanupRejectsNewFavoriteBeforeAnyGroupMutation() throws {
+        // Exercise local and PhotoKit-observed protection for both execution modes.
+        for observed in [false, true] {
+            for immediate in [false, true] {
+                let env = try RecycleTestEnv(label: #function)
+                defer { env.cleanup() }
+                let bytes = Data("same favorite-protected bytes".utf8)
+                let first = try env.seedAsset(relativePath: "first.jpg", contents: bytes)
+                let second = try env.seedAsset(relativePath: "second.jpg", contents: bytes)
+                let third = try env.seedAsset(relativePath: "third.jpg", contents: bytes)
+                let assets = [first, second, third]
+                for asset in assets {
+                    try env.seedVerifiedSimilarityFingerprint(
+                        assetID: asset.assetID, sha256: Data(SHA256.hash(data: bytes)))
+                }
+                let service = env.makeRecycleService()
+                let cluster = SlimmingCluster(
+                    id: UUID(), kind: .byteIdentical,
+                    memberAssetIDs: assets.map(\.assetID),
+                    representativeAssetID: first.assetID, score: 0,
+                    modelIdentity: .featurePrintOnly)
+                let plan = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+                XCTAssertEqual(plan.assetIDsToRecycle.count, 2)
+                let protectedID = try XCTUnwrap(plan.assetIDsToRecycle.last)
+                try env.database.pool.write { db in
+                    try db.execute(sql: """
+                        INSERT INTO asset_favorite_state (
+                            asset_id, desired_value, photos_observed_value, sync_status,
+                            intent_revision, requested_at_ms, updated_at_ms
+                        ) VALUES (?, ?, ?, 'localOnly', 1, 1, 1)
+                        """, arguments: [protectedID.uuidString.lowercased(),
+                                         observed ? 0 : 1, observed ? 1 : 0])
+                }
+                XCTAssertThrowsError(try immediate
+                    ? service.deleteIdenticalCleanupAssetsImmediately(plan: plan, onProgress: { _ in })
+                    : service.moveIdenticalCleanupAssetsToRecycle(plan: plan, onProgress: { _ in })) {
+                    XCTAssertEqual($0 as? LibrarySlimmingRecycleError, .cleanupPlanChanged)
+                }
+                for asset in assets {
+                    XCTAssertEqual(try Data(contentsOf: asset.fileURL), bytes)
+                }
+                XCTAssertTrue(try service.listRecycleBinEntries().isEmpty)
+                let refreshed = try service.makeIdenticalCleanupPlan(clusters: [cluster])
+                XCTAssertTrue(refreshed.survivorAssetIDs.contains(protectedID))
+                XCTAssertFalse(refreshed.assetIDsToRecycle.contains(protectedID))
+            }
+        }
     }
 
     func testIdenticalCleanupExecutionRejectsChangedContentRevisionBeforeMutation() throws {
@@ -3256,7 +3878,8 @@ private final class RecycleTestEnv {
         clock: any JobClock = FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs),
         mutationAccess: (any FolderMutationAccessing)? = nil,
         jobQueue: (any JobQueue)? = nil,
-        photosMutation: (any PhotosLibraryMutationPort)? = nil
+        photosMutation: (any PhotosLibraryMutationPort)? = nil,
+        photosVideoOriginals: (any PhotosOriginalVideoContentPort)? = nil
     ) -> LibrarySlimmingRecycleService {
         LibrarySlimmingRecycleService(
             database: database,
@@ -3266,8 +3889,28 @@ private final class RecycleTestEnv {
             clock: clock,
             jobQueue: jobQueue,
             photosMutation: photosMutation,
+            originalVideoDigest: makeOriginalVideoDigest(clock: clock),
+            photosVideoOriginals: photosVideoOriginals,
             pixelCachePurger: makePixelCachePurger(clock: clock)
         )
+    }
+
+    func prepareOriginalVideoEvidence(assetID: UUID) throws {
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video', media_type = 'public.mpeg-4', duration_ms = 1000 WHERE id = ?",
+                arguments: [assetID.uuidString.lowercased()])
+            try db.execute(sql: "UPDATE file_fingerprint SET sha256 = NULL WHERE asset_id = ?", arguments: [assetID.uuidString.lowercased()])
+        }
+        _ = try makeOriginalVideoDigest().completeFolderVideo(assetID: assetID)
+    }
+
+    func makeOriginalVideoDigest(
+        clock: any JobClock = FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs)
+    ) -> OriginalVideoDigestService {
+        let bookmarks = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [Data("bookmark".utf8): sourceRoot])
+        let access = FolderReconcileSourceAccessService(repository: GRDBFolderSourceAuthorizationRepository(database: database),
+            bookmarkPort: bookmarks, rootValidator: FolderRootValidator(), clock: FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs))
+        return OriginalVideoDigestService(database: database, sourceAccess: access, clock: clock)
     }
 
     func makePixelCachePurger(
@@ -3415,6 +4058,17 @@ private final class RecycleTestEnv {
             )
         }
         return SeededAsset(assetID: assetID, fileURL: fileURL)
+    }
+
+    func seedPhotosVideo(localIdentifier: String, reader: any PhotosOriginalVideoContentPort) throws -> UUID {
+        let id = try seedPhotosAsset(localIdentifier: localIdentifier)
+        try database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET media_kind = 'video', media_type = 'public.mpeg-4', duration_ms = 1000 WHERE id = ?",
+                arguments: [id.uuidString.lowercased()])
+        }
+        try PhotosOriginalVideoDigestService(database: database, reader: reader,
+            clock: FixedJobClock(nowMs: FolderReconcileTestSupport.baseTimeMs)).complete(assetID: id)
+        return id
     }
 
     func seedPhotosAsset(localIdentifier: String = "local-id") throws -> UUID {
@@ -3596,4 +4250,30 @@ private func extendedAttribute(name: String, at url: URL) throws -> Data {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
     return data
+}
+
+private final class RecyclePhotosVideoOriginalReader: PhotosOriginalVideoContentPort, @unchecked Sendable {
+    var bytes: Data
+    var editedIDs = Set<String>()
+    var cloudIDs = Set<String>()
+    var identitySuffix = "v1"
+    var calls = 0
+    init(bytes: Data) { self.bytes = bytes }
+    func requestLocalOriginalVideoDigest(localIdentifier: String, checkCancellation: () throws -> Void,
+        onByteProgress: (Int64, Int64) -> Void) throws -> PhotosOriginalVideoDigest {
+        try checkCancellation()
+        calls += 1
+        if cloudIDs.contains(localIdentifier) { throw PhotosLibraryError.cloudOnly }
+        return PhotosOriginalVideoDigest(sha256: Data(SHA256.hash(data: bytes)), byteCount: Int64(bytes.count),
+            resourceIdentity: "\(localIdentifier)-\(identitySuffix)", hasAdjustments: editedIDs.contains(localIdentifier))
+    }
+}
+
+@MainActor
+private struct SlimmingSyntheticVideoProvider: LibraryVideoPlaybackProviding {
+    let urls: [UUID: URL]
+    func prepareVideoPlayback(assetID: UUID) async throws -> LibraryVideoPlaybackResource {
+        guard let url = urls[assetID] else { throw LibraryOriginalAssetOpenError.unavailable }
+        return LibraryVideoPlaybackResource(url: url)
+    }
 }

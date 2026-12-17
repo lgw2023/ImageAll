@@ -192,10 +192,17 @@ enum PerceptualImageHash {
         let aspectDelta = abs(crossLeft - crossRight) / max(crossLeft, crossRight)
         guard aspectDelta <= 0.01 else { return false }
 
-        let totalDifference = zip(leftSignature, rightSignature).reduce(into: 0) { total, pair in
-            total += abs(Int(pair.0) - Int(pair.1))
+        if leftSignature == rightSignature { return true }
+        let maximumDifference = 12 * leftSignature.count
+        return leftSignature.withUnsafeBytes { (leftBytes: UnsafeRawBufferPointer) in
+            rightSignature.withUnsafeBytes { (rightBytes: UnsafeRawBufferPointer) in
+                var totalDifference = 0
+                for index in leftBytes.indices {
+                    totalDifference += abs(Int(leftBytes[index]) - Int(rightBytes[index]))
+                    if totalDifference > maximumDifference { return false }
+                }
+                return true
+            }
         }
-        let meanAbsoluteDifference = Double(totalDifference) / Double(leftSignature.count)
-        return meanAbsoluteDifference <= 12
     }
 }
