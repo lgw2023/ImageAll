@@ -365,7 +365,7 @@ private struct DiscoveryThumbnail: View {
 private struct DiscoveryViewer: View {
     let item: DiscoveryMatch
     let model: LibraryWorkspaceModel
-    let session: DiscoverySession
+    @ObservedObject var session: DiscoverySession
     let onReturn: () -> Void
     @State private var image: NSImage?
     @State private var loading = true
@@ -379,7 +379,8 @@ private struct DiscoveryViewer: View {
                 Button("返回候选", action: onReturn).keyboardShortcut(.cancelAction)
             }
             if item.facts.kind == "video" {
-                LibraryVideoViewer(assetID: item.id, contentRevision: item.revision, model: model)
+                LibraryVideoViewer(assetID: item.id, contentRevision: item.revision, model: model,
+                    evidenceSource: .discovery(session.pendingSuggestions(for: item).first(where: \.isPersonal)))
             } else if let image {
                 Image(nsImage: image).resizable().scaledToFit()
                     .accessibilityLabel("照片预览")
@@ -407,6 +408,14 @@ private struct DiscoveryViewer: View {
     }
 }
 
+private extension DiscoverySession {
+    func pendingSuggestions(for item: DiscoveryMatch) -> [DiscoveryMatch.Suggestion] {
+        guard let current = result.matches.first(where: { $0.id == item.id }),
+              current.revision == item.revision else { return [] }
+        return item.suggestions.filter { $0.sourceID == source && current.suggestions.contains($0) }
+    }
+}
+
 private struct DiscoveryReview: View {
     let item: DiscoveryMatch
     let model: LibraryWorkspaceModel
@@ -422,9 +431,7 @@ private struct DiscoveryReview: View {
     }
 
     private var pending: [DiscoveryMatch.Suggestion] {
-        guard let current = session.result.matches.first(where: { $0.id == item.id }),
-              current.revision == item.revision else { return [] }
-        return item.suggestions.filter { $0.sourceID == session.source && current.suggestions.contains($0) }
+        session.pendingSuggestions(for: item)
     }
 
     var body: some View {

@@ -191,9 +191,26 @@ final class LibraryVideoViewingSession: ObservableObject {
 }
 
 struct LibraryVideoViewer: View {
+    enum EvidenceSource {
+        case reviewQueue
+        case discovery(DiscoveryMatch.Suggestion?)
+    }
+
     let assetID: UUID
     let contentRevision: Int
     @ObservedObject var model: LibraryWorkspaceModel
+    var evidenceSource: EvidenceSource = .reviewQueue
+
+    private var identity: LibraryVideoViewingSession.Identity { .init(assetID: assetID, revision: contentRevision) }
+
+    private var evidence: VideoEvidenceKey? {
+        switch evidenceSource {
+        case .reviewQueue:
+            model.videoEvidenceTagID(for: assetID).map { VideoEvidenceKey(identity: identity, tagID: $0, discoveryLabel: nil) }
+        case .discovery(let suggestion):
+            suggestion.map { VideoEvidenceKey(identity: identity, tagID: $0.id, discoveryLabel: $0.label) }
+        }
+    }
 
     var body: some View {
         LibraryVideoViewerContent(
@@ -203,9 +220,15 @@ struct LibraryVideoViewer: View {
             canAnalyze: model.videoAnalysisService != nil
                 && model.inspectorDetail?.assetID == assetID
                 && (model.inspectorDetail?.durationMs ?? 0) > 0,
-            reviewTagID: model.videoEvidenceTagID(for: assetID)
+            evidence: evidence
         ).equatable()
     }
+}
+
+private struct VideoEvidenceKey: Hashable {
+    let identity: LibraryVideoViewingSession.Identity
+    let tagID: UUID
+    let discoveryLabel: String?
 }
 
 private extension LibraryWorkspaceModel {
@@ -223,32 +246,31 @@ private struct LibraryVideoViewerContent: View, @MainActor Equatable {
     let contentRevision: Int
     private let model: LibraryWorkspaceModel
     private let canAnalyze: Bool
-    private let reviewTagID: UUID?
+    private let evidence: VideoEvidenceKey?
     @ObservedObject private var session: LibraryVideoViewingSession
     @State private var analysisTask: Task<Void, Never>?
     @State private var analysisRequest: UUID?
     @State private var contentCandidates: [FolderVideoAnalysisService.ContentCandidate] = []
     @State private var analysisFrames: [VideoAnalysisFrame] = []
     @State private var analysisMessage: String?
-    @State private var predictionEvidence: VideoPredictionEvidenceReader.Snapshot?
     @State private var reloadGeneration = 0
     @State private var showsTechnicalInformation = false
     @State private var confirmsCloudDownload = false
     @State private var cloudConfirmationIdentity: LibraryVideoViewingSession.Identity?
     @State private var pendingCloudDownload: (identity: LibraryVideoViewingSession.Identity, request: UUID, grant: PhotosCloudDownloadGrant)?
 
-    init(assetID: UUID, contentRevision: Int, model: LibraryWorkspaceModel, canAnalyze: Bool, reviewTagID: UUID?) {
+    init(assetID: UUID, contentRevision: Int, model: LibraryWorkspaceModel, canAnalyze: Bool, evidence: VideoEvidenceKey?) {
         self.assetID = assetID
         self.contentRevision = contentRevision
         self.model = model
         self.canAnalyze = canAnalyze
-        self.reviewTagID = reviewTagID
+        self.evidence = evidence
         session = model.videoViewingSession
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.assetID == rhs.assetID && lhs.contentRevision == rhs.contentRevision
-            && lhs.model === rhs.model && lhs.canAnalyze == rhs.canAnalyze && lhs.reviewTagID == rhs.reviewTagID
+            && lhs.model === rhs.model && lhs.canAnalyze == rhs.canAnalyze && lhs.evidence == rhs.evidence
     }
 
     private var identity: LibraryVideoViewingSession.Identity {
@@ -467,25 +489,13 @@ private struct LibraryVideoViewerContent: View, @MainActor Equatable {
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
-            if let predictionEvidence {
-                VideoPredictionEvidenceStrip(snapshot: predictionEvidence) { time in
-                    Task { _ = await session.seekToAnalysisTime(time, expected: identity) }
-                }
+            if let evidence, let service = model.videoAnalysisService {
+                VideoEvidencePanel(key: evidence, service: service, session: session)
+                    .id(evidence)
             }
             analysisEvidence
         }
         .accessibilityIdentifier("libraryVideoViewer")
-        .task(id: "evidence:\(assetID):\(contentRevision):\(String(describing: reviewTagID))") {
-            predictionEvidence = nil
-            guard let tagID = reviewTagID, let service = model.videoAnalysisService else { return }
-            let selected = identity
-            let snapshot = try? await Task.detached {
-                try VideoPredictionEvidenceReader(database: service.database).read(
-                    assetID: selected.assetID, revision: selected.revision, tagID: tagID)
-            }.value
-            guard !Task.isCancelled, identity == selected, model.videoEvidenceTagID(for: assetID) == tagID else { return }
-            predictionEvidence = snapshot
-        }
         .task(id: "\(assetID):\(contentRevision):\(reloadGeneration)") {
             let download = pendingCloudDownload
             pendingCloudDownload = nil
@@ -568,12 +578,39 @@ private struct LibraryVideoPlayerSurface: NSViewRepresentable {
     }
 }
 
+private struct VideoEvidencePanel: View {
+    let key: VideoEvidenceKey
+    let service: FolderVideoAnalysisService
+    let session: LibraryVideoViewingSession
+    @State private var snapshot: VideoPredictionEvidenceReader.Snapshot?
+
+    var body: some View {
+        VStack {
+            if let snapshot {
+                VideoPredictionEvidenceStrip(snapshot: snapshot, tag: key.discoveryLabel) { time in
+                    Task { _ = await session.seekToAnalysisTime(time, expected: key.identity) }
+                }
+            }
+        }
+        .task {
+            let current = try? await CatalogBlockingExecutor.shared.run(priority: .userInitiated) { [key, service] in
+                try VideoPredictionEvidenceReader(database: service.database).read(
+                    assetID: key.identity.assetID, revision: key.identity.revision, tagID: key.tagID)
+            }
+            guard !Task.isCancelled else { return }
+            snapshot = current
+        }
+    }
+}
+
 struct VideoPredictionEvidenceStrip: View {
     let snapshot: VideoPredictionEvidenceReader.Snapshot
+    var tag: String? = nil
     let seek: (Int64) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("建议输入证据 · 模型版本 \(snapshot.modelRevision)").font(.caption.bold())
+            Text((tag.map { $0 + " · " } ?? "") + "建议输入证据 · 模型版本 \(snapshot.modelRevision)")
+                .font(.caption.bold()).lineLimit(1)
             Text("这些帧共同参与评分，不代表模型单独依据某一帧作出判断。缓存缺失时保留原时间点，不自动重建。")
                 .font(.caption).foregroundStyle(.secondary)
             ScrollView(.horizontal) {
@@ -589,9 +626,10 @@ struct VideoPredictionEvidenceStrip: View {
                                 Text(String(format: "%.3f 秒", Double(frame.actualTimeMs) / 1_000)).font(.caption.monospacedDigit())
                             }
                         }.buttonStyle(.bordered)
+                            .accessibilityLabel(String(format: "定位到建议采样帧 %.3f 秒", Double(frame.actualTimeMs) / 1_000))
                     }
                 }
-            }
+            }.frame(height: 104)
         }.padding(.horizontal, 12)
     }
 }

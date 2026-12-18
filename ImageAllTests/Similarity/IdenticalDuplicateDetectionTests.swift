@@ -174,17 +174,15 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
     func testRealVideoFeaturesTrainPredictAndResolveFrozenReviewEvidence() async throws {
         let env = try SimilarityTestSupport.Environment(label: #function)
         defer { env.cleanup() }
-        let positiveURL = env.root.appendingPathComponent("positive.mov")
-        let negativeURL = env.root.appendingPathComponent("negative.mov")
-        try await Self.writeVideoControl(positiveURL, variant: 3)
-        try await Self.writeVideoControl(negativeURL, variant: 2)
-        let positive = try Data(contentsOf: positiveURL)
-        let negative = try Data(contentsOf: negativeURL)
+        // The candidate moves differently from both training circles. No copied positive file.
         var assets: [UUID] = []
-        for index in 0..<5 {
+        for (index, motion) in [-16, 18, -10, 14, 30].enumerated() {
+            let url = env.root.appendingPathComponent("control-\(index).mov")
+            try await Self.writeVideoControl(url, variant: index == 2 || index == 3 ? 2 : 3, motion: motion)
             assets.append(try env.seedAsset(relativePath: "training-\(index).mov",
-                contents: index == 2 || index == 3 ? negative : positive,
-                mediaType: "com.apple.quicktime-movie", mediaKind: .video, durationMs: 4000).assetID)
+                contents: Data(contentsOf: url),
+                mediaType: "com.apple.quicktime-movie", mediaCreatedAtMs: index == 4 ? 1770000000000 : 1700000000000,
+                mediaKind: .video, durationMs: 4000).assetID)
         }
         let tagID = UUID()
         try await env.database.pool.write { db in
@@ -252,7 +250,14 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
                 database: env.database, analysis: analysis, review: review, assetID: assets[4], tagID: tagID,
                 sourceURL: env.sourceRoot.appendingPathComponent("training-4.mov"), evidencePath: evidencePath)
         }
-        _ = try tags.batchAccept(tagID: tagID, assetIDs: [assets[4]], timestampMs: 3)
+        if ProcessInfo.processInfo.environment["IMAGEALL_TEST_HOST_ISOLATION"] == "1" {
+            try await LibraryVideoViewingTests.verifyDiscoveryEvidence(
+                analysis: analysis, review: review, assetID: assets[4], sourceID: env.sourceID,
+                sourceURL: env.sourceRoot.appendingPathComponent("training-4.mov"), snapshot: queued,
+                media: TimeStoryProductionMedia(images: StoryFreezeImageStub(), videos: analysis))
+        } else {
+            _ = try tags.batchAccept(tagID: tagID, assetIDs: [assets[4]], timestampMs: 3)
+        }
         XCTAssertNil(try reader.read(assetID: assets[4], revision: 1, tagID: tagID))
     }
 
@@ -358,7 +363,7 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
         }
     }
 
-    private static func writeVideoControl(_ url: URL, variant: Int) async throws {
+    private static func writeVideoControl(_ url: URL, variant: Int, motion: Int = 0) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 256, AVVideoHeightKey: 192])
@@ -384,15 +389,16 @@ final class IdenticalDuplicateDetectionTests: XCTestCase {
             let pixels = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
             let stride = CVPixelBufferGetBytesPerRow(buffer)
             let kind = variant == 3 ? 1 : (frame < 20 ? 0 : variant)
+            let shift = motion * (frame - 20) / 20
             for y in 0..<192 { for x in 0..<256 {
                 let offset = y * stride + x * 4
                 var red = 230, green = 230, blue = 230
                 if kind == 0 {
                     let shade = (x / 16) % 2 == 0 ? 40 : 200
                     red = shade; green = shade; blue = shade
-                } else if kind == 1, (x - 128) * (x - 128) + (y - 96) * (y - 96) < 65 * 65 {
+                } else if kind == 1, (x - 128 - shift) * (x - 128 - shift) + (y - 96) * (y - 96) < 65 * 65 {
                     red = 235; green = 25; blue = 30
-                } else if kind == 2, (x / 32 + y / 32) % 2 == 0 {
+                } else if kind == 2, ((x + 64 - shift) / 32 + y / 32) % 2 == 0 {
                     red = 20; green = 40; blue = 230
                 }
                 pixels[offset] = UInt8(blue); pixels[offset + 1] = UInt8(green)

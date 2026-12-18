@@ -16,6 +16,7 @@ struct DiscoveryMatch: Identifiable, Sendable, Equatable {
         let id: UUID
         let sourceID: UUID
         let name: String
+        let isPersonal: Bool
         let label: String
     }
 
@@ -211,7 +212,7 @@ struct LibraryDiscovery: Sendable {
                               let id = UUID(uuidString: row["tag_id"]) else { continue }
                         let label = tag.personalName.map { "个人标签 · " + $0 } ?? tag.label
                         pending[row["asset_id"], default: [:]][tag.normalized] = .init(
-                            id: id, sourceID: source, name: row["name"], label: label)
+                            id: id, sourceID: source, name: row["name"], isPersonal: tag.personalName != nil, label: label)
                     }
                 }
             }

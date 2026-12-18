@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import AVFoundation
+@preconcurrency import AVKit
 import Foundation
 import GRDB
 import XCTest
@@ -24,6 +25,122 @@ final class LibraryVideoViewingTests: XCTestCase {
         }
         return URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+    }
+
+    static func verifyDiscoveryEvidence(
+        analysis: FolderVideoAnalysisService, review: PersonalizationReviewService, assetID: UUID, sourceID: UUID,
+        sourceURL: URL, snapshot: VideoPredictionEvidenceReader.Snapshot, media: any TimeStoryMediaLoading
+    ) async throws {
+        let workspace = FakeLibraryWorkspaceService(
+            connectedSource: .init(id: sourceID, displayName: "合成视频", state: .active),
+            reconciledItems: [], startsConnected: true)
+        let session = DiscoverySession(catalog: LibraryDiscovery(database: analysis.database),
+                                       media: media, models: LibraryDiscoveryTests.isolatedModels())
+        let discovery = DiscoveryContext(catalog: session.catalog) { _ in session }
+        let model = LibraryWorkspaceModel(service: workspace, discovery: discovery, review: review,
+            videoPlaybackProvider: InteractiveSyntheticVideoProvider(url: sourceURL), idlePrewarmInstallEventMonitor: false)
+        model.videoAnalysisService = analysis
+        await model.start()
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApplication.shared.accessibilityAttributeValue(enhanced)
+        NSApplication.shared.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApplication.shared.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        let view = RootView(presentation: .init(productName: "ImageAll", foundationReady: true, catalogState: .catalogReady),
+                            workspaceModel: model).environmentObject(ToolbarDisplayModeSettingsModel())
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1240, height: 820),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: view)
+        window.orderBack(nil)
+        defer { model.videoViewingSession.stop(); session.revoke(); window.close() }
+        let ui = SyntheticWindowControls()
+        try await ui.settle(800)
+        try await ui.press("查找与取材", in: window)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        try await ui.press("允许本机 Agent 查询所选来源", in: sheet)
+        let grant = try XCTUnwrap(session.grant)
+        let query = ["query", "--year", "2026", "--kind", "video", "--tag", "Circle"]
+        let answer = try await LibraryDiscoveryTests.runAgent(grant: grant, args: query)
+        XCTAssertFalse(answer.contains("jpegSHA256"))
+        XCTAssertEqual(session.result.matches.map(\.id), [assetID])
+        XCTAssertEqual(session.result.pendingCount, 1)
+        XCTAssertNil(model.selectedReviewItemID)
+        try await ui.settle()
+        try await ui.press("播放", in: sheet)
+        let viewer = try XCTUnwrap(sheet.attachedSheet)
+        let playback = model.videoViewingSession
+        for _ in 0..<50 where playback.state != .ready { try await ui.settle(100) }
+        XCTAssertEqual(playback.identity?.assetID, assetID)
+        XCTAssertEqual(playback.state, .ready)
+        let labels = snapshot.frames.map { String(format: "定位到建议采样帧 %.3f 秒", Double($0.actualTimeMs) / 1000) }
+        func visibleFrames() -> Set<String> {
+            Set(ui.nodes(viewer).compactMap { $0.accessibilityLabel?() }.filter { $0.hasPrefix("定位到建议采样帧") })
+        }
+        for _ in 0..<30 where visibleFrames().isEmpty { try await ui.settle(100) }
+        try ui.capture("clip-inputs", viewer)
+        XCTAssertEqual(visibleFrames(), Set(labels))
+        // Window layer snapshots omit the AVKit surface. Check the actual player and decoded output.
+        func playerView(in view: NSView) -> AVPlayerView? {
+            if let player = view as? AVPlayerView { return player }
+            for child in view.subviews {
+                if let player = playerView(in: child) { return player }
+            }
+            return nil
+        }
+        let surface = try XCTUnwrap(playerView(in: XCTUnwrap(viewer.contentView)))
+        XCTAssertTrue(surface.player === playback.player)
+        let playingItem = try XCTUnwrap(playback.player.currentItem)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        playingItem.add(output)
+        let middle = labels.count / 2
+        try await ui.press(labels[middle], in: viewer)
+        let target = Double(snapshot.frames[middle].actualTimeMs) / 1000
+        XCTAssertEqual(playback.player.currentTime().seconds, target, accuracy: 0.05)
+        XCTAssertEqual(playback.player.rate, 0)
+        for _ in 0..<30 where !surface.isReadyForDisplay { try await ui.settle(100) }
+        XCTAssertTrue(surface.isReadyForDisplay)
+        let frame = try XCTUnwrap(output.copyPixelBuffer(forItemTime: playback.player.currentTime(), itemTimeForDisplay: nil))
+        playingItem.remove(output)
+        XCTAssertEqual(CVPixelBufferGetPixelFormatType(frame), kCVPixelFormatType_32BGRA)
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        let bytes = CVPixelBufferGetBaseAddress(frame)!.assumingMemoryBound(to: UInt8.self)
+        let center = CVPixelBufferGetHeight(frame) / 2 * CVPixelBufferGetBytesPerRow(frame) + CVPixelBufferGetWidth(frame) / 2 * 4
+        let rgb = [bytes[center+2], bytes[center+1], bytes[center]]
+        CVPixelBufferUnlockBaseAddress(frame, .readOnly)
+        XCTAssertTrue(rgb[0] > 200 && rgb[1] < 60 && rgb[2] < 60)
+        print("Video prediction inputs", labels.count, "seek seconds", playback.player.currentTime().seconds, "center RGB", rgb)
+        try await ui.press("接受建议「个人标签 · Circle」", in: viewer)
+        for _ in 0..<50 where session.result.pendingCount != 0 { try await ui.settle(100) }
+        try await ui.settle()
+        XCTAssertTrue(visibleFrames().isEmpty)
+        try ui.capture("clip-confirmed", viewer)
+        try await ui.press("返回候选", in: viewer)
+        _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: query)
+        XCTAssertEqual(session.result.matches.map(\.id), [assetID])
+        XCTAssertEqual(session.result.matches.first?.facts.tags, ["Circle"])
+        XCTAssertEqual(session.result.pendingCount, 0)
+        try await ui.settle()
+        try ui.capture("clip-result", sheet)
+        try await ui.press("选择 " + sourceURL.lastPathComponent, in: sheet)
+        let delivery = ["delivery", sourceURL.deletingLastPathComponent().deletingLastPathComponent().path]
+        _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
+        try await ui.press("交付所选…", in: sheet)
+        try await ui.press("允许交付", in: sheet.attachedSheet ?? sheet)
+        let json = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery)
+        let files = try JSONDecoder().decode([[String: String]].self, from: Data(json.utf8))
+        XCTAssertEqual(files.count, 1)
+        let copy = URL(fileURLWithPath: try XCTUnwrap(files.first?["path"]))
+        XCTAssertEqual(try Data(contentsOf: copy), try Data(contentsOf: sourceURL))
+        try LibraryDiscoveryTests.checkDecodeIfConfigured(copy)
+        if ProcessInfo.processInfo.environment["IMAGEALL_TEST_CAPTURE"] == "1" {
+            let video = FileManager.default.temporaryDirectory.appendingPathComponent("verified-clip-\(UUID()).mov")
+            try FileManager.default.copyItem(at: copy, to: video)
+            print("clip-delivery", video.path)
+        }
+        try await ui.press("完成", in: sheet)
+        _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
     }
 
     static func verifyInteractiveFrozenReviewEvidence(database: CatalogDatabase,
