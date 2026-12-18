@@ -1,5 +1,7 @@
 # 独立网页开发
 
+> 网页版自 2026-12-19 起暂停开发，冻结在 `21c0a121`。以下流程留待项目所有者明确恢复后使用。
+
 在 `/Volumes/SSD1/ImageAll-Web-Dev` 的 `lgw/imageall-web-dev` 分支工作。
 `/Volumes/SSD1/ImageAll` 保持 main，用于稳定集成。
 日常 App 的固定副本位于 `/Volumes/SSD1/ImageAll-Daily/ImageAll.app`；复制完整性和签名

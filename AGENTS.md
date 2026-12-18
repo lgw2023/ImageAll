@@ -6,7 +6,13 @@
 
 ## 网页独立开发工作区
 
-网页开发使用 `/Volumes/SSD1/ImageAll-Web-Dev` 的 `lgw/imageall-web-dev` 分支。
+**网页版开发已暂停（2026-12-19）**
+
+按项目所有者决定，Web Companion 冻结在 `21c0a121`。保留现有功能、内置资源和独立工作区。
+在项目所有者明确恢复前，不推进网页开发、重新构建网页资源或安排网页专项验收。
+旧计划和交接单中的网页待办一并暂停。Mac 原生开发照常进行。
+
+恢复开发后使用 `/Volumes/SSD1/ImageAll-Web-Dev` 的 `lgw/imageall-web-dev` 分支。
 每轮修改前后核对 cwd、分支和主工作区状态。启动方式见 `WebCompanionApp/DEVELOPMENT.md`。
 `npm run dev` 仅运行 Vite 和合成 Host 浏览器窗口；禁止自动连接日常图库、覆盖或重启 Xcode 正在运行的 ImageAll。
 网页构建产物只留在本 worktree。若需运行 Swift Host，必须先满足 ADR-072 的数据、应用身份、
