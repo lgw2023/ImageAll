@@ -1,5 +1,6 @@
 """Run the Debug companion against an isolated direct Mac XCTest, never a daily host."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,9 @@ def exercise(products, mobile, simulator, run, scratch):
     bundle = "com.gwlee.ImageAllMobile"
     sim("bootstatus", simulator, "-b")
     sim("install", simulator, mobile)
+    # Let the simulator accessibility service start before the short-lived offer is issued.
+    subprocess.run(["axe", "describe-ui", "--udid", simulator], check=True,
+                   timeout=25, stdout=subprocess.DEVNULL)
     phone = Path(sim("get_app_container", simulator, bundle, "data")) / "Documents" / run
     phone.mkdir(mode=0o700)
     app = products / "ImageAll.app/Contents"
@@ -47,10 +51,28 @@ def exercise(products, mobile, simulator, run, scratch):
     def launch(phase):
         print(sim("launch", simulator, bundle, "--paired-review-probe", run, phase), flush=True)
 
-    def tap(label):
+    def tap(label, by="--label"):
+        time.sleep(0.55)
         # This ID is always returned by this run's simctl create. Never target the active device.
-        subprocess.run(["axe", "tap", "--udid", simulator, "--label", label, "--wait-timeout", "8"],
+        subprocess.run(["axe", "tap", "--udid", simulator, by, label, "--wait-timeout", "8"],
                        check=True, timeout=15)
+
+    def wait_for_receipt(text):
+        for _ in range(12):
+            time.sleep(0.5)
+            tree = subprocess.check_output(["axe", "describe-ui", "--udid", simulator],
+                                           text=True, timeout=8)
+            if text in json.dumps(json.loads(tree), ensure_ascii=False):
+                print("Observed", text, flush=True)
+                return
+        capture("missing-receipt")
+        raise TimeoutError(text)
+
+    def scroll_to(label):
+        time.sleep(0.65)
+        subprocess.run(["axe", "swipe", "--udid", simulator, "--start-x", "30", "--start-y", "680",
+                        "--end-x", "30", "--end-y", "350", "--duration", "0.45",
+                        "--until-label", label, "--max-swipes", "4"], check=True, timeout=12)
 
     def capture(phase):
         time.sleep(0.65)
@@ -61,6 +83,22 @@ def exercise(products, mobile, simulator, run, scratch):
         shutil.copyfile(mac / "offer.json", phone / "offer.json")
         sim("addmedia", simulator, mac / (run + ".jpg"))
         launch("pair")
+        wait_for("home", [phone])
+        capture("home")
+        tap("Mac 图库")
+        scroll_to("手动配对 JSON")
+        tap("手动配对 JSON")
+        scroll_to("使用配对 JSON")
+        tap("使用配对 JSON")
+        wait_for("paired", [phone])
+        capture("library")
+        tap("审核")
+        tap("review-tag-海边", "--id")
+        tap("预览 000-candidate.jpg")
+        wait_for("preview", [phone])
+        capture("preview")
+        tap("完成")
+        tap("选择 000-candidate.jpg")
         wait_for("loaded", [phone])
         capture("loaded")
         (mac / "loaded").touch()
@@ -73,6 +111,8 @@ def exercise(products, mobile, simulator, run, scratch):
         (mac / "queued").touch()
         wait_for("restart", [mac])
         launch("restart")
+        wait_for("reopened", [phone])
+        tap("Mac 图库")
         wait_for("applied", [phone])
         capture("applied")
         (mac / "applied").touch()
@@ -80,12 +120,24 @@ def exercise(products, mobile, simulator, run, scratch):
         (phone / "rejected").touch()
         wait_for("received", [phone])
         (mac / "received").touch()
+        tap("此 iPhone")
+        tap("选择照片访问权限")
         # SpringBoard exposes the label during presentation, before it accepts taps.
         time.sleep(2)
         tap("允许完全访问")
-        wait_for("shared", [phone])
+        wait_for("selection", [phone])
+        tap("待分享")
+        capture("selection")
+        tap("share.catalog", "--id")
+        tap("本次附带最近 24 项的本机预览")
+        tap("同步目录与整理信息到 Mac")
+        wait_for_receipt("已分享预览 1 项")
+        capture("shared")
         (mac / "shared").touch()
         wait_for("corrected", [mac])
+        tap("同步目录与整理信息到 Mac")
+        wait_for_receipt("Mac 标签回传 1 项")
+        capture("corrected")
         (phone / "corrected").touch()
         wait_for("pulled", [phone])
         (mac / "pulled").touch()
@@ -120,6 +172,7 @@ def main():
         parser.error("AXe is required to accept the system prompt inside the disposable simulator")
     run = str(uuid.uuid4()).upper()
     scratch = Path(tempfile.mkdtemp(prefix="ImageAll-Paired-"))
+    print("Evidence", scratch, flush=True)
     sim_id = sim("create", "ImageAll-Review-" + run, "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", args.runtime)
     try:
         exercise(products, mobile, sim_id, run, scratch)

@@ -380,6 +380,17 @@ final class LocalLibraryModel: ObservableObject {
             browser = nil
             errorMessage = "本机资料库无法打开：\(error.localizedDescription)"
         }
+        updatePhotoObservation()
+    }
+
+    private func updatePhotoObservation() {
+        // Registering with PhotoKit can prompt before the user chooses to browse this phone.
+        guard authorization == .authorized || authorization == .limited else {
+            if photoChanges != nil { photoVisibilityGeneration.invalidate() }
+            photoChanges = nil
+            return
+        }
+        guard photoChanges == nil else { return }
         photoChanges = LocalPhotoChangeObserver(generation: photoVisibilityGeneration) { [weak self] in
             Task { await self?.refresh() }
         }
@@ -460,6 +471,7 @@ final class LocalLibraryModel: ObservableObject {
         assets = []
         hasMore = false
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        updatePhotoObservation()
         do { try await browser?.refresh() }
         catch { errorMessage = "本机资料保存失败：\(error.localizedDescription)" }
         await publishBrowseProjection()
@@ -2547,6 +2559,8 @@ private struct LocalShareScopeView: View {
                         LocalBulkShareView(model: model, newBatch: true, onPrepared: { shareSheet = nil })
                     case .more:
                         List {
+                            syncSection
+                            conflictSections.disabled(workBusy)
                             if model.shareTask.phase == .received {
                                 Section {
                                     Button("再次导入当前选择…") { confirmsRepeatSelection = true }
@@ -2557,7 +2571,7 @@ private struct LocalShareScopeView: View {
                                     shareSheet = nil; confirmsVerifiedSubsetSeal = true
                                 }.disabled(workBusy || !remoteModel.isConnected || model.sharedSelections.isEmpty)
                             }
-                            syncSection; conflictSections.disabled(workBusy); offlineSection
+                            offlineSection
                             Section("共享集合") {
                                 NavigationLink("重命名共享集合") { LocalCollectionRenameView(model: model, remote: remoteModel) }
                                     .disabled(workBusy)
@@ -4785,11 +4799,11 @@ private struct LocalAssetDetailView: View {
 #if DEBUG && targetEnvironment(simulator)
 extension LocalLibraryModel {
     /// Only the JPEG inserted by verify_paired_review.py in this disposable simulator.
-    func shareSimulatorFixture(run: UUID, remote: RemoteCompanionModel) async throws -> @MainActor () async throws -> Void {
+    func prepareSimulatorSelection(run: UUID) async throws -> @MainActor () async throws -> Void {
         guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] == "ImageAll-Review-" + run.uuidString
         else { throw CancellationError() }
         guard let store else { throw LocalLibraryError.database(errorMessage ?? "模拟器本机库未打开") }
-        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized else { throw LocalLibraryError.database("模拟器照片权限状态 \(status.rawValue)") }
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "pixelWidth == 373 AND pixelHeight == 259")
@@ -4803,22 +4817,9 @@ extension LocalLibraryModel {
         let tag = try await store.createTag(name: "片头")
         try await store.setShared(assetID: asset.id, shared: true)
         _ = try await store.setDecision(assetID: asset.id, tagID: tag, decision: .accepted)
-        func sync(preview: Bool) async throws {
-            let snapshot = try await prepareSharedSnapshotRecoveringReceipt(from: remote)
-            guard snapshot.selectedAssetIDs == [asset.id] else { throw CancellationError() }
-            let receipt = try await remote.submitLocalLibrarySnapshot(snapshot) {
-                try await self.validateSharedSnapshotScope(snapshot)
-            }
-            let summary = try await completeSharedSync(snapshot: snapshot, receipt: receipt, remoteModel: remote)
-            guard summary.conflicts == 0, summary.remaining == 0 else { throw LocalLibraryError.database("同步有冲突或积压") }
-            if preview {
-                guard try await sendSharedPreviews(snapshot, receipt: receipt, to: remote) == 1
-                else { throw LocalLibraryError.database("未发送合成预览") }
-            }
-        }
-        try await sync(preview: true)
+        await reloadFacts()
+        guard sharedSelections.map(\.id) == [asset.id] else { throw CancellationError() }
         return {
-            try await sync(preview: false)
             guard try await store.decisions(assetID: asset.id)[tag] == .rejected
             else { throw LocalLibraryError.database("未收到 Mac 标签纠正") }
         }

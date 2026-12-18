@@ -85,40 +85,35 @@ struct RemoteCompanionRootView: View {
                 USBPhoneConnectionSection(model: model).padding(.horizontal)
             }
 
-            TabView(selection: $selectedTab) {
-                NavigationStack {
+            Picker("Mac 图库页面", selection: $selectedTab) {
+                Text("图库").tag(RemoteCompanionTab.library)
+                Text("审核").tag(RemoteCompanionTab.review)
+                Text("标签").tag(RemoteCompanionTab.tags)
+                Text("任务").tag(RemoteCompanionTab.jobs)
+                Text("Host").tag(RemoteCompanionTab.host)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+
+            NavigationStack {
+                switch selectedTab {
+                case .library:
                     RemoteLibraryView(model: model)
                         .navigationTitle("图库")
                         .toolbar { disconnectToolbar }
-                }
-                .tabItem { Label("图库", systemImage: "photo.on.rectangle.angled") }
-                .tag(RemoteCompanionTab.library)
-
-                NavigationStack {
+                case .review:
                     RemoteReviewQueueView(model: model)
                         .navigationTitle("审核")
                         .toolbar { disconnectToolbar }
-                }
-                .tabItem { Label("审核", systemImage: "checklist") }
-                .tag(RemoteCompanionTab.review)
-
-                NavigationStack {
+                case .tags:
                     RemoteTagLibraryView(model: model)
                         .navigationTitle("标签")
                         .toolbar { disconnectToolbar }
-                }
-                .tabItem { Label("标签", systemImage: "tag") }
-                .tag(RemoteCompanionTab.tags)
-
-                NavigationStack {
+                case .jobs:
                     RemoteJobsView(model: model)
                         .navigationTitle("任务")
                         .toolbar { disconnectToolbar }
-                }
-                .tabItem { Label("任务", systemImage: "bolt.horizontal.circle") }
-                .tag(RemoteCompanionTab.jobs)
-
-                NavigationStack {
+                case .host:
                     RemoteHostDashboardView(
                         model: model,
                         openSource: { sourceID in
@@ -132,9 +127,8 @@ struct RemoteCompanionRootView: View {
                     )
                     .navigationTitle("Host")
                 }
-                .tabItem { Label("Host", systemImage: "desktopcomputer") }
-                .tag(RemoteCompanionTab.host)
             }
+            .id(selectedTab)
         }
     }
 
@@ -148,7 +142,10 @@ struct RemoteCompanionRootView: View {
     private var connectionView: some View {
         Form {
             Section("USB 有线连接") { USBPhoneConnectionSection(model: model) }
-            if let publicBaseURL = model.publicBaseURL {
+            if model.usbSelected {
+                Text("要通过局域网发现 Mac、扫码或粘贴配对信息，请点“改用网络连接”。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if let publicBaseURL = model.publicBaseURL {
                 Section("公网 Host") {
                     LabeledContent("入口", value: publicBaseURL)
                     Text("当前会话使用公网 HTTPS，不要求 iPhone 与 Mac 位于同一局域网。")
@@ -211,76 +208,7 @@ struct RemoteCompanionRootView: View {
                 }
             }
 
-            Section("安全配对") {
-                Button {
-                    scannerMessage = nil
-                    isScannerPresented = true
-                } label: {
-                    Label("扫描 Mac 配对二维码", systemImage: "qrcode.viewfinder")
-                }
-                .disabled(!DataScannerViewController.isSupported || !DataScannerViewController.isAvailable)
-
-                if !DataScannerViewController.isSupported || !DataScannerViewController.isAvailable {
-                    Text("当前设备不能使用相机扫码，可粘贴配对 JSON。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                DisclosureGroup("手动配对 JSON") {
-                    PairingJSONTextEditor(text: $model.pairingOfferJSON)
-                        .frame(minHeight: 88)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(.quaternary)
-                        }
-                        .accessibilityLabel("配对 JSON")
-                    Text("建议优先扫码或从剪贴板读取；输入框不会自动大写或替换引号。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button("从剪贴板读取") {
-                        model.loadPairingOfferFromPasteboard()
-                    }
-                    Button("清空", role: .destructive) {
-                        model.pairingOfferJSON = ""
-                    }
-                    .disabled(model.pairingOfferJSON.isEmpty)
-                    Button("使用配对 JSON") {
-                        Task { await model.pairUsingOfferJSON() }
-                    }
-                    .disabled(
-                        model.isBusy
-                            || model.pairingOfferJSON
-                                .trimmingCharacters(in: .whitespacesAndNewlines)
-                                .isEmpty
-                    )
-                }
-            }
-
-            Section("手动 Host / 调试连接") {
-                TextField("主机", text: $model.host)
-                    .textInputAutapitalizationNever()
-                    .keyboardType(.URL)
-                    .onChange(of: model.host) { _, _ in
-                        model.rememberEndpointHint()
-                    }
-                TextField("端口", text: $model.port)
-                    .keyboardType(.numberPad)
-                    .onChange(of: model.port) { _, _ in
-                        model.rememberEndpointHint()
-                    }
-                SecureField("Access Token", text: $model.accessToken)
-                    .textInputAutapitalizationNever()
-                Button {
-                    Task { await model.connect() }
-                } label: {
-                    if model.isBusy {
-                        ProgressView()
-                    } else {
-                        Text("使用 Token 连接")
-                    }
-                }
-                .disabled(model.isBusy)
-            }
+            if !model.usbSelected { networkPairingSections }
 
             if let statusMessage = model.statusMessage {
                 Section("状态") {
@@ -295,6 +223,80 @@ struct RemoteCompanionRootView: View {
             if !model.isConnected {
                 model.stopBrowsing()
             }
+        }
+    }
+
+    @ViewBuilder
+    private var networkPairingSections: some View {
+        Section("安全配对") {
+            Button {
+                scannerMessage = nil
+                isScannerPresented = true
+            } label: {
+                Label("扫描 Mac 配对二维码", systemImage: "qrcode.viewfinder")
+            }
+            .disabled(!DataScannerViewController.isSupported || !DataScannerViewController.isAvailable)
+
+            if !DataScannerViewController.isSupported || !DataScannerViewController.isAvailable {
+                Text("当前设备不能使用相机扫码，可粘贴配对 JSON。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            DisclosureGroup("手动配对 JSON") {
+                PairingJSONTextEditor(text: $model.pairingOfferJSON)
+                    .frame(minHeight: 88)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(.quaternary)
+                    }
+                    .accessibilityLabel("配对 JSON")
+                Text("建议优先扫码或从剪贴板读取；输入框不会自动大写或替换引号。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("从剪贴板读取") {
+                    model.loadPairingOfferFromPasteboard()
+                }
+                Button("清空", role: .destructive) {
+                    model.pairingOfferJSON = ""
+                }
+                .disabled(model.pairingOfferJSON.isEmpty)
+                Button("使用配对 JSON") {
+                    Task { await model.pairUsingOfferJSON() }
+                }
+                .disabled(
+                    model.isBusy
+                        || model.pairingOfferJSON
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .isEmpty
+                )
+            }
+        }
+
+        Section("手动 Host / 调试连接") {
+            TextField("主机", text: $model.host)
+                .textInputAutapitalizationNever()
+                .keyboardType(.URL)
+                .onChange(of: model.host) { _, _ in
+                    model.rememberEndpointHint()
+                }
+            TextField("端口", text: $model.port)
+                .keyboardType(.numberPad)
+                .onChange(of: model.port) { _, _ in
+                    model.rememberEndpointHint()
+                }
+            SecureField("Access Token", text: $model.accessToken)
+                .textInputAutapitalizationNever()
+            Button {
+                Task { await model.connect() }
+            } label: {
+                if model.isBusy {
+                    ProgressView()
+                } else {
+                    Text("使用 Token 连接")
+                }
+            }
+            .disabled(model.isBusy)
         }
     }
 }
@@ -1905,6 +1907,7 @@ private struct RemoteReviewQueueView: View {
                             reviewOverviewCard(item)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("review-tag-" + item.displayName)
                         .disabled(!item.canReview || item.pendingSuggestionCount == 0)
                     }
                 }
@@ -2023,6 +2026,7 @@ private struct RemoteReviewQueueView: View {
                         isSelected: selected
                     )
                 }
+                .accessibilityLabel("预览 \(item.fileName ?? String(item.assetID.uuidString.prefix(8)))")
                 .buttonStyle(.plain)
 
                 Button {
@@ -2035,6 +2039,7 @@ private struct RemoteReviewQueueView: View {
                         .shadow(radius: 2)
                         .padding(7)
                 }
+                .accessibilityLabel("\(selected ? "取消选择" : "选择") \(item.fileName ?? String(item.assetID.uuidString.prefix(8)))")
                 .buttonStyle(.plain)
             }
 
@@ -4580,13 +4585,13 @@ struct USBPhoneConnectionSection: View {
 import ImageAllLocalLibrary
 /// Runs the normal review UI against the loopback XCTest host on a fresh simulator.
 struct PairedReviewProbeView: View {
-    @State private var connected: RemoteCompanionModel?
+    @State private var session: (RemoteCompanionModel, LocalLibraryModel)?
     @State private var step = "启动"
 
     var body: some View {
         Group {
-            if let connected {
-                NavigationStack { RemoteReviewQueueView(model: connected).navigationTitle("审核") }
+            if let session {
+                ImageAllMobileRootView(model: session.0, localModel: session.1)
             } else { Text(step) }
         }
         .task { await run() }
@@ -4605,10 +4610,12 @@ struct PairedReviewProbeView: View {
         guard let defaults = UserDefaults(suiteName: suite) else { return }
         defaults.set(false, forKey: "imageall.mobile.usbMode")
         let model = RemoteCompanionModel(defaults: defaults, credentialVault: .init(service: suite, account: "synthetic"))
+        let local = LocalLibraryModel()
+        model.isBrowsing = true // Supply only the loopback discovery result on this disposable simulator.
         func signal(_ name: String) throws { try Data().write(to: root.appendingPathComponent(name), options: .atomic) }
         func waitFor(_ label: String, _ condition: () -> Bool) async throws {
             step = label
-            for _ in 0..<160 {
+            for _ in 0..<320 {
                 if condition() { return }
                 try await Task.sleep(for: .milliseconds(100))
             }
@@ -4623,24 +4630,28 @@ struct PairedReviewProbeView: View {
                       (19000...29000).contains(offer.listenPort) else { throw CancellationError() }
                 model.discoveredHosts = [.init(name: offer.hostDisplayName, domain: "local.", host: "127.0.0.1",
                     port: offer.listenPort, protocolVersion: offer.protocolVersion, hostID: id)]
-                await model.pairUsingScannedPayload(payload)
+                model.pairingOfferJSON = payload
+                session = (model, local)
+                try signal("home")
                 try await waitFor("加载建议") {
                     model.canSendCommands && model.reviewOverview?.tags.contains {
                         $0.displayName == "海边" && $0.canReview && $0.pendingSuggestionCount == 1
                     } == true
                 }
-                guard let tag = model.tags.first(where: { $0.displayName == "海边" }),
+                guard local.authorization == .notDetermined,
+                      let tag = model.tags.first(where: { $0.displayName == "海边" }),
                       model.hasStoredPairing, model.capabilities?.hostID == id else { throw CancellationError() }
-                connected = model
-                model.prepareReviewQueue(mediaKind: .image, tagID: tag.id)
-                try await waitFor("审核列表") { model.reviewItems.count == 1 && !model.isBusy }
+                try signal("paired")
+                try await waitFor("审核列表") {
+                    model.reviewTagID == tag.id && model.reviewItems.count == 1 && !model.isBusy
+                }
                 let item = model.reviewItems[0]
-                step = "打开预览"
-                await model.loadPreview(assetID: item.assetID)
+                try await waitFor("打开预览") { model.previewDetail?.assetID == item.assetID && model.previewData != nil }
                 guard item.fileName == "000-candidate.jpg", model.previewDetail?.assetID == item.assetID,
                       model.previewData.flatMap({ UIImage(data: $0) }) != nil else { throw CancellationError() }
                 defaults.set(item.assetID.uuidString, forKey: "reviewCandidate")
-                model.toggleReviewSelection(item.assetID)
+                try signal("preview")
+                try await waitFor("勾选") { model.selectedReviewAssetIDs == [item.assetID] && model.previewDetail == nil }
                 try signal("loaded")
                 try await waitFor("等待断线") { model.canQueueReview }
                 step = "核对离线审核范围"
@@ -4656,14 +4667,14 @@ struct PairedReviewProbeView: View {
             } else if phase == "restart" {
                 step = "重启并恢复配对"
                 guard model.host == "127.0.0.1", model.hasStoredPairing else { throw CancellationError() }
-                await model.reconnectStoredSession()
+                session = (model, local)
+                try signal("reopened")
                 try await waitFor("恢复后自动同步") {
                     model.canSendCommands && model.offlineReviews.isEmpty && !model.sendingOfflineReviews
                 }
                 guard model.capabilities?.hostID == id,
                       let asset = model.assets.first(where: { $0.id.uuidString == defaults.string(forKey: "reviewCandidate") })
                 else { throw CancellationError() }
-                connected = model
                 step = "读取手机确认结果"
                 await model.loadPreview(assetID: asset.id)
                 guard model.previewDetail?.tags.contains(where: { $0.displayName == "海边" && $0.decision == .accepted }) == true
@@ -4676,10 +4687,9 @@ struct PairedReviewProbeView: View {
                 try signal("received")
 
                 step = "手机目录与预览"
-                let local = LocalLibraryModel()
-                model.boundSourceDevice = { try await local.boundSyncDevice(for: $0) }
-                let check = try await local.shareSimulatorFixture(run: id, remote: model)
-                try signal("shared")
+                try await waitFor("本机照片权限") { local.authorization == .authorized }
+                let check = try await local.prepareSimulatorSelection(run: id)
+                try signal("selection")
                 try await waitFor("手机标签回传") { FileManager.default.fileExists(atPath: root.appendingPathComponent("corrected").path) }
                 try await check()
                 try signal("pulled")

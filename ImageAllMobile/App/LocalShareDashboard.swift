@@ -126,6 +126,14 @@ struct LocalShareDashboard<Options: View>: View {
                     .padding(.vertical, 4)
                 }.buttonStyle(.bordered).buttonBorderShape(.roundedRectangle(radius: 12))
                     .accessibilityIdentifier("share.selection")
+                if photoCount + videoCount > 0 {
+                    Button("分享目录与预览…", systemImage: "rectangle.on.rectangle") { open(.more) }
+                        .buttonStyle(.bordered)
+                        .disabled(busy)
+                        .accessibilityIdentifier("share.catalog")
+                    Text("可同步标签和整理信息，按需附带预览。不会上传原件。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
             Section("目标 Mac") {
                 Button { open(.connection) } label: {

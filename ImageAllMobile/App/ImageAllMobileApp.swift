@@ -51,20 +51,32 @@ struct ImageAllMobileApp: App {
     }
 }
 
-private struct ImageAllMobileRootView: View {
-    @StateObject private var model = RemoteCompanionModel()
-    @StateObject private var localModel = LocalLibraryModel()
+struct ImageAllMobileRootView: View {
+    @StateObject private var model: RemoteCompanionModel
+    @StateObject private var localModel: LocalLibraryModel
+
+    init(model: @autoclosure @escaping () -> RemoteCompanionModel = RemoteCompanionModel(),
+         localModel: @autoclosure @escaping () -> LocalLibraryModel = LocalLibraryModel()) {
+        _model = StateObject(wrappedValue: model())
+        _localModel = StateObject(wrappedValue: localModel())
+    }
+
     @Environment(\.scenePhase) private var scenePhase
 
+    private enum Library { case phone, mac }
+    @State private var selectedLibrary: Library = .phone
+
     var body: some View {
-        TabView {
+        TabView(selection: $selectedLibrary) {
             NavigationStack {
                 LocalLibraryView(model: localModel, remoteModel: model)
             }
             .tabItem { Label("此 iPhone", systemImage: "iphone.gen3") }
+            .tag(Library.phone)
 
             RemoteCompanionRootView(model: model)
                 .tabItem { Label("Mac 图库", systemImage: "desktopcomputer") }
+                .tag(Library.mac)
         }
         .onAppear { model.boundSourceDevice = { try await localModel.boundSyncDevice(for: $0) } }
         .sheet(isPresented: Binding(
