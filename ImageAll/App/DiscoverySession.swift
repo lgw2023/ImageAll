@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import Network
-import UniformTypeIdentifiers
 
 /// The catalog is shared across windows. Query results and access grants belong to one sheet.
 struct DiscoveryContext {
@@ -33,8 +32,13 @@ final class DiscoverySession: ObservableObject, Identifiable {
     @Published var message = ""
     @Published private(set) var grant: String?
     @Published var selected = Set<UUID>() {
-        didSet { permission = nil; accessRevision = UUID() }
+        didSet { permission = nil; accessRevision = UUID(); cancelExport() }
     }
+    private let exporter: DiscoveryFolderExporter?
+    private let pickDirectory: @MainActor (Int) -> URL?
+    private var exportTask: Task<Void, Never>?
+    @Published private(set) var exportedFolder: URL?
+    @Published private(set) var exportProgress: Int?
     private var accessRevision = UUID()
     @Published private(set) var permission: Permission?
     enum Permission: String { case preview, delivery }
@@ -44,10 +48,70 @@ final class DiscoverySession: ObservableObject, Identifiable {
     private var connections: [UUID: NWConnection] = [:]
 
     init(catalog: LibraryDiscovery, media: any TimeStoryMediaLoading,
+         exporter: DiscoveryFolderExporter? = nil,
+         pickDirectory: @escaping @MainActor (Int) -> URL? = { count in
+             AppKitPortableExportDestinationPicker(
+                 title: "导出所选的 \(count) 项素材",
+                 message: "请选择图库来源以外的可信文件夹。照片为预览生成的 JPEG，视频为完整文件，可能含位置与声音。导出后无法撤回。",
+                 canCreateDirectories: false
+             ).chooseParentDirectory()
+         },
          provider: @escaping () throws -> SemanticProvider = SemanticProviderStore.active) {
         self.catalog = catalog
         self.media = media
+        self.exporter = exporter
+        self.pickDirectory = pickDirectory
         self.provider = provider
+    }
+
+    func cancelExport() {
+        exportTask?.cancel()
+    }
+
+    func exportSelection() {
+        guard let exporter, !busy, let source, let filters, !selected.isEmpty else { return }
+        let items = result.matches.filter { selected.contains($0.id) }
+        guard items.count == selected.count else { return }
+        let request = generation
+        let revision = accessRevision
+        busy = true
+        guard let parent = pickDirectory(items.count), generation == request, revision == accessRevision else {
+            if generation == request { busy = false }
+            return
+        }
+        message = ""
+        exportedFolder = nil
+        exportProgress = 0
+        exportTask = Task { [self] in
+            defer {
+                if generation == request {
+                    exportProgress = nil
+                    exportTask = nil
+                    busy = false
+                }
+            }
+            do {
+                let folder = try await exporter.export(items, to: parent, media: media,
+                                                       catalog: catalog, source: source, filters: filters) { count in
+                    if self.generation == request { self.exportProgress = count }
+                }
+                guard generation == request else { return }
+                exportedFolder = folder
+                message = "已导出 \(items.count) 项到「\(folder.lastPathComponent)」。"
+            } catch {
+                guard generation == request else { return }
+                switch error {
+                case PortableCatalogExportError.destinationOverlapsSource:
+                    message = "请在图库来源之外选择一个独立文件夹。"
+                case PortableCatalogExportError.destinationIsolationIndeterminate:
+                    message = "无法核对导出目录和图库来源。请检查来源授权或换一个文件夹。"
+                case PortableCatalogExportError.validationFailed:
+                    message = "所选素材或标签已变化，请重新核对后再导出。"
+                default:
+                    message = Task.isCancelled ? "已取消导出。" : "导出未完成，请检查本机素材和目标磁盘。"
+                }
+            }
+        }
     }
 
     func choose(_ id: UUID?) {
@@ -62,6 +126,9 @@ final class DiscoverySession: ObservableObject, Identifiable {
         generation = UUID()
         grant = nil
         selected = []
+        exportTask = nil
+        exportProgress = nil
+        exportedFolder = nil
         listener?.cancel()
         listener = nil
         for connection in connections.values { connection.cancel() }
@@ -79,6 +146,7 @@ final class DiscoverySession: ObservableObject, Identifiable {
         selected = []
         filters = nil
         result = DiscoveryResult()
+        exportedFolder = nil
         refs = [:]
         defer { if generation == request { busy = false } }
         let conditions: SemanticFilters
@@ -228,22 +296,19 @@ final class DiscoverySession: ObservableObject, Identifiable {
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("asset")
         let ext: String
-        if permission == .delivery && item.facts.kind == "video" {
-            let frozen = try await media.freezeStoryVideo(assetID: item.id, expectedRevision: item.revision, destination: url)
-            ext = UTType(frozen.mediaType)?.preferredFilenameExtension ?? "mov"
+        if permission == .delivery {
+            ext = try await media.writeDiscoveryCopy(item, to: url)
         } else {
-            // The original-aspect thumbnail path can require a cache write. Fall back
-            // to a local preview, but always enforce the outgoing preview resolution.
             let bytes: Data
-            if permission == .preview, let thumb = try? await media.loadStoryThumbnail(assetID: item.id) {
+            if let thumb = try? await media.loadStoryThumbnail(assetID: item.id) {
                 bytes = thumb
             } else {
                 try check()
                 bytes = try await media.loadStoryImage(assetID: item.id)
             }
+            try check()
             try await Task.detached {
-                try StoryRenderPackageExporter.writeNormalizedJPEG(
-                    bytes, to: url, maximumPixelSize: permission == .preview ? 640 : 4096)
+                try StoryRenderPackageExporter.writeNormalizedJPEG(bytes, to: url, maximumPixelSize: 640)
             }.value
             ext = "jpg"
         }

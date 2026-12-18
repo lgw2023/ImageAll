@@ -58,7 +58,7 @@ struct LibraryDiscoveryView: View {
             Text(manual ? "按拍摄时间查找，默认今年。地点匹配已命名地点或同名人工标签。仅靠坐标估算的国家需确认。"
                  : "向「设置 → 语言模型」所选服务发送输入文字、日期和字段说明，可能计费。匹配仅在本机进行，默认今年。")
                 .font(.caption).foregroundStyle(.secondary)
-            if session.busy { ProgressView().controlSize(.small) }
+            if session.busy && session.exportProgress == nil { ProgressView().controlSize(.small) }
             if let plan = session.filters {
                 Text(plan.summary).font(.headline).textSelection(.enabled)
                 let result = session.result
@@ -79,7 +79,7 @@ struct LibraryDiscoveryView: View {
                         if $0 { session.selected.insert(item.id) } else { session.selected.remove(item.id) }
                     })).labelsHidden()
                         .accessibilityLabel("选择 \(item.fileName ?? item.facts.format)")
-                        .disabled(item.facts.availability != "available")
+                        .disabled(item.facts.availability != "available" || session.busy)
                     DiscoveryThumbnail(item: item, model: model)
                     VStack(alignment: .leading) {
                         Text(item.fileName ?? item.facts.format).font(.headline)
@@ -102,6 +102,23 @@ struct LibraryDiscoveryView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            HStack {
+                Text("已选 \(session.selected.count) 项")
+                if let count = session.exportProgress {
+                    ProgressView(value: Double(count), total: Double(session.selected.count))
+                    Text("\(count) / \(session.selected.count)")
+                    Button("取消导出") { session.cancelExport() }
+                } else {
+                    Button("导出所选副本…") { session.exportSelection() }
+                        .disabled(session.selected.isEmpty || session.busy)
+                    if let folder = session.exportedFolder {
+                        Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                    }
+                    Text("照片为 JPEG，视频为完整副本。此操作不会向 Agent 新增授权。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
             agentControls
             Text(session.message).font(.callout).textSelection(.enabled)
         }
@@ -138,9 +155,8 @@ struct LibraryDiscoveryView: View {
                     board.setString(grant, forType: .string)
                     board.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
                 }
-                Text("已选 \(session.selected.count)")
-                Button("仅允许预览") { session.allow(.preview) }.disabled(session.selected.isEmpty)
-                Button("交付所选…") { confirmDelivery = true }.disabled(session.selected.isEmpty)
+                Button("仅允许预览") { session.allow(.preview) }.disabled(session.selected.isEmpty || session.busy)
+                Button("交付所选…") { confirmDelivery = true }.disabled(session.selected.isEmpty || session.busy)
                     .alert("允许 Agent 取得所选创作副本？", isPresented: $confirmDelivery) {
                         Button("取消", role: .cancel) {}
                         Button("允许交付") { session.allow(.delivery) }

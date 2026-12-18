@@ -21343,6 +21343,7 @@ final class SourceImportUIFixture: @unchecked Sendable {
     let importer: FolderSourceMediaImportService
     let target: URL
     let existingBytes: Data
+    let bookmarks: FolderReconcileTestSupport.TestBookmarkPort
 
     init(root: URL, reopening id: UUID? = nil) throws {
         sourceID = id ?? UUID()
@@ -21369,7 +21370,7 @@ final class SourceImportUIFixture: @unchecked Sendable {
         }
         database = try CatalogDatabase.open(at: root.appendingPathComponent("catalog.sqlite"))
         let bookmark = Data("synthetic-source-only".utf8)
-        let bookmarks = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: target])
+        bookmarks = FolderReconcileTestSupport.TestBookmarkPort(rootByBookmark: [bookmark: target])
         let repository = GRDBFolderSourceAuthorizationRepository(database: database)
         if id == nil {
             try repository.connectFolder(sourceID: sourceID, displayName: "可丢弃导入验收", bookmark: bookmark,

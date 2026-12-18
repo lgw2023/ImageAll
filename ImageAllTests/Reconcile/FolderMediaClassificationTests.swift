@@ -428,7 +428,7 @@ final class FolderMediaClassificationTests: XCTestCase {
         XCTAssertEqual(try fixture.snapshotDetailed(root: root), before)
     }
 
-    private static func writeSyntheticMOV(to url: URL, embeddedMetadata: [AVMetadataItem] = [], rotated: Bool = false) async throws {
+    static func writeSyntheticMOV(to url: URL, embeddedMetadata: [AVMetadataItem] = [], rotated: Bool = false) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         writer.metadata = embeddedMetadata
         let input = AVAssetWriterInput(

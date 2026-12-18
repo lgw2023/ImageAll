@@ -3,6 +3,8 @@ import AppKit
 import SwiftUI
 import Foundation
 import GRDB
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import ImageAll
 
@@ -145,6 +147,57 @@ extension LibraryDiscoveryTests {
         XCTAssertEqual(try Data(contentsOf: file), original)
     }
 
+    @MainActor
+    func testFolderExportRefusesSourceAndDiscardsChangedSelection() async throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "folder-delivery")
+        defer { env.cleanup() }
+        let jpeg = try XCTUnwrap(FolderReconcileTestSupport.minimalExifJPEGData(
+            dateTimeOriginal: "2025:12:15 12:00:00", offsetTimeOriginal: "+09:00"))
+        let original = try await env.seedViaProductionReconcile(contents: jpeg)
+        let tags = GRDBTagCatalogRepository(database: env.database)
+        let tag = try tags.createTag(rawName: "片头", timestampMs: 1)
+        _ = try tags.batchAccept(tagID: tag.id, assetIDs: [env.assetID], timestampMs: 2)
+        let filters = try SemanticFilters.parse(Data(#"{"year":2025,"tag":"片头"}"#.utf8))
+        let catalog = LibraryDiscovery(database: env.database)
+        let items = try catalog.search(filters, source: env.sourceID).matches
+        XCTAssertEqual(items.map(\.id), [env.assetID])
+        let (files, bookmarks) = env.makeService()
+        let exporter = DiscoveryFolderExporter(isolation: .init(sourceRepository: .init(database: env.database),
+            bookmarkPort: bookmarks, relationshipChecker: FoundationFolderRootRelationshipChecker()))
+        let media = DerivedImageTestSupport.makeLibraryAssetImageLoader(database: env.database,
+                                                                        fileImages: files, maximumConcurrentLoads: 1)
+        do {
+            _ = try await exporter.export(items, to: env.sourceRoot, media: media, catalog: catalog,
+                                          source: env.sourceID, filters: filters) { _ in XCTFail("started in source") }
+            XCTFail("Published inside source")
+        } catch PortableCatalogExportError.destinationOverlapsSource {}
+        let output = env.root.appendingPathComponent("Output", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        let sentinel = output.appendingPathComponent("existing")
+        try Data([1]).write(to: sentinel)
+        let cancelled = Task {
+            try await exporter.export(items, to: output, media: media, catalog: catalog,
+                                      source: env.sourceID, filters: filters) { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Published after cancellation")
+        } catch is CancellationError {}
+        do {
+            _ = try await exporter.export(items, to: output, media: media, catalog: catalog,
+                                          source: env.sourceID, filters: filters) { _ in
+                do { _ = try tags.batchReject(tagID: tag.id, assetIDs: [env.assetID], timestampMs: 3) }
+                catch { XCTFail("Could not correct tag") }
+            }
+            XCTFail("Published after correction")
+        } catch PortableCatalogExportError.validationFailed {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.path), ["existing"])
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: original), jpeg)
+    }
+
     static func checkDecodeIfConfigured(_ copy: URL) throws {
         guard let executable = ProcessInfo.processInfo.environment["IMAGEALL_TEST_FFMPEG"] else { return }
         let decoder = Process()
@@ -256,24 +309,42 @@ extension LibraryDiscoveryTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let fixture = try SourceImportUIFixture(root: root)
-        let id = try XCTUnwrap(fixture.page().items.first?.assetID)
-        let movie = fixture.target.appendingPathComponent("clip.mp4")
-        let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
-        try FileManager.default.copyItem(at: fixtureURL, to: movie)
+        let photo = fixture.target.appendingPathComponent("river.jpg")
+        let movie = fixture.target.appendingPathComponent("clip.mov")
+        typealias Images = DerivedImageTestSupport.DerivedImageRenderingTestFixtures
+        let exif: [CFString: Any] = [kCGImagePropertyExifDateTimeOriginal: "2025:12:15 11:20:00",
+                                     kCGImagePropertyExifOffsetTimeOriginal: "+09:00"]
+        let location: [CFString: Any] = [kCGImagePropertyGPSLatitude: 35.01, kCGImagePropertyGPSLatitudeRef: "N",
+                                         kCGImagePropertyGPSLongitude: 135.76, kCGImagePropertyGPSLongitudeRef: "E"]
+        let jpeg = try Images.encodeImage(Images.makeQuadrantImage(width: 640, height: 480),
+            uti: UTType.jpeg.identifier, properties: [kCGImagePropertyExifDictionary: exif,
+                                                     kCGImagePropertyGPSDictionary: location] as CFDictionary)
+        try jpeg.write(to: photo)
+        let date = AVMutableMetadataItem()
+        date.identifier = .quickTimeMetadataCreationDate
+        date.value = "2025-12-15T12:00:00+09:00" as NSString
+        let gps = AVMutableMetadataItem()
+        gps.identifier = .quickTimeMetadataLocationISO6709
+        gps.value = "+35.0100+135.7600/" as NSString
+        try await FolderMediaClassificationTests.writeSyntheticMOV(to: movie, embeddedMetadata: [date, gps])
+        let movieBytes = try Data(contentsOf: movie)
         try fixture.enqueue()
         try fixture.scan()
-        let video = try await fixture.database.pool.read { db in
-            try String.fetchOne(db, sql: "SELECT id FROM asset WHERE file_name = 'clip.mp4'").flatMap(UUID.init(uuidString:))
+        let records = try await fixture.database.pool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT a.id, a.file_name, a.media_created_at_ms, l.source_kind
+                FROM asset a LEFT JOIN asset_location l ON a.id = l.asset_id
+                WHERE a.media_created_at_ms IS NOT NULL ORDER BY a.media_created_at_ms
+                """).map { ($0["id"] as String, $0["file_name"] as String, $0["source_kind"] as String?) }
         }
-        let movieID = try XCTUnwrap(video)
+        XCTAssertEqual(records.map { $0.1 }, ["river.jpg", "clip.mov"])
+        XCTAssertEqual(records.compactMap { $0.2 }, ["embeddedGPS", "embeddedGPS"])
+        let id = try XCTUnwrap(records.first.flatMap { UUID(uuidString: $0.0) })
+        let movieID = try XCTUnwrap(records.last.flatMap { UUID(uuidString: $0.0) })
         let tags = GRDBTagCatalogRepository(database: fixture.database)
         for name in ["京都", "片头"] {
             let tag = try tags.createTag(rawName: name, timestampMs: 1)
             _ = try tags.batchAccept(tagID: tag.id, assetIDs: [id, movieID], timestampMs: 2)
-        }
-        try await fixture.database.pool.write { db in
-            try db.execute(sql: "UPDATE asset SET media_created_at_ms = 1765771200000")
         }
         let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "合成旅行素材", state: .active)
         let items = try fixture.page().items
@@ -284,9 +355,27 @@ extension LibraryDiscoveryTests {
             database: fixture.database, fileImages: fixture.images, maximumConcurrentLoads: 2)
         service.fixtureImages = media
         let localPort = ProcessInfo.processInfo.environment["IMAGEALL_TEST_OLLAMA_PORT"].flatMap(UInt16.init)
+        let exportParent = root.appendingPathComponent("Output", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: false)
+        let folders = GRDBFolderSourceAuthorizationRepository(database: fixture.database)
+        let isolation = PortableExportSourceIsolationValidator(sourceRepository: folders,
+            bookmarkPort: fixture.bookmarks, relationshipChecker: FoundationFolderRootRelationshipChecker())
+        let access = FolderReconcileTestSupport.makeSourceAccess(database: fixture.database, bookmarkPort: fixture.bookmarks)
+        let storyMedia = TimeStoryProductionMedia(images: media, videos: FolderVideoAnalysisService(
+            database: fixture.database, sourceAccess: access, clock: SystemJobClock()))
+        let authorization = FolderAuthorizationCoordinator(dependencies: .init(repository: folders,
+            picker: FolderAuthorizationTestSupport.FakeDirectoryPicker(), bookmarkPort: fixture.bookmarks,
+            rootValidator: FolderRootValidator(), relationshipChecker: FoundationFolderRootRelationshipChecker(),
+            clock: SystemJobClock(), idGenerator: { UUID() }))
+        let playbackProvider = AppKitLibraryVideoPlaybackProvider(database: fixture.database,
+            folderAuthorization: authorization, photosLibrary: CloudVideoPhotosFake(url: movie))
         var presented: DiscoverySession?
         let context = DiscoveryContext(catalog: .init(database: fixture.database)) { catalog in
-            let session = DiscoverySession(catalog: catalog, media: media) {
+            let session = DiscoverySession(catalog: catalog, media: storyMedia,
+                exporter: DiscoveryFolderExporter(isolation: isolation), pickDirectory: { count in
+                    XCTAssertEqual(count, 2)
+                    return exportParent
+                }) {
                 guard let localPort else { throw CancellationError() }
                 return SemanticProvider(baseURL: "http://127.0.0.1:\(localPort)/v1", model: "qwen2.5:1.5b")
             }
@@ -298,7 +387,7 @@ extension LibraryDiscoveryTests {
         XCTAssertNil(context.open(browsing: second.id, sources: [source]).source)
         XCTAssertEqual(context.open(browsing: source.id, sources: [source, second]).source, source.id)
         let workspace = LibraryWorkspaceModel(service: service, discovery: context,
-            videoPlaybackProvider: InteractiveSyntheticVideoProvider(url: movie), idlePrewarmInstallEventMonitor: false)
+            videoPlaybackProvider: playbackProvider, idlePrewarmInstallEventMonitor: false)
         await workspace.start()
         // SwiftUI builds the in-process accessibility tree lazily.
         let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -350,10 +439,40 @@ extension LibraryDiscoveryTests {
             XCTAssertEqual(session.filters?.tag, "片头")
             XCTAssertNil(session.grant)
         }
+        if localPort == nil {
+            try await session.search(SemanticFilters.parse(Data(#"{"year":2025,"month":12,"place":"京都","tag":"片头"}"#.utf8)))
+            try await ui.settle()
+        }
+        try await ui.press("选择 river.jpg", in: sheet)
+        try await ui.press("选择 clip.mov", in: sheet)
+        XCTAssertEqual(session.selected, [id, movieID])
+        try await ui.press("导出所选副本…", in: sheet)
+        for _ in 0..<100 where session.busy { try await ui.settle(100) }
+        let folder = try XCTUnwrap(session.exportedFolder, session.message)
+        XCTAssertNil(session.grant)
+        XCTAssertNil(session.permission)
+        let exported = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        XCTAssertEqual(exported.map(\.lastPathComponent).sorted(), ["0001.jpg", "0002.mov"])
+        let imageURL = folder.appendingPathComponent("0001.jpg")
+        let image = try XCTUnwrap(CGImageSourceCreateWithURL(imageURL as CFURL, nil))
+        let metadata = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any])
+        XCTAssertNil(metadata[kCGImagePropertyGPSDictionary])
+        // ImageIO can emit the output's color space and dimensions when re-encoding.
+        let exportedExif = metadata[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        XCTAssertTrue(Set(exportedExif.keys).isSubset(of: [kCGImagePropertyExifColorSpace,
+                                                 kCGImagePropertyExifPixelXDimension,
+                                                 kCGImagePropertyExifPixelYDimension]))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("0002.mov")), movieBytes)
+        XCTAssertEqual(try Data(contentsOf: movie), movieBytes)
+        XCTAssertEqual(try Data(contentsOf: photo), jpeg)
+        for copy in exported { try Self.checkDecodeIfConfigured(copy) }
+        try ui.capture("folder-delivery", sheet)
         try await ui.press("允许本机 Agent 查询所选来源", in: sheet)
         let token = try XCTUnwrap(session.grant)
         let query = ["query", "--year", "2025", "--month", "12", "--place", "京都", "--tag", "片头"]
-        _ = try await Self.runAgent(grant: token, args: query)
+        let facts = try await Self.runAgent(grant: token, args: query)
+        XCTAssertFalse(facts.contains("135.76"))
+        XCTAssertFalse(facts.contains("35.01"))
         XCTAssertEqual(Set(session.result.matches.map(\.id)), [id, movieID])
         try await ui.settle()
         try ui.capture("found", sheet)
@@ -381,7 +500,7 @@ extension LibraryDiscoveryTests {
         try await ui.press("返回候选", in: player)
         XCTAssertEqual(workspace.videoViewingSession.state, .idle)
         XCTAssertNil(playback.currentItem)
-        try await ui.press("选择 existing.png", in: sheet)
+        try await ui.press("选择 river.jpg", in: sheet)
         XCTAssertEqual(session.selected, [id])
         try await ui.press("仅允许预览", in: sheet)
         XCTAssertEqual(session.permission, .preview)

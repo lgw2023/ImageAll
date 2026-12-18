@@ -658,7 +658,7 @@ private final class ReleaseCount: @unchecked Sendable {
     func increment() { lock.withLock { count += 1 } }
 }
 
-private actor CloudVideoPhotosFake: PhotosVideoResourcePort {
+actor CloudVideoPhotosFake: PhotosVideoResourcePort {
     let url: URL
     let beforeReturn: @Sendable () async throws -> Void
     private(set) var downloadCount = 0

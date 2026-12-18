@@ -538,7 +538,8 @@ struct CompositionRoot {
         let workspaceModel = LibraryWorkspaceModel(
             service: service,
             discovery: DiscoveryContext(catalog: LibraryDiscovery(database: runtime.database)) {
-                DiscoverySession(catalog: $0, media: storyMedia)
+                DiscoverySession(catalog: $0, media: storyMedia,
+                    exporter: DiscoveryFolderExporter(isolation: service.portableExportSourceIsolation))
             },
             review: personalizationReview,
             contextualTagFeed: ContextualTagFeedService(database: runtime.database),

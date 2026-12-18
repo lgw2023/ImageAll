@@ -244,6 +244,7 @@
 		II0000010000000000000001 /* V003AddDerivedImageCacheMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000001 /* V003AddDerivedImageCacheMigration.swift */; };
 		EX0000010000000000000101 /* PortableCatalogExportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EX0001010000000000000101 /* PortableCatalogExportTests.swift */; };
 		EX0000010000000000000001 /* PortableCatalogExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = EX0001010000000000000001 /* PortableCatalogExporter.swift */; };
+		849D1811AEBB4891958A4196 /* DiscoveryFolderExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AF71E38B9B64C789A2E5662 /* DiscoveryFolderExporter.swift */; };
 		II0000010000000000000002 /* DerivedImageTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000002 /* DerivedImageTypes.swift */; };
 		II0000010000000000000003 /* DerivedImageErrors.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000003 /* DerivedImageErrors.swift */; };
 		II0000010000000000000004 /* DerivedImageCachePort.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000004 /* DerivedImageCachePort.swift */; };
@@ -590,6 +591,7 @@
 		II0001010000000000000001 /* V003AddDerivedImageCacheMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V003AddDerivedImageCacheMigration.swift; sourceTree = "<group>"; };
 		EX0001010000000000000101 /* PortableCatalogExportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Export/PortableCatalogExportTests.swift; sourceTree = "<group>"; };
 		EX0001010000000000000001 /* PortableCatalogExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Export/PortableCatalogExporter.swift; sourceTree = "<group>"; };
+		7AF71E38B9B64C789A2E5662 /* DiscoveryFolderExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Export/DiscoveryFolderExporter.swift; sourceTree = "<group>"; };
 		II0001010000000000000002 /* DerivedImageTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageTypes.swift; sourceTree = "<group>"; };
 		II0001010000000000000003 /* DerivedImageErrors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageErrors.swift; sourceTree = "<group>"; };
 		II0001010000000000000004 /* DerivedImageCachePort.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageCachePort.swift; sourceTree = "<group>"; };
@@ -1083,6 +1085,7 @@
 				RH0006010000000000000002 /* Remote */,
 				SL0006010000000000000002 /* Similarity */,
 				EX0001010000000000000001 /* PortableCatalogExporter.swift */,
+				7AF71E38B9B64C789A2E5662 /* DiscoveryFolderExporter.swift */,
 				MA1020020000000000000002 /* VerifiedPhoneArchiveImporter.swift */,
 				PN1070020000000000000001 /* PhoneNativeLibrary.swift */,
 				B06200020000000000000001 /* MigrationIndependentBackup.swift */,
@@ -1711,6 +1714,7 @@
 				CM0000010000000000000003 /* AppModelActivationCoordinator.swift in Sources */,
 				CM0000010000000000000004 /* UserDefaultsModelEnablementPreferenceStore.swift in Sources */,
 				EX0000010000000000000001 /* PortableCatalogExporter.swift in Sources */,
+				849D1811AEBB4891958A4196 /* DiscoveryFolderExporter.swift in Sources */,
 				MA1020010000000000000001 /* V041AddPhoneArchiveImportMigration.swift in Sources */,
 				MA1020010000000000000002 /* VerifiedPhoneArchiveImporter.swift in Sources */,
 				PN1070010000000000000001 /* PhoneNativeLibrary.swift in Sources */,

@@ -8,16 +8,20 @@ protocol PortableExportDestinationPicking: Sendable {
 }
 
 struct AppKitPortableExportDestinationPicker: PortableExportDestinationPicking {
+    var title = "导出用户数据"
+    var message = "导出未加密，会包含标签、相对路径和 Photos 标识符。请选择可信位置。"
+    var canCreateDirectories = true
+
     @MainActor
     func chooseParentDirectory() -> URL? {
         let panel = NSOpenPanel()
-        panel.title = "导出用户数据"
-        panel.message = "导出未加密，会包含标签、相对路径和 Photos 标识符。请选择可信位置。"
+        panel.title = title
+        panel.message = message
         panel.prompt = "导出到此处"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
+        panel.canCreateDirectories = canCreateDirectories
         panel.resolvesAliases = false
         panel.treatsFilePackagesAsDirectories = false
         return panel.runModal() == .OK ? panel.url : nil
