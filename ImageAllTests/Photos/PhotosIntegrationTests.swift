@@ -808,7 +808,8 @@ final class PhotosIntegrationTests: XCTestCase {
             createdAtMs: DatabaseTestSupport.timestampMs,
             modifiedAtMs: DatabaseTestSupport.timestampMs,
             mediaKind: .video,
-            durationMs: 12_345
+            durationMs: 12_345,
+            location: AssetLocationCoordinate(latitude: 35.6895, longitude: 139.6917)
         )
         let access = FakePhotosLibraryAccess(
             state: .authorized,
@@ -872,6 +873,13 @@ final class PhotosIntegrationTests: XCTestCase {
         XCTAssertEqual(videos.items.first?.durationMs, 12_345)
 
         let assetID = try XCTUnwrap(videos.items.first?.assetID)
+        let map = try LibraryDiscoveryTests.productGeography()
+        let discovery = LibraryDiscovery(database: database, geography: { map })
+        let city = try SemanticFilters.parse(Data(
+            #"{"year":2023,"place":"东京","kind":"video","format":"mov","minSeconds":12}"#.utf8))
+        let cityResult = try discovery.search(city, source: sourceID)
+        XCTAssertEqual(cityResult.matches.map(\.id), [assetID])
+        XCTAssertEqual(cityResult.pendingCount, 1)
         let current = try query.fetchInspectorDetail(assetID: assetID)
         let technical = VideoTechnicalMetadata(codec: "avc1", nominalFrameRate: 30,
                                                estimatedDataRate: 120_000, audioTrackCount: 1)
@@ -900,6 +908,8 @@ final class PhotosIntegrationTests: XCTestCase {
                 allowedKinds: [PhotosReconcileJobFactory.kind]
             ))?.snapshot.state, .completed)
             let refreshed = try query.fetchInspectorDetail(assetID: assetID)
+            // Removing GPS alone must retire the location hint even when video bytes are unchanged.
+            XCTAssertTrue(try discovery.search(city, source: sourceID).matches.isEmpty)
             XCTAssertEqual(refreshed.videoTechnicalMetadata, changesContent ? nil : technical)
             XCTAssertEqual(refreshed.contentRevision, current.contentRevision + (changesContent ? 1 : 0))
         }

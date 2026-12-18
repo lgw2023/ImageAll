@@ -9,6 +9,51 @@ import XCTest
 @testable import ImageAll
 
 final class LibraryDiscoveryTests: XCTestCase {
+    // Direct XCTest loads the application code without launching its Photos host.
+    static func productGeography() throws -> DiscoveryGeography {
+        let app = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return DiscoveryGeography(bundle: try XCTUnwrap(Bundle(url: app)))
+    }
+
+    func testNearbyCityIsTentativeAndRejectionCoversAliases() throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "cities")
+        defer { env.cleanup() }
+        try env.seedAvailableAsset()
+        let geo = try Self.productGeography()
+        XCTAssertNil(geo.nearest(latitude: 0, longitude: -30, rejected: []))
+        let catalog = LibraryDiscovery(database: env.database, geography: { geo })
+        let tags = GRDBTagCatalogRepository(database: env.database)
+        let intro = try tags.createTag(rawName: "片头", timestampMs: 1)
+        _ = try tags.batchAccept(tagID: intro.id, assetIDs: [env.assetID], timestampMs: 2)
+        try env.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET media_created_at_ms = 1770000000000")
+            try db.execute(sql: """
+                INSERT OR REPLACE INTO asset_location(asset_id,latitude,longitude,source_kind,updated_at_ms)
+                SELECT id,13.75,100.50,'photosGPS',2 FROM asset
+                """)
+        }
+        func search(_ json: String) throws -> DiscoveryResult {
+            try catalog.search(SemanticFilters.parse(Data(json.utf8)), source: env.sourceID)
+        }
+        let both = try search(#"{"year":2026,"country":"泰国","place":"曼谷","tag":"片头"}"#)
+        let item = try XCTUnwrap(both.matches.first)
+        XCTAssertEqual(item.facts.pending.count, 2)
+        XCTAssertNil(item.facts.place)
+        XCTAssertEqual(item.facts.nearbyCity, "曼谷（TH）")
+        XCTAssertTrue(try search(#"{"year":2026,"place":"清迈"}"#).matches.isEmpty)
+        let city = try tags.createTag(rawName: "曼谷", timestampMs: 3)
+        _ = try tags.batchReject(tagID: city.id, assetIDs: [env.assetID], timestampMs: 4)
+        XCTAssertTrue(try search(#"{"year":2026,"place":"Bangkok"}"#).matches.isEmpty)
+        let broad = try search(#"{"year":2026,"tag":"片头"}"#)
+        XCTAssertEqual(broad.matches.count, 1)
+        XCTAssertNil(broad.matches.first?.facts.nearbyCity)
+        _ = try tags.batchAccept(tagID: city.id, assetIDs: [env.assetID], timestampMs: 5)
+        let accepted = try search(#"{"year":2026,"place":"曼谷","tag":"片头"}"#)
+        XCTAssertEqual(accepted.matches.first?.facts.place, "曼谷")
+        XCTAssertEqual(accepted.pendingCount, 0)
+    }
+
     func testCatalogDecisionChangesDiscoveryWithoutReimport() throws {
         let env = try DerivedImageTestSupport.TempEnvironment(label: "discovery")
         defer { env.cleanup() }
@@ -342,10 +387,8 @@ extension LibraryDiscoveryTests {
         let id = try XCTUnwrap(records.first.flatMap { UUID(uuidString: $0.0) })
         let movieID = try XCTUnwrap(records.last.flatMap { UUID(uuidString: $0.0) })
         let tags = GRDBTagCatalogRepository(database: fixture.database)
-        for name in ["京都", "片头"] {
-            let tag = try tags.createTag(rawName: name, timestampMs: 1)
-            _ = try tags.batchAccept(tagID: tag.id, assetIDs: [id, movieID], timestampMs: 2)
-        }
+        let tag = try tags.createTag(rawName: "片头", timestampMs: 1)
+        _ = try tags.batchAccept(tagID: tag.id, assetIDs: [id, movieID], timestampMs: 2)
         let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "合成旅行素材", state: .active)
         let items = try fixture.page().items
         let service = FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: items,
@@ -370,7 +413,8 @@ extension LibraryDiscoveryTests {
         let playbackProvider = AppKitLibraryVideoPlaybackProvider(database: fixture.database,
             folderAuthorization: authorization, photosLibrary: CloudVideoPhotosFake(url: movie))
         var presented: DiscoverySession?
-        let context = DiscoveryContext(catalog: .init(database: fixture.database)) { catalog in
+        let geo = try Self.productGeography()
+        let context = DiscoveryContext(catalog: .init(database: fixture.database, geography: { geo })) { catalog in
             let session = DiscoverySession(catalog: catalog, media: storyMedia,
                 exporter: DiscoveryFolderExporter(isolation: isolation), pickDirectory: { count in
                     XCTAssertEqual(count, 2)
@@ -443,6 +487,9 @@ extension LibraryDiscoveryTests {
             try await session.search(SemanticFilters.parse(Data(#"{"year":2025,"month":12,"place":"京都","tag":"片头"}"#.utf8)))
             try await ui.settle()
         }
+        XCTAssertEqual(session.result.pendingCount, 2)
+        XCTAssertEqual(session.result.matches.map(\.facts.nearbyCity), ["京都（JP）", "京都（JP）"])
+        XCTAssertFalse(session.agentQuery)
         try await ui.press("选择 river.jpg", in: sheet)
         try await ui.press("选择 clip.mov", in: sheet)
         XCTAssertEqual(session.selected, [id, movieID])
@@ -469,8 +516,22 @@ extension LibraryDiscoveryTests {
         try ui.capture("folder-delivery", sheet)
         try await ui.press("允许本机 Agent 查询所选来源", in: sheet)
         let token = try XCTUnwrap(session.grant)
+        let broad = try await Self.runAgent(grant: token, args: ["query", "--year", "2025", "--tag", "片头"])
+        XCTAssertEqual(session.result.pendingCount, 0)
+        XCTAssertTrue(broad.contains("京都（JP）"))
+        XCTAssertTrue(session.agentQuery)
+        try await ui.settle()
+        try ui.capture("nearby", sheet)
         let query = ["query", "--year", "2025", "--month", "12", "--place", "京都", "--tag", "片头"]
         let facts = try await Self.runAgent(grant: token, args: query)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(facts.utf8)) as? [String: Any])
+        let stops = try XCTUnwrap(payload["possibleStops"] as? [[String: Any]])
+        XCTAssertEqual(stops.count, 1)
+        XCTAssertEqual(stops.first?["nearbyCity"] as? String, "京都（JP）")
+        XCTAssertEqual(stops.first?["photo"] as? Int, 1)
+        XCTAssertEqual(stops.first?["video"] as? Int, 1)
+        XCTAssertEqual((payload["inferredDays"] as? [Any])?.count, 0)
+        XCTAssertEqual(session.result.pendingCount, 2)
         XCTAssertFalse(facts.contains("135.76"))
         XCTAssertFalse(facts.contains("35.01"))
         XCTAssertEqual(Set(session.result.matches.map(\.id)), [id, movieID])
@@ -510,6 +571,13 @@ extension LibraryDiscoveryTests {
         XCTAssertEqual(session.permission, .delivery)
         try ui.capture("approved", sheet)
         _ = try await Self.runAgent(grant: token, args: ["delivery", root.path])
+        let kyoto = try tags.createTag(rawName: "京都", timestampMs: 3)
+        _ = try tags.batchReject(tagID: kyoto.id, assetIDs: [id], timestampMs: 4)
+        _ = try await Self.runAgent(grant: token, args: ["delivery", root.path], valid: false)
+        _ = try await Self.runAgent(grant: token, args: query)
+        XCTAssertEqual(session.result.matches.map(\.id), [movieID])
+        try await ui.settle()
+        try ui.capture("after-city-rejection", sheet)
         try await ui.press("完成", in: sheet)
         XCTAssertNil(window.attachedSheet)
         XCTAssertTrue(session.grant == nil)

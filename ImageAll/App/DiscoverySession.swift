@@ -28,6 +28,7 @@ final class DiscoverySession: ObservableObject, Identifiable {
     @Published private(set) var source: UUID?
     @Published private(set) var result = DiscoveryResult()
     @Published private(set) var filters: SemanticFilters?
+    @Published private(set) var agentQuery = false
     @Published private(set) var busy = false
     @Published var message = ""
     @Published private(set) var grant: String?
@@ -137,7 +138,7 @@ final class DiscoverySession: ObservableObject, Identifiable {
         message = "已撤销 Agent 访问。"
     }
 
-    func search(_ plan: SemanticFilters? = nil, question: String = "") async throws {
+    func search(_ plan: SemanticFilters? = nil, question: String = "", fromAgent: Bool = false) async throws {
         guard let source, !busy else { throw CatalogQueryError.notFound }
         generation = UUID()
         let request = generation
@@ -157,6 +158,7 @@ final class DiscoverySession: ObservableObject, Identifiable {
             try catalog.search(conditions, source: source)
         }.value
         guard generation == request else { throw CancellationError() }
+        agentQuery = fromAgent
         filters = conditions
         result = found
         for match in found.matches { refs[match.id] = UUID() }
@@ -255,7 +257,7 @@ final class DiscoverySession: ObservableObject, Identifiable {
             guard let object = body["filters"] as? [String: Any] else { throw denied }
             let plan = try SemanticFilters.parse(JSONSerialization.data(withJSONObject: object))
             guard plan.latitude == nil else { throw denied }
-            try await search(plan)
+            try await search(plan, fromAgent: true)
             guard self.grant == grant else { throw denied }
             struct Entry: Encodable { let ref: UUID; let facts: DiscoveryMatch.Facts }
             struct Response: Encodable {

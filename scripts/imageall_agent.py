@@ -55,11 +55,17 @@ def main():
     if action == "query":
         result = request(action, filters={k: v for k, v in args.items() if v is not None})
         days = collections.defaultdict(collections.Counter)
+        stops = collections.defaultdict(collections.Counter)
         for item in result["matches"]:
             facts = item["facts"]
+            if city := facts.get("nearbyCity"):
+                stop = stops[(facts["capturedAt"][:10], city)]
+                stop[facts["kind"]] += 1
+                stop["pendingMatches"] += int(bool(facts["pending"]))
             if not facts["pending"]:
                 days[(facts["capturedAt"][:10], facts.get("place"))][facts["kind"]] += 1
         result["inferredDays"] = [dict(date=day, place=place, **counts) for (day, place), counts in days.items()]
+        result["possibleStops"] = [dict(date=day, nearbyCity=city, **counts) for (day, city), counts in stops.items()]
     else:
         result = request("selection")
         if action != "selection":

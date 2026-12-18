@@ -14,6 +14,7 @@ struct DiscoveryMatch: Identifiable, Sendable, Equatable {
     struct Facts: Codable, Sendable, Equatable {
         let capturedAt: String
         let place: String?
+        let nearbyCity: String?
         let tags: [String]
         let pending: [String]
         let kind: String
@@ -34,6 +35,7 @@ struct DiscoveryResult: Sendable {
 
 struct LibraryDiscovery: Sendable {
     let database: CatalogDatabase
+    var geography: @Sendable () -> DiscoveryGeography = { .bundled }
 
     func currentMatch(_ id: UUID, filters: SemanticFilters, source: UUID) async throws -> DiscoveryMatch? {
         try await CatalogBlockingExecutor.shared.run(priority: .userInitiated) {
@@ -55,8 +57,9 @@ struct LibraryDiscovery: Sendable {
         let scope = only == nil ? "" : " AND asset.id = ?"
         let required = [filters.tag, filters.scene.map { $0 == "scene.water" ? "水域" : "户外" }].compactMap { $0 }
         let locations = [filters.country, filters.place].compactMap { $0 }
+        let map = geography()
         let countryShape = filters.country.flatMap { country in
-            Self.countryPolygon(country, bundle: Bundle.main)
+            Self.countryPolygon(country, bundle: map.bundle)
         }
         let center = filters.latitude.flatMap { lat in filters.longitude.map { CLLocation(latitude: lat, longitude: $0) } }
         let wantedFormat = filters.format?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))
@@ -143,15 +146,36 @@ struct LibraryDiscovery: Sendable {
                     if pending[key]?.contains(Self.normalize(tag)) == true { guesses.append(tag) }
                     else { unknown.append("标签") }
                 }
-                for name in locations where !names.contains(Self.normalize(name))
-                    && place.map(Self.normalize) != Self.normalize(name) {
-                    if name == filters.country, let countryShape,
-                       let locationKind: String = row["location_kind"], ["embeddedGPS", "photosGPS"].contains(locationKind),
-                       let lat: Double = row["latitude"], let lon: Double = row["longitude"],
+                let locationKind: String? = row["location_kind"]
+                let gps = locationKind == "embeddedGPS" || locationKind == "photosGPS"
+                let lat: Double? = row["latitude"]
+                let lon: Double? = row["longitude"]
+                func confirmed(_ name: String) -> Bool {
+                    names.contains(Self.normalize(name)) || place.map(Self.normalize) == Self.normalize(name)
+                }
+                var confirmedPlace = place
+                if let name = filters.country {
+                    if confirmed(name) {
+                        confirmedPlace = place ?? name
+                    } else if gps, let countryShape, let lat, let lon,
                        countryShape.contains(CGPoint(x: lon, y: lat), using: .evenOdd) {
                         guesses.append("国界估算 · " + name)
                     } else { unknown.append("地点") }
                 }
+                var nearbyCity: String?
+                if let name = filters.place, confirmed(name) {
+                    confirmedPlace = place ?? name
+                } else if gps, let lat, let lon, (filters.place != nil || unknown.isEmpty),
+                          let city = map.nearest(latitude: lat, longitude: lon, rejected: denied) {
+                    if let name = filters.place {
+                        if city.aliases.contains(DiscoveryGeography.City.key(name)) {
+                            nearbyCity = city.name
+                            guesses.append("估计在" + city.name + "附近")
+                        } else { unknown.append("地点") }
+                    } else {
+                        nearbyCity = city.name
+                    }
+                } else if filters.place != nil { unknown.append("地点") }
                 if let center, let radius = filters.radiusKm {
                     if let lat: Double = row["latitude"], let lon: Double = row["longitude"] {
                         guard center.distance(from: CLLocation(latitude: lat, longitude: lon)) <= radius * 1000 else { continue }
@@ -167,7 +191,7 @@ struct LibraryDiscovery: Sendable {
                 guard result.matches.count < 1000 else { result.truncated = true; break }
                 let facts = DiscoveryMatch.Facts(
                     capturedAt: iso.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)),
-                    place: place ?? locations.last, tags: tags, pending: guesses, kind: kind, format: format,
+                    place: confirmedPlace, nearbyCity: nearbyCity, tags: tags, pending: guesses, kind: kind, format: format,
                     seconds: seconds, width: row["width"], height: row["height"], availability: row["availability"])
                 result.matches.append(DiscoveryMatch(id: id, revision: row["content_revision"], fileName: file, facts: facts))
             }

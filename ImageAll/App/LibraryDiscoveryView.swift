@@ -55,12 +55,13 @@ struct LibraryDiscoveryView: View {
                     }
                 }.disabled(session.source == nil || session.busy)
             }
-            Text(manual ? "按拍摄时间查找，默认今年。地点匹配已命名地点或同名人工标签。仅靠坐标估算的国家需确认。"
+            Text(manual ? "默认查今年。地点匹配已命名地点或同名人工标签。按坐标估算的国家或附近城市（20 公里内）需确认。"
                  : "向「设置 → 语言模型」所选服务发送输入文字、日期和字段说明，可能计费。匹配仅在本机进行，默认今年。")
                 .font(.caption).foregroundStyle(.secondary)
             if session.busy && session.exportProgress == nil { ProgressView().controlSize(.small) }
             if let plan = session.filters {
-                Text(plan.summary).font(.headline).textSelection(.enabled)
+                Text((session.agentQuery ? "Agent 查询 · " : "App 查询 · ") + plan.summary)
+                    .font(.headline).textSelection(.enabled)
                 let result = session.result
                 HStack {
                     Text("确定 \(result.matches.count - result.pendingCount) · 待确认 \(result.pendingCount)")
@@ -69,7 +70,8 @@ struct LibraryDiscoveryView: View {
                     if result.truncated { Text("仅显示前 1000 项，请缩小范围").foregroundStyle(.orange) }
                     Spacer()
                     Button("重新核对") { Task {
-                        do { try await session.search(plan) } catch { session.message = error.localizedDescription }
+                        do { try await session.search(plan, fromAgent: session.agentQuery) }
+                        catch { session.message = error.localizedDescription }
                     } }.disabled(session.busy)
                 }
             }
@@ -89,6 +91,9 @@ struct LibraryDiscoveryView: View {
                             .foregroundStyle(.secondary)
                         if !item.facts.pending.isEmpty {
                             Text("待确认 · " + item.facts.pending.joined(separator: "、")).foregroundStyle(.orange)
+                        }
+                        if session.filters?.place == nil, let city = item.facts.nearbyCity {
+                            Text("附近城市估算 · " + city).foregroundStyle(.secondary)
                         }
                     }.lineLimit(2)
                     Spacer()
@@ -145,7 +150,7 @@ struct LibraryDiscoveryView: View {
     }
 
     @ViewBuilder private var agentControls: some View {
-        Text("Agent 可查询所选来源的拍摄时间、标签、地名、估算国家和媒体信息。更换来源或关闭窗口会撤销访问，已取得的副本无法收回。")
+        Text("Agent 可查询所选来源的拍摄时间、标签、地名、估算的国家和附近城市及媒体信息。更换来源或关闭窗口会撤销访问，已取得的副本无法收回。")
             .font(.caption).foregroundStyle(.secondary)
         HStack {
             if let grant = session.grant {

@@ -85,6 +85,7 @@
 		4BAA8673FAE84F22A5CD8B70 /* LibraryDiscoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B74269CA1D04F40B1607D2A /* LibraryDiscoveryView.swift */; };
 		308B35670636498FA4D34DB9 /* DiscoverySession.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB32C26D50424612826926BE /* DiscoverySession.swift */; };
 		2469414F24C34383A408F913 /* LibraryDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70E45BE578F4C8FA94EF608 /* LibraryDiscovery.swift */; };
+		E169F6AF721B42F785D0478C /* DiscoveryGeography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97340BD2E1844ACD83CA23A1 /* DiscoveryGeography.swift */; };
 		DC0000010000000000000001 /* SemanticSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0001010000000000000001 /* SemanticSearchView.swift */; };
 		AA0000010000000000000002 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001010000000000000002 /* RootView.swift */; };
 		AA0000010000000000000003 /* CompositionRoot.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001010000000000000003 /* CompositionRoot.swift */; };
@@ -277,6 +278,7 @@
 		GO0000010000000000000001 /* GalleryOverviewUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = GO0001010000000000000001 /* GalleryOverviewUI.swift */; };
 		WM0000010000000000000001 /* WorldMapWorkspaceUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = WM0001010000000000000001 /* WorldMapWorkspaceUI.swift */; };
 		WM0000010000000000000002 /* WorldMap in Resources */ = {isa = PBXBuildFile; fileRef = WM0001010000000000000002 /* WorldMap */; };
+		7163F5598CF44A978588F24D /* Discovery in Resources */ = {isa = PBXBuildFile; fileRef = 2A6ED7408B18409A94082376 /* Discovery */; };
 		PP0000010000000000000001 /* LibraryGridMarqueeSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = PP0001010000000000000001 /* LibraryGridMarqueeSelection.swift */; };
 		A40000010000000000000001 /* TrainingWorkspaceUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40001010000000000000001 /* TrainingWorkspaceUI.swift */; };
 		A12500000000000000000001 /* InteractionMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = A12500000000000000000002 /* InteractionMotion.swift */; };
@@ -431,6 +433,7 @@
 		9B74269CA1D04F40B1607D2A /* LibraryDiscoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/App/LibraryDiscoveryView.swift; sourceTree = SOURCE_ROOT; };
 		EB32C26D50424612826926BE /* DiscoverySession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/App/DiscoverySession.swift; sourceTree = SOURCE_ROOT; };
 		E70E45BE578F4C8FA94EF608 /* LibraryDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/Infrastructure/Catalog/LibraryDiscovery.swift; sourceTree = SOURCE_ROOT; };
+		97340BD2E1844ACD83CA23A1 /* DiscoveryGeography.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/Infrastructure/Catalog/DiscoveryGeography.swift; sourceTree = SOURCE_ROOT; };
 		DC0001010000000000000001 /* SemanticSearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/App/SemanticSearchView.swift; sourceTree = SOURCE_ROOT; };
 		AA0001010000000000000002 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		AA0001010000000000000003 /* CompositionRoot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompositionRoot.swift; sourceTree = "<group>"; };
@@ -624,6 +627,7 @@
 		GO0001010000000000000001 /* GalleryOverviewUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryOverviewUI.swift; sourceTree = "<group>"; };
 		WM0001010000000000000001 /* WorldMapWorkspaceUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorldMapWorkspaceUI.swift; sourceTree = "<group>"; };
 		WM0001010000000000000002 /* WorldMap */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/WorldMap; sourceTree = "<group>"; };
+		2A6ED7408B18409A94082376 /* Discovery */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/Discovery; sourceTree = "<group>"; };
 		PP0001010000000000000001 /* LibraryGridMarqueeSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryGridMarqueeSelection.swift; sourceTree = "<group>"; };
 		A40001010000000000000001 /* TrainingWorkspaceUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingWorkspaceUI.swift; sourceTree = "<group>"; };
 		A12500000000000000000002 /* InteractionMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractionMotion.swift; sourceTree = "<group>"; };
@@ -789,6 +793,7 @@
 				WC0001010000000000000002 /* WebCompanion */,
 				WV2001010000000000000001 /* WebCompanionV2 */,
 				WM0001010000000000000002 /* WorldMap */,
+				2A6ED7408B18409A94082376 /* Discovery */,
 				CM0001010000000000000201 /* DINOv2Small */,
 				CM0001010000000000000202 /* TinyCLIPScenes */,
 				AA0006010000000000000005 /* App */,
@@ -914,6 +919,7 @@
 				9B74269CA1D04F40B1607D2A /* LibraryDiscoveryView.swift */,
 				EB32C26D50424612826926BE /* DiscoverySession.swift */,
 				E70E45BE578F4C8FA94EF608 /* LibraryDiscovery.swift */,
+				97340BD2E1844ACD83CA23A1 /* DiscoveryGeography.swift */,
 				DC0001010000000000000001 /* SemanticSearchView.swift */,
 				RH000101000000000000000B /* RemoteHostSettingsView.swift */,
 				CM0001010000000000000005 /* AppModelSettingsView.swift */,
@@ -1612,6 +1618,7 @@
 				WC0000010000000000000002 /* WebCompanion in Resources */,
 				WV2000010000000000000001 /* WebCompanionV2 in Resources */,
 				WM0000010000000000000002 /* WorldMap in Resources */,
+				7163F5598CF44A978588F24D /* Discovery in Resources */,
 				CM0000010000000000000201 /* DINOv2Small in Resources */,
 				CM0000010000000000000202 /* TinyCLIPScenes in Resources */,
 				RR0000010000000000000201 /* PrivacyInfo.xcprivacy in Resources */,
@@ -1780,6 +1787,7 @@
 				4BAA8673FAE84F22A5CD8B70 /* LibraryDiscoveryView.swift in Sources */,
 				308B35670636498FA4D34DB9 /* DiscoverySession.swift in Sources */,
 				2469414F24C34383A408F913 /* LibraryDiscovery.swift in Sources */,
+				E169F6AF721B42F785D0478C /* DiscoveryGeography.swift in Sources */,
 				DC0000010000000000000001 /* SemanticSearchView.swift in Sources */,
 				AA0000010000000000000002 /* RootView.swift in Sources */,
 				JJ0000010000000000000002 /* LibraryWorkspace.swift in Sources */,

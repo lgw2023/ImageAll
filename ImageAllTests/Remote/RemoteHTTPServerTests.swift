@@ -1879,26 +1879,37 @@ final class RemoteHTTPServerTests: XCTestCase {
     private static func learnedReview(env: DerivedImageTestSupport.TempEnvironment) async throws
         -> (review: PersonalizationReviewService, tag: UUID, candidate: Data, media: TimeStoryProductionMedia) {
         typealias Fixtures = DerivedImageTestSupport.DerivedImageRenderingTestFixtures
+        func capture(_ date: String, _ lat: Double, _ lon: Double) -> CFDictionary {
+            let exif: [CFString: Any] = [kCGImagePropertyExifDateTimeOriginal: date + " 09:40:00",
+                                         kCGImagePropertyExifOffsetTimeOriginal: "+07:00"]
+            let gps: [CFString: Any] = [kCGImagePropertyGPSLatitude: lat, kCGImagePropertyGPSLatitudeRef: "N",
+                                        kCGImagePropertyGPSLongitude: lon, kCGImagePropertyGPSLongitudeRef: "E"]
+            return [kCGImagePropertyExifDictionary: exif, kCGImagePropertyGPSDictionary: gps] as CFDictionary
+        }
+        // One other trip, an inland rejection, a foreign beach, and an older trip.
+        let captures = [0: capture("2026:01:15", 12.57, 99.95), 1: capture("2026:01:16", 18.8, 98.98),
+                        2: capture("2026:01:17", 16.05, 108.24), 4: capture("2025:12:16", 12.57, 99.95)]
         for i in 0..<10 {
             let image = i.isMultiple(of: 2)
                 ? Fixtures.makeQuadrantImage(width: 256 + i, height: 192 + i)
                 : Fixtures.makeHorizontalStripeImage(width: 256 + i, height: 192 + i)
             _ = try env.writeSource(relativePath: "sample-\(i).jpg",
-                contents: Fixtures.encodeImage(image, uti: UTType.jpeg.identifier))
+                contents: Fixtures.encodeImage(image, uti: UTType.jpeg.identifier, properties: captures[i]))
         }
-        let jpeg = try Fixtures.encodeImage(Fixtures.makeQuadrantImage(width: 270, height: 196),
-                                             uti: UTType.jpeg.identifier)
-        try await env.seedViaProductionReconcile(relativePath: "000-candidate.jpg", contents: jpeg)
-        let photos = try await env.database.pool.write { db -> [String] in
-            try db.execute(sql: "UPDATE asset SET media_created_at_ms = 1770000000000 WHERE id = ?",
-                           arguments: [env.assetID.uuidString.lowercased()])
+        let candidate = Fixtures.makeQuadrantImage(width: 270, height: 196)
+        let jpeg = try Fixtures.encodeImage(candidate, uti: UTType.jpeg.identifier)
+        let original = try Fixtures.encodeImage(candidate, uti: UTType.jpeg.identifier,
+                                                properties: capture("2026:02:02", 7.89, 98.29))
+        try await env.seedViaProductionReconcile(relativePath: "000-candidate.jpg", contents: original)
+        let photos = try await env.database.pool.read { db -> [String] in
             return try String.fetchAll(db, sql: "SELECT id FROM asset WHERE file_name LIKE 'sample-%' ORDER BY file_name")
         }
         XCTAssertEqual(photos.count, 10)
         let tags = GRDBTagCatalogRepository(database: env.database)
         let beach = try tags.createTag(rawName: "海边", timestampMs: 1)
         let country = try tags.createTag(rawName: "泰国", timestampMs: 1)
-        _ = try tags.batchAccept(tagID: country.id, assetIDs: [env.assetID], timestampMs: 2)
+        let domestic = try [0, 1, 4].map { try XCTUnwrap(UUID(uuidString: photos[$0])) }
+        _ = try tags.batchAccept(tagID: country.id, assetIDs: domestic + [env.assetID], timestampMs: 2)
         for (i, raw) in photos.enumerated() {
             let id = try XCTUnwrap(UUID(uuidString: raw))
             if i.isMultiple(of: 2) {
@@ -2150,7 +2161,8 @@ final class RemoteHTTPServerTests: XCTestCase {
             .requireEncodedData(uti: UTType.jpeg.identifier, width: 373, height: 259)
         try phoneFixture.write(to: root.appendingPathComponent(run.uuidString + ".jpg"), options: .atomic)
         let plan = try SemanticFilters.parse(Data(#"{"year":2026,"country":"泰国","tag":"海边"}"#.utf8))
-        let query = LibraryDiscovery(database: env.database)
+        let geography = try LibraryDiscoveryTests.productGeography()
+        let query = LibraryDiscovery(database: env.database, geography: { geography })
         func current() throws -> DiscoveryResult { try query.search(plan, source: env.sourceID) }
         let session = DiscoverySession(catalog: query, media: media)
         session.choose(env.sourceID)
@@ -2163,10 +2175,23 @@ final class RemoteHTTPServerTests: XCTestCase {
                 args: ["query", "--year", "2026", "--country", "泰国", "--tag", "海边"])
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
             XCTAssertEqual((body["matches"] as? [Any])?.count, matches)
+            let stops = try XCTUnwrap(body["possibleStops"] as? [[String: Any]])
+            XCTAssertEqual(stops.count, matches)
+            XCTAssertEqual((body["inferredDays"] as? [Any])?.count, matches - pending)
+            XCTAssertEqual(stops.first?["nearbyCity"] as? String, "华欣（TH）")
+            XCTAssertEqual(stops.first?["pendingMatches"] as? Int, 0)
+            if matches == 2 {
+                XCTAssertEqual(stops.last?["nearbyCity"] as? String, "普吉（TH）")
+                XCTAssertEqual(stops.last?["photo"] as? Int, 1)
+                XCTAssertEqual(stops.last?["pendingMatches"] as? Int, pending)
+            }
+            XCTAssertFalse(answer.contains("98.29"))
+            XCTAssertFalse(answer.contains("7.89"))
+            print("Agent stops \(stops.count), confirmed days \(matches - pending)")
             XCTAssertEqual(session.result.matches.map(\.id), try current().matches.map(\.id))
             XCTAssertEqual(session.result.pendingCount, pending)
         }
-        try await checkAgent(matches: 1, pending: 1)
+        try await checkAgent(matches: 2, pending: 1)
         try await server.startIsolatedForTests()
         defer { Task { await server.stop() } }
         if secure {
@@ -2193,9 +2218,10 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertTrue(workspace.assetPendingSuggestions.isEmpty)
         try ui.capture("mac-accepted", window)
         let confirmed = try current()
-        XCTAssertEqual(confirmed.matches.map(\.id), [env.assetID])
+        XCTAssertEqual(confirmed.matches.map(\.fileName), ["sample-0.jpg", "000-candidate.jpg"])
+        XCTAssertEqual(confirmed.matches.last?.id, env.assetID)
         XCTAssertEqual(confirmed.pendingCount, 0)
-        try await checkAgent(matches: 1, pending: 0)
+        try await checkAgent(matches: 2, pending: 0)
         session.selected = [env.assetID]
         session.allow(.preview)
         let delivery = ["delivery", root.path]
@@ -2220,14 +2246,14 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(workspace.items.first { $0.assetID == env.assetID }?.acceptedTagCount, 1)
         try ui.capture("mac-rejected", window)
         _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
-        XCTAssertTrue(try current().matches.isEmpty)
+        XCTAssertEqual(try current().matches.map(\.fileName), ["sample-0.jpg"])
         try signal("rejected")
         try await waitFor("received")
         let update = try review.enqueueFullLibrarySuggestions(tagID: tag, mode: .update)
         XCTAssertTrue(try review.runPendingSuggestionJobs(maxSteps: 10))
         XCTAssertEqual(try review.queue.fetchJob(id: update).state, .completed)
         XCTAssertTrue(try review.fetchReviewQueue(tagID: tag, cursor: nil, limit: 10).items.isEmpty)
-        try await checkAgent(matches: 0, pending: 0)
+        try await checkAgent(matches: 1, pending: 0)
 
         // Reverse direction. A phone-only asset must stay out of the Mac asset table.
         try await waitFor("shared")
