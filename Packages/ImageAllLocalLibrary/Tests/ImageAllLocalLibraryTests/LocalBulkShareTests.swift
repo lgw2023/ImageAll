@@ -8,7 +8,10 @@ private final class BulkShareSource: LocalLibraryBrowsingSource {
     var names = (0..<7).map { "synthetic-\($0)" }
     var visible = Set((0..<7).map { "synthetic-\($0)" })
     var pageCalls = 0
-    func refresh() async throws -> Int { names.count }
+    func refresh(matching identifiers: Set<String>?) async throws -> Int {
+        try #require(identifiers == nil)
+        return names.count
+    }
     func observations(in range: Range<Int>) async throws -> [LocalObservedAsset] {
         pageCalls += 1
         return range.map { .init(localIdentifier: names[$0], kind: $0 % 2 == 0 ? "image" : "video",

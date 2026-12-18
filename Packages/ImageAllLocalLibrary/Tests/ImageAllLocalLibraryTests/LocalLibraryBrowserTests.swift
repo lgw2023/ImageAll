@@ -12,10 +12,14 @@ private final class SyntheticBrowsingSource: LocalLibraryBrowsingSource {
     var pending: CheckedContinuation<[LocalObservedAsset], Never>?
     var captured: [LocalObservedAsset] = []
 
-    func refresh() async throws -> Int { names.count }
+    private var filtered: [String] = []
+    func refresh(matching identifiers: Set<String>?) async throws -> Int {
+        filtered = names.filter { identifiers?.contains($0) ?? true }
+        return filtered.count
+    }
     func observations(in range: Range<Int>) async throws -> [LocalObservedAsset] {
         pageCalls += 1
-        let page = range.map { LocalObservedAsset(localIdentifier: names[$0], kind: "image",
+        let page = range.map { LocalObservedAsset(localIdentifier: filtered[$0], kind: "image",
                                                   creationDate: nil, isFavorite: false) }
         if pauseNext {
             pauseNext = false
@@ -127,4 +131,33 @@ func oldBrowsePageCannotReappearAfterRefresh(deny: Bool) async throws {
     }
     #expect(try await store.sharedSelections().count == 3)
     #expect(try await store.pendingSharedOperations().map(\.id) == pending.map(\.id))
+}
+
+@MainActor
+@Test func browseByOrganizationFiltersBeforePagingAndRespectsVisibilityAndCorrections() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try LocalLibraryStore(url: root.appendingPathComponent("library.sqlite"))
+    let source = SyntheticBrowsingSource()
+    let browser = LocalLibraryBrowser(store: store, source: source, pageSize: 1)
+    try await browser.refresh()
+    try await browser.loadMore()
+    try await browser.loadMore()
+    let last = try #require(browser.assets.last)
+    let tag = try #require(await store.createTag(name: "片头", acceptingOn: last.id))
+    let album = try await store.createCollection(name: "剪辑素材")
+    try await store.setMembership(assetID: last.id, collectionID: album, included: true)
+    try await browser.refresh(matching: .tag(tag))
+    #expect(browser.assets.map(\.localIdentifier) == ["c"] && !browser.hasMore)
+    try await store.setDecision(assetID: last.id, tagID: tag, decision: .rejected)
+    try await browser.refresh(matching: .tag(tag))
+    #expect(browser.assets.isEmpty && !browser.hasMore)
+    try await browser.refresh(matching: .collection(album))
+    #expect(browser.assets.map(\.id) == [last.id])
+    source.visible = ["a", "b"]
+    try await browser.refresh(matching: .collection(album))
+    #expect(browser.assets.isEmpty)
+    try await browser.refresh()
+    #expect(browser.assets.map(\.localIdentifier) == ["a"])
+    #expect(try await store.sharedSelections().isEmpty)
 }

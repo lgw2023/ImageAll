@@ -1,9 +1,15 @@
 import Foundation
 
+public enum LocalBrowseFilter: Sendable, Equatable {
+    case tag(UUID)
+    case collection(UUID)
+}
+
 @MainActor
 public protocol LocalLibraryBrowsingSource: AnyObject {
     var canRead: Bool { get }
-    func refresh() async throws -> Int
+    /// nil browses all visible items. An empty set must return no results.
+    func refresh(matching identifiers: Set<String>?) async throws -> Int
     func observations(in range: Range<Int>) async throws -> [LocalObservedAsset]
     func visibleIdentifiers(in candidates: Set<String>) throws -> Set<String>
 }
@@ -47,11 +53,16 @@ public final class LocalLibraryBrowser {
         total = 0
     }
 
-    public func refresh() async throws {
+    public func refresh(matching filter: LocalBrowseFilter? = nil) async throws {
         invalidate()
         guard source.canRead else { return }
         let current = generation
-        let count = try await source.refresh()
+        var identifiers: Set<String>?
+        if let filter {
+            identifiers = try await store.localIdentifiers(matching: filter)
+            guard isCurrent(current), identifiers?.isEmpty == false else { return }
+        }
+        let count = try await source.refresh(matching: identifiers)
         guard isCurrent(current) else { return }
         total = max(0, count)
         hasMore = total > 0
@@ -98,7 +109,8 @@ public final class LocalLibraryBrowser {
         let current = generation
         let version = try await store.shareSelectionVersion()
         let excluded = try await store.localIdentifiers(for: excludingAssetIDs, expected: version)
-        let count = try await source.refresh()
+        guard isCurrent(current) else { throw LocalLibraryError.sharePlanExpired }
+        let count = try await source.refresh(matching: nil)
         guard isCurrent(current), count >= 0 else { throw LocalLibraryError.sharePlanExpired }
         var identifiers = Set<String>()
         var photos = 0, videos = 0

@@ -54,6 +54,8 @@ struct LocalPhotoLibraryContent<Destination: View>: View {
     let sharedCount: Int
     let limited: Bool
     let hasMore: Bool
+    var filterTitle: String? = nil
+    var clearFilter: (() -> Void)? = nil
     let loadMore: () -> Void
     @ViewBuilder let destination: (LocalShareItem) -> Destination
 
@@ -61,15 +63,27 @@ struct LocalPhotoLibraryContent<Destination: View>: View {
         ScrollView {
             LazyVStack(spacing: 18) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("照片").font(.title2.bold())
+                    Text("照片与视频").font(.title2.bold())
                     Spacer()
                     Text("待分享 \(sharedCount) 项").font(.subheadline).foregroundStyle(.secondary)
                 }.padding(.horizontal)
+                if let filterTitle, let clearFilter {
+                    HStack {
+                        Label(filterTitle, systemImage: "line.3.horizontal.decrease.circle")
+                            .font(.headline).lineLimit(2)
+                        Spacer()
+                        Button("清除筛选", action: clearFilter).buttonStyle(.bordered).fixedSize()
+                    }
+                    .padding(.horizontal)
+                }
                 if limited {
                     Label("仅显示已授权照片，可在系统设置中管理访问范围。", systemImage: "lock.shield")
                         .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
                 }
-                if items.isEmpty {
+                if items.isEmpty, filterTitle != nil {
+                    ContentUnavailableView("没有匹配的照片或视频", systemImage: "photo.on.rectangle",
+                                           description: Text("当前允许访问的项目中没有匹配项。可清除筛选查看全部。"))
+                } else if items.isEmpty {
                     ContentUnavailableView("暂无可显示的照片", systemImage: "photo.on.rectangle",
                                            description: Text("刷新图库，或核对系统照片访问权限。"))
                 } else {

@@ -34,6 +34,7 @@ struct LocalCleanupSourceCheck {
 final class LocalLibraryModel: ObservableObject {
     @Published private(set) var authorization: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published private(set) var assets: [LocalAsset] = []
+    @Published private(set) var browseFilter: LocalBrowseFilter?
     @Published private(set) var tags: [LocalTag] = []
     @Published private(set) var collections: [LocalCollection] = []
     @Published private(set) var sharedSelections: [LocalShareSelection] = []
@@ -466,13 +467,29 @@ final class LocalLibraryModel: ObservableObject {
         return try await store.exportBackup(to: root.appendingPathComponent("ImageAll-LocalFacts.sqlite"))
     }
 
+    var browseFilterTitle: String? {
+        switch browseFilter {
+        case .tag(let id): "标签 · " + (tags.first { $0.id == id }?.name ?? "不可用")
+        case .collection(let id): "集合 · " + (collections.first { $0.id == id }?.name ?? "不可用")
+        case nil: nil
+        }
+    }
+
+    func selectFilter(_ filter: LocalBrowseFilter?) {
+        guard filter != browseFilter else { return }
+        browser?.invalidate()
+        assets = []
+        hasMore = false
+        browseFilter = filter
+    }
+
     func refresh() async {
         // Hide the old projection immediately, including while SQLite work yields.
         assets = []
         hasMore = false
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         updatePhotoObservation()
-        do { try await browser?.refresh() }
+        do { try await browser?.refresh(matching: browseFilter) }
         catch { errorMessage = "本机资料保存失败：\(error.localizedDescription)" }
         await publishBrowseProjection()
     }
@@ -1839,11 +1856,15 @@ private final class PhotoKitLocalBrowsingSource: LocalLibraryBrowsingSource {
         value.includeAssetSourceTypes = .typeUserLibrary
         return value
     }
-    func refresh() async throws -> Int {
-        guard canRead else { fetched = nil; return 0 }
+    func refresh(matching identifiers: Set<String>?) async throws -> Int {
+        guard canRead, identifiers?.isEmpty != true else { fetched = nil; return 0 }
         let value = options()
         value.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        fetched = PHAsset.fetchAssets(with: value)
+        if let identifiers {
+            fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(identifiers), options: value)
+        } else {
+            fetched = PHAsset.fetchAssets(with: value)
+        }
         return fetched?.count ?? 0
     }
     func observations(in range: Range<Int>) async throws -> [LocalObservedAsset] {
@@ -1987,6 +2008,7 @@ struct LocalLibraryView: View {
     @ObservedObject var remoteModel: RemoteCompanionModel
     @State private var newTagName = ""
     @State private var newCollectionName = ""
+    @State private var showsOrganization = false
 
     var body: some View {
         Group {
@@ -2036,13 +2058,15 @@ struct LocalLibraryView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink { organizationContent } label: { Image(systemName: "square.stack") }
+                Button { showsOrganization = true } label: { Image(systemName: "square.stack") }
                     .accessibilityLabel("标签与集合")
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("刷新", systemImage: "arrow.clockwise") { Task { await model.refresh() } }
-                    NavigationLink("批量加入待分享…") { LocalBulkShareView(model: model) }
+                    NavigationLink(model.browseFilter == nil ? "批量加入待分享…" : "批量加入全部已授权项目…") {
+                        LocalBulkShareView(model: model)
+                    }
                     Button("管理照片权限", systemImage: "lock.shield") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
@@ -2050,7 +2074,8 @@ struct LocalLibraryView: View {
                 } label: { Image(systemName: "ellipsis.circle") }
             }
         }
-        .task { await model.refresh() }
+        .navigationDestination(isPresented: $showsOrganization) { organizationContent }
+        .task(id: model.browseFilter) { await model.refresh() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await model.refresh() } }
         }
@@ -2068,12 +2093,18 @@ struct LocalLibraryView: View {
                            isVideo: asset.kind == "video", date: asset.creationDate,
                            isFavorite: asset.favoriteTarget ?? asset.observedFavorite)
         }, sharedCount: model.sharedSelections.count, limited: model.authorization == .limited,
-           hasMore: model.hasMore, loadMore: { Task { await model.loadMore() } }) { item in
+           hasMore: model.hasMore, filterTitle: model.browseFilterTitle,
+           clearFilter: { model.selectFilter(nil) }, loadMore: { Task { await model.loadMore() } }) { item in
             if let asset = model.assets.first(where: { $0.id == item.id }) {
                 LocalAssetDetailView(model: model, asset: asset)
             }
         }
         .refreshable { await model.refresh() }
+    }
+
+    private func showMatches(_ filter: LocalBrowseFilter) {
+        model.selectFilter(filter)
+        showsOrganization = false
     }
 
     private var organizationContent: some View {
@@ -2094,7 +2125,15 @@ struct LocalLibraryView: View {
                     }
                     .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                ForEach(model.tags) { tag in Text(tag.name) }
+                ForEach(model.tags) { tag in
+                    Button { showMatches(.tag(tag.id)) } label: {
+                        Label(tag.name, systemImage: "tag")
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.automatic)
+                    .accessibilityLabel("查看已接受标签“\(tag.name)”的项目")
+                }
             }
             Section("ImageAll 集合") {
                 HStack {
@@ -2107,14 +2146,21 @@ struct LocalLibraryView: View {
                     .disabled(newCollectionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 ForEach(model.collections) { collection in
-                    if let revision = model.privateCollectionRevisions[collection.id] {
-                        NavigationLink {
-                            LocalPrivateCollectionRenameView(model: model, collection: collection, revision: revision)
-                        } label: {
-                            HStack { Text(collection.name); Spacer(); Text("改名").foregroundStyle(.secondary) }
+                    HStack {
+                        Button { showMatches(.collection(collection.id)) } label: {
+                            Label(collection.name, systemImage: "rectangle.stack")
+                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
-                    } else {
-                        Text(collection.name)
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("查看集合“\(collection.name)”")
+                        if let revision = model.privateCollectionRevisions[collection.id] {
+                            NavigationLink("改名") {
+                                LocalPrivateCollectionRenameView(model: model, collection: collection, revision: revision)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("重命名集合“\(collection.name)”")
+                        }
                     }
                 }
                 Text("本机新建且未进入分享范围的集合可直接改名。共享集合请到“待分享”中改名；旧集合的共享历史不足时，保留身份核对要求。")
@@ -2205,6 +2251,9 @@ private struct LocalBulkShareView: View {
     var body: some View {
         Form {
             Section("范围") {
+                if model.browseFilter != nil {
+                    Text("此操作不受网格筛选条件限制，请核对预览数量。").foregroundStyle(.orange)
+                }
                 Text(newBatch
                      ? "预览之前导入任务范围之外的照片和视频，确认数量后再发送到 Mac。已有任务记录和手机原件保留。"
                      : "读取当前系统允许访问的非隐藏照片和视频，预览数量后再决定是否加入待分享。有限照片权限只覆盖你已授权的项目，不代表整个 iPhone 图库。")

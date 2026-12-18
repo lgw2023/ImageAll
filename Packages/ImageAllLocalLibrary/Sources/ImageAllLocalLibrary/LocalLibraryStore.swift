@@ -1220,6 +1220,25 @@ public actor LocalLibraryStore {
         }
     }
 
+    /// Candidate locators only. The browser must still enforce current Photos visibility.
+    func localIdentifiers(matching filter: LocalBrowseFilter) throws -> Set<String> {
+        let epoch = try requiredIdentity("source_epoch")
+        let matches: [[String?]]
+        switch filter {
+        case .tag(let id):
+            matches = try rows("""
+                SELECT a.local_identifier FROM assets a JOIN tag_decisions d ON a.id=d.asset_id
+                WHERE a.source_epoch=? AND d.tag_id=? AND d.decision=?
+                """, [epoch, id.uuidString, LocalDecision.accepted.rawValue])
+        case .collection(let id):
+            matches = try rows("""
+                SELECT a.local_identifier FROM assets a JOIN memberships m ON a.id=m.asset_id
+                WHERE a.source_epoch=? AND m.collection_id=? AND m.included=1
+                """, [epoch, id.uuidString])
+        }
+        return Set(matches.compactMap { $0[0] })
+    }
+
     public func assets(visibleIdentifiers: Set<String>) throws -> [LocalAsset] {
         guard !visibleIdentifiers.isEmpty else { return [] }
         let epoch = try requiredIdentity("source_epoch")
