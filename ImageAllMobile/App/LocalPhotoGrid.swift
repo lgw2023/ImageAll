@@ -1,3 +1,4 @@
+import ImageAllLocalLibrary
 import SwiftUI
 import Photos
 import UIKit
@@ -55,6 +56,7 @@ struct LocalPhotoLibraryContent<Destination: View>: View {
     let limited: Bool
     let hasMore: Bool
     var filterTitle: String? = nil
+    var media: Binding<LocalMediaFilter>? = nil
     var clearFilter: (() -> Void)? = nil
     let loadMore: () -> Void
     @ViewBuilder let destination: (LocalShareItem) -> Destination
@@ -67,6 +69,23 @@ struct LocalPhotoLibraryContent<Destination: View>: View {
                     Spacer()
                     Text("待分享 \(sharedCount) 项").font(.subheadline).foregroundStyle(.secondary)
                 }.padding(.horizontal)
+                if let media {
+                    HStack {
+                        Picker("媒体类型", selection: media.kind) {
+                            Text("全部").tag(LocalMediaFilter.Kind.all)
+                            Text("照片").tag(LocalMediaFilter.Kind.photos)
+                            Text("视频").tag(LocalMediaFilter.Kind.videos)
+                        }
+                        .pickerStyle(.segmented)
+                        Toggle(isOn: media.favoritesOnly) {
+                            Label("收藏", systemImage: media.wrappedValue.favoritesOnly ? "heart.fill" : "heart")
+                        }
+                        .toggleStyle(.button)
+                        .fixedSize()
+                        .accessibilityLabel("只看 Photos 收藏")
+                    }
+                    .padding(.horizontal)
+                }
                 if let filterTitle, let clearFilter {
                     HStack {
                         Label(filterTitle, systemImage: "line.3.horizontal.decrease.circle")

@@ -13,7 +13,7 @@ private final class SyntheticBrowsingSource: LocalLibraryBrowsingSource {
     var captured: [LocalObservedAsset] = []
 
     private var filtered: [String] = []
-    func refresh(matching identifiers: Set<String>?) async throws -> Int {
+    func refresh(matching identifiers: Set<String>?, media: LocalMediaFilter) async throws -> Int {
         filtered = names.filter { identifiers?.contains($0) ?? true }
         return filtered.count
     }

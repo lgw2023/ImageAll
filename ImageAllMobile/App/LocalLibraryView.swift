@@ -57,7 +57,12 @@ struct LocalCleanupSourceCheck {
 final class LocalLibraryModel: ObservableObject {
     @Published private(set) var authorization: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published private(set) var assets: [LocalAsset] = []
-    @Published private(set) var browseFilter: LocalBrowseFilter?
+    struct GridFilter: Equatable {
+        var organization: LocalBrowseFilter?
+        var media = LocalMediaFilter()
+        var isActive: Bool { organization != nil || media != .init() }
+    }
+    @Published private(set) var browseFilter = GridFilter()
     @Published private(set) var tags: [LocalTag] = []
     @Published private(set) var collections: [LocalCollection] = []
     @Published private(set) var sharedSelections: [LocalShareSelection] = []
@@ -491,14 +496,17 @@ final class LocalLibraryModel: ObservableObject {
     }
 
     var browseFilterTitle: String? {
-        switch browseFilter {
+        let group: String? = switch browseFilter.organization {
         case .tag(let id): "标签 · " + (tags.first { $0.id == id }?.name ?? "不可用")
         case .collection(let id): "集合 · " + (collections.first { $0.id == id }?.name ?? "不可用")
         case nil: nil
         }
+        if let group { return group }
+        guard browseFilter.isActive else { return nil }
+        return browseFilter.media.favoritesOnly ? "Photos 收藏" : "媒体类型"
     }
 
-    func selectFilter(_ filter: LocalBrowseFilter?) {
+    func selectFilter(_ filter: GridFilter) {
         guard filter != browseFilter else { return }
         browser?.invalidate()
         assets = []
@@ -512,7 +520,7 @@ final class LocalLibraryModel: ObservableObject {
         hasMore = false
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         updatePhotoObservation()
-        do { try await browser?.refresh(matching: browseFilter) }
+        do { try await browser?.refresh(matching: browseFilter.organization, media: browseFilter.media) }
         catch { errorMessage = "本机资料保存失败：\(error.localizedDescription)" }
         await publishBrowseProjection()
     }
@@ -1840,9 +1848,12 @@ final class LocalLibraryModel: ObservableObject {
         }
     }
 
+    func storedFavoriteAsset(_ asset: LocalAsset) async throws -> LocalAsset? {
+        try await store?.assets(visibleIdentifiers: [asset.localIdentifier]).first { $0.id == asset.id }
+    }
+
     private func refreshStoredAsset(_ asset: LocalAsset) async throws {
-        guard let store else { return }
-        if let refreshed = try await store.assets(visibleIdentifiers: [asset.localIdentifier]).first,
+        if let refreshed = try await storedFavoriteAsset(asset),
            let index = assets.firstIndex(where: { $0.id == asset.id }) {
             assets[index] = refreshed
         }
@@ -1878,9 +1889,19 @@ private final class PhotoKitLocalBrowsingSource: LocalLibraryBrowsingSource {
         value.includeAssetSourceTypes = .typeUserLibrary
         return value
     }
-    func refresh(matching identifiers: Set<String>?) async throws -> Int {
+    func refresh(matching identifiers: Set<String>?, media: LocalMediaFilter) async throws -> Int {
         guard canRead, identifiers?.isEmpty != true else { fetched = nil; return 0 }
         let value = options()
+        switch media.kind {
+        case .all: break
+        case .photos: value.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        case .videos: value.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.video.rawValue)
+        }
+        if media.favoritesOnly, let type = value.predicate {
+            value.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                type, NSPredicate(format: "favorite == YES")
+            ])
+        }
         value.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         if let identifiers {
             fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(identifiers), options: value)
@@ -2000,7 +2021,8 @@ private final class PhotoKitLocalFavoriteSource: LocalFavoriteSource {
     func writeFavorite(_ favorite: Bool, localIdentifier: String) async throws {
         try Task.checkCancellation()
         let sourceAsset = try asset(localIdentifier)
-        try await PHPhotoLibrary.shared().performChanges {
+        // PhotoKit executes this block on its own queue, outside the main actor.
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
             PHAssetChangeRequest(for: sourceAsset).isFavorite = favorite
         }
     }
@@ -2086,7 +2108,7 @@ struct LocalLibraryView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("刷新", systemImage: "arrow.clockwise") { Task { await model.refresh() } }
-                    NavigationLink(model.browseFilter == nil ? "批量加入待分享…" : "批量加入全部已授权项目…") {
+                    NavigationLink(!model.browseFilter.isActive ? "批量加入待分享…" : "批量加入全部已授权项目…") {
                         LocalBulkShareView(model: model)
                     }
                     Button("管理照片权限", systemImage: "lock.shield") {
@@ -2113,10 +2135,12 @@ struct LocalLibraryView: View {
         LocalPhotoLibraryContent(items: model.assets.map { asset in
             LocalShareItem(id: asset.id, localIdentifier: asset.localIdentifier,
                            isVideo: asset.kind == "video", date: asset.creationDate,
-                           isFavorite: asset.favoriteTarget ?? asset.observedFavorite)
+                           isFavorite: asset.observedFavorite)
         }, sharedCount: model.sharedSelections.count, limited: model.authorization == .limited,
            hasMore: model.hasMore, filterTitle: model.browseFilterTitle,
-           clearFilter: { model.selectFilter(nil) }, loadMore: { Task { await model.loadMore() } }) { item in
+           media: Binding(get: { model.browseFilter.media }, set: { media in
+               model.selectFilter(.init(organization: model.browseFilter.organization, media: media))
+           }), clearFilter: { model.selectFilter(.init()) }, loadMore: { Task { await model.loadMore() } }) { item in
             if let asset = model.assets.first(where: { $0.id == item.id }) {
                 LocalAssetDetailView(model: model, asset: asset)
             }
@@ -2125,7 +2149,7 @@ struct LocalLibraryView: View {
     }
 
     private func showMatches(_ filter: LocalBrowseFilter) {
-        model.selectFilter(filter)
+        model.selectFilter(.init(organization: filter, media: model.browseFilter.media))
         showsOrganization = false
     }
 
@@ -2273,7 +2297,7 @@ private struct LocalBulkShareView: View {
     var body: some View {
         Form {
             Section("范围") {
-                if model.browseFilter != nil {
+                if model.browseFilter.isActive {
                     Text("此操作不受网格筛选条件限制，请核对预览数量。").foregroundStyle(.orange)
                 }
                 Text(newBatch
@@ -4776,8 +4800,10 @@ private struct LocalAssetDetailView: View {
                        isVideo: asset.kind == "video", date: asset.creationDate)
     }
 
+    // Removing a favorite can remove it from the grid before the user closes this detail.
+    @State private var favoriteResult: LocalAsset?
     private var currentAsset: LocalAsset {
-        model.assets.first(where: { $0.id == asset.id }) ?? asset
+        model.assets.first(where: { $0.id == asset.id }) ?? favoriteResult ?? asset
     }
 
     var body: some View {
@@ -4870,12 +4896,15 @@ private struct LocalAssetDetailView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("收藏") {
-                Button(currentAsset.favoriteTarget ?? currentAsset.observedFavorite ? "取消 Photos 收藏" : "收藏到 Photos") {
+                let favorite = currentAsset.favoriteTarget ?? currentAsset.observedFavorite
+                Button {
                     Task {
-                        await model.setFavoriteTarget(
-                            !(currentAsset.favoriteTarget ?? currentAsset.observedFavorite), asset: currentAsset
-                        )
+                        await model.setFavoriteTarget(!favorite, asset: currentAsset)
+                        favoriteResult = try? await model.storedFavoriteAsset(asset)
                     }
+                } label: {
+                    Text(favorite ? "取消 Photos 收藏" : "收藏到 Photos")
+                        .frame(maxWidth: .infinity)
                 }
                 .disabled(model.favoriteWritesInFlight.contains(asset.id))
                 if let target = currentAsset.favoriteTarget,
@@ -4884,7 +4913,10 @@ private struct LocalAssetDetailView: View {
                         || currentAsset.favoriteWritebackState == .pending)
                 {
                     Button("重试写回收藏目标") {
-                        Task { await model.retryFavoriteWriteback(asset: currentAsset) }
+                        Task {
+                            await model.retryFavoriteWriteback(asset: currentAsset)
+                            favoriteResult = try? await model.storedFavoriteAsset(asset)
+                        }
                     }
                     .disabled(model.favoriteWritesInFlight.contains(asset.id))
                 }

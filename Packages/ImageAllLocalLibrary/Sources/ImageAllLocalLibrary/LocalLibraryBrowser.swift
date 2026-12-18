@@ -5,11 +5,18 @@ public enum LocalBrowseFilter: Sendable, Equatable {
     case collection(UUID)
 }
 
+public struct LocalMediaFilter: Sendable, Equatable {
+    public enum Kind: Sendable { case all, photos, videos }
+    public var kind: Kind = .all
+    public var favoritesOnly = false
+    public init() {}
+}
+
 @MainActor
 public protocol LocalLibraryBrowsingSource: AnyObject {
     var canRead: Bool { get }
     /// nil browses all visible items. An empty set must return no results.
-    func refresh(matching identifiers: Set<String>?) async throws -> Int
+    func refresh(matching identifiers: Set<String>?, media: LocalMediaFilter) async throws -> Int
     func observations(in range: Range<Int>) async throws -> [LocalObservedAsset]
     func visibleIdentifiers(in candidates: Set<String>) throws -> Set<String>
 }
@@ -53,7 +60,7 @@ public final class LocalLibraryBrowser {
         total = 0
     }
 
-    public func refresh(matching filter: LocalBrowseFilter? = nil) async throws {
+    public func refresh(matching filter: LocalBrowseFilter? = nil, media: LocalMediaFilter = .init()) async throws {
         invalidate()
         guard source.canRead else { return }
         let current = generation
@@ -62,7 +69,7 @@ public final class LocalLibraryBrowser {
             identifiers = try await store.localIdentifiers(matching: filter)
             guard isCurrent(current), identifiers?.isEmpty == false else { return }
         }
-        let count = try await source.refresh(matching: identifiers)
+        let count = try await source.refresh(matching: identifiers, media: media)
         guard isCurrent(current) else { return }
         total = max(0, count)
         hasMore = total > 0
@@ -110,7 +117,7 @@ public final class LocalLibraryBrowser {
         let version = try await store.shareSelectionVersion()
         let excluded = try await store.localIdentifiers(for: excludingAssetIDs, expected: version)
         guard isCurrent(current) else { throw LocalLibraryError.sharePlanExpired }
-        let count = try await source.refresh(matching: nil)
+        let count = try await source.refresh(matching: nil, media: .init())
         guard isCurrent(current), count >= 0 else { throw LocalLibraryError.sharePlanExpired }
         var identifiers = Set<String>()
         var photos = 0, videos = 0
