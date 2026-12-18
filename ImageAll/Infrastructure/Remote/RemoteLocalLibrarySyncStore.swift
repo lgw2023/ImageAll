@@ -132,6 +132,12 @@ actor RemoteLocalLibrarySyncStore {
 
     func discardPreviews(deviceID: UUID) { previews[deviceID] = nil }
 
+    func previewIDs(deviceID: UUID, sequence: Int64) -> Set<UUID> {
+        guard records[deviceID]?.request.snapshotSequence == sequence,
+              let images = previews[deviceID] else { return [] }
+        return Set(images.keys)
+    }
+
     func preview(deviceID: UUID, sequence: Int64, assetID: UUID) -> Data? {
         guard records[deviceID]?.request.snapshotSequence == sequence else { return nil }
         return previews[deviceID]?[assetID]

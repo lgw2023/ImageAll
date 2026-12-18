@@ -8,6 +8,29 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+enum LocalPreviewSelection: Equatable {
+    case off, recent, picked(Set<UUID>)
+
+    var pickedIDs: Set<UUID> {
+        if case .picked(let ids) = self { return ids }
+        return []
+    }
+
+    func candidates(in snapshot: LocalSharedSnapshot) -> [LocalSharedAsset] {
+        let limit = RemoteLocalLibraryPreview.batchLimit
+        switch self {
+        case .off: return []
+        case .recent:
+            return Array(snapshot.assets.sorted {
+                ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast)
+            }.prefix(limit))
+        case .picked(let ids):
+            guard ids.count <= limit else { return [] }
+            return snapshot.assets.filter { ids.contains($0.id) }
+        }
+    }
+}
+
 struct LocalSharedSyncSummary {
     let applied: Int
     let unchanged: Int
@@ -813,11 +836,10 @@ final class LocalLibraryModel: ObservableObject {
 
     /// Explicitly requested poster frames only. Never add bytes to the durable fact snapshot.
     func sendSharedPreviews(_ snapshot: LocalSharedSnapshot, receipt: RemoteLocalLibrarySnapshotReceipt,
-                            to remote: RemoteCompanionModel) async throws -> Int {
+                            selection: LocalPreviewSelection, to remote: RemoteCompanionModel) async throws -> Int {
         guard let store else { throw LocalFavoriteSourceError.storeUnavailable }
-        let newest = snapshot.assets.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
         var sent = 0
-        for item in newest.prefix(RemoteLocalLibraryPreview.batchLimit) {
+        for item in selection.candidates(in: snapshot) {
             try Task.checkCancellation()
             try await store.validateSharedSnapshotIdentity(snapshot)
             guard let asset = Self.visiblePhoto(item.localIdentifier) else { continue }
@@ -2434,12 +2456,53 @@ private struct LocalCollectionRenameView: View {
     }
 }
 
+private struct LocalPreviewPicker: View {
+    @Environment(\.dismiss) private var dismiss
+    let items: [LocalShareItem]
+    let confirm: (Set<UUID>) -> Void
+    @State private var selected: Set<UUID>
+    private let limit = RemoteLocalLibraryPreview.batchLimit
+
+    init(items: [LocalShareItem], initial: Set<UUID>, confirm: @escaping (Set<UUID>) -> Void) {
+        self.items = items
+        self.confirm = confirm
+        _selected = State(initialValue: initial)
+    }
+
+    var body: some View {
+        ScrollView {
+            Text("从待分享目录选取最多 \(limit) 项。本次只附带所选项目的预览，视频仅发静帧。")
+                .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+            LocalPhotoGrid(items: items) { item in
+                Button {
+                    if selected.contains(item.id) { selected.remove(item.id) }
+                    else if selected.count < limit { selected.insert(item.id) }
+                } label: {
+                    LocalPhotoTile(item: item, selecting: true, selected: selected.contains(item.id))
+                }
+                .buttonStyle(.plain)
+                .disabled(selected.count >= limit && !selected.contains(item.id))
+                #if DEBUG && targetEnvironment(simulator)
+                .accessibilityIdentifier("share-preview-\(item.id.uuidString)")
+                #endif
+            }
+        }
+        .navigationTitle("已选预览 \(selected.count) / \(limit)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("使用所选预览") { confirm(selected); dismiss() }.disabled(selected.isEmpty)
+            }
+        }
+    }
+}
+
 private struct LocalShareScopeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var model: LocalLibraryModel
     @ObservedObject var remoteModel: RemoteCompanionModel
     @State private var isSending = false
-    @State private var sharePreviews = false
+    @State private var previewSelection: LocalPreviewSelection = .off
     @State private var isCheckingCollectionHistory = false
     @State private var isExporting = false
     @State private var isExportingFacts = false
@@ -2565,7 +2628,7 @@ private struct LocalShareScopeView: View {
         } message: {
             Text("仅复用原批次中已有 Mac 校验回执的原件，缺少回执就停止。保留原选择与未完成项目，不删除手机内容。相簿、红心、标签和集合一并封存。")
         }
-        .sheet(item: $shareSheet) { destination in
+        .sheet(item: $shareSheet, onDismiss: { previewSelection = .off }) { destination in
             NavigationStack {
                 Group {
                     switch destination {
@@ -2932,13 +2995,31 @@ private struct LocalShareScopeView: View {
     }
     private var syncSection: some View {
             Section {
-                Toggle("本次附带最近 24 项的本机预览", isOn: $sharePreviews).disabled(workBusy)
-                Text("仅限所选可见内容，视频分享静帧。预览保存在 Mac 内存中，下一次目录同步或退出 Mac App 时清除。不会下载 iCloud 原件。")
+                if case .picked(let ids) = previewSelection {
+                    HStack {
+                        Text("本次仅附带手选的 \(ids.count) 项预览")
+                        Spacer()
+                        Button("清除选择") { previewSelection = .off }.disabled(workBusy)
+                    }
+                } else {
+                    Toggle("本次附带最近 \(RemoteLocalLibraryPreview.batchLimit) 项的本机预览", isOn: Binding(
+                        get: { previewSelection == .recent },
+                        set: { previewSelection = $0 ? .recent : .off }
+                    )).disabled(workBusy)
+                }
+                NavigationLink {
+                    LocalPreviewPicker(items: selectionItems, initial: previewSelection.pickedIDs) { ids in
+                        previewSelection = .picked(ids)
+                    }
+                } label: {
+                    Label("手选本次预览", systemImage: "checkmark.circle")
+                }.disabled(workBusy || model.sharedSelections.isEmpty)
+                Text("只选择要附带的预览，目录与整理信息仍同步整个待分享范围。视频仅发静帧，不下载 iCloud 原件。Mac 仅在内存中保留预览，下次目录同步或退出 App 时清除。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button(isSending ? "正在提交…" : "同步目录与整理信息到 Mac") {
                     guard !workBusy else { return }
-                    let includePreviews = sharePreviews
-                    sharePreviews = false
+                    let requested = previewSelection
+                    previewSelection = .off
                     isSending = true
                     Task {
                         defer { isSending = false }
@@ -2970,11 +3051,16 @@ private struct LocalShareScopeView: View {
                                     ? "Mac 收藏目标回传 \(result.favoriteReceived) 项"
                                     : "当前 Mac 版本尚无收藏目标回传"
                                 statusMessage = "Mac 已接收 \(receipt.acceptedAssetCount) 项目录；手机标签/集合成员/收藏目标提交 \(result.applied) 项、已一致 \(result.unchanged) 项；\(pull)、\(collectionPull)、\(favoritePull)、冲突 \(result.conflicts) 项；仍待处理 \(result.remaining) 项。\(continuation)原件尚未传输。"
-                                if includePreviews {
+                                if requested != .off {
                                     let summary = statusMessage ?? ""
                                     do {
-                                        let sent = try await model.sendSharedPreviews(snapshot, receipt: receipt, to: remoteModel)
-                                        statusMessage = summary + "已分享预览 \(sent) 项。"
+                                        let sent = try await model.sendSharedPreviews(
+                                            snapshot, receipt: receipt, selection: requested, to: remoteModel)
+                                        let count = requested == .recent
+                                            ? min(snapshot.assets.count, RemoteLocalLibraryPreview.batchLimit)
+                                            : requested.pickedIDs.count
+                                        let skipped = count > sent ? "另有 \(count - sent) 项不可见或无法生成本机预览。" : ""
+                                        statusMessage = summary + "已分享预览 \(sent) 项。" + skipped
                                     } catch {
                                         statusMessage = summary + "预览未全部发送，请检查连接和分享范围。"
                                     }
@@ -4931,8 +5017,8 @@ extension LocalLibraryModel {
         return asset.id
     }
 
-    func checkSimulatorDecision(assetID: UUID, expected: LocalDecision) async throws {
-        guard sharedSelections.map(\.id) == [assetID], let tag = tags.first(where: { $0.name == "Opening" }),
+    func checkSimulatorDecision(assetID: UUID, videoID: UUID, expected: LocalDecision) async throws {
+        guard Set(sharedSelections.map(\.id)) == [assetID, videoID], let tag = tags.first(where: { $0.name == "Opening" }),
               try await store?.decisions(assetID: assetID)[tag.id] == expected
         else { throw LocalLibraryError.database("手机选片或标签决定与预期不符") }
     }

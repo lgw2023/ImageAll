@@ -2032,7 +2032,15 @@ final class RemoteHTTPServerTests: XCTestCase {
         try await ui.settle(700)
         try await ui.press("查看目录", in: window)
         let sheet = try XCTUnwrap(window.attachedSheet)
+        try await ui.press("只看有预览", in: sheet)
         try await ui.capture("phone-directory", sheet)
+        // AppKit exposes the same SwiftUI item through multiple accessibility paths.
+        func rows() -> Set<String> {
+            Set(ui.nodes(sheet).compactMap { $0.accessibilityIdentifier?() }.filter { $0.hasPrefix("shared-phone.asset.") })
+        }
+        let photo = try XCTUnwrap(projection.sharedTagFacts.first?.assetID)
+        XCTAssertEqual(rows(), ["shared-phone.asset." + photo.uuidString])
+        XCTAssertFalse(ui.nodes(sheet).contains { $0.accessibilityLabel?() == "刷新预览" })
         XCTAssertTrue(ui.nodes(sheet).contains { $0.accessibilityIdentifier?() == "shared-phone.unlinked" })
         try await ui.press("放大手机预览", in: sheet)
         try await ui.press("缩小手机预览", in: sheet)
@@ -2355,8 +2363,14 @@ final class RemoteHTTPServerTests: XCTestCase {
         try await waitFor("shared")
         let projections = await shares.projections()
         let projection = try XCTUnwrap(projections.first)
-        XCTAssertEqual(projection.assets.count, 1)
+        XCTAssertEqual(projection.assets.count, 2)
         let fact = try XCTUnwrap(projection.sharedTagFacts.first)
+        let video = try XCTUnwrap(projection.assets.first { $0.asset.mediaKind == .video })
+        let allowed = await shares.previewIDs(deviceID: projection.deviceID, sequence: projection.snapshotSequence)
+        XCTAssertEqual(allowed, [fact.assetID])
+        let withheld = await shares.preview(deviceID: projection.deviceID, sequence: projection.snapshotSequence,
+                                           assetID: video.id)
+        XCTAssertNil(withheld)
         XCTAssertEqual(fact.tagName, "Opening")
         XCTAssertEqual(fact.decision, .accepted)
         let preview = await shares.preview(deviceID: projection.deviceID, sequence: projection.snapshotSequence,
@@ -2380,8 +2394,12 @@ final class RemoteHTTPServerTests: XCTestCase {
         let old = await shares.preview(deviceID: projection.deviceID, sequence: projection.snapshotSequence,
                                        assetID: fact.assetID)
         XCTAssertNil(old)
-        let final = await shares.projection(deviceID: projection.deviceID)
-        XCTAssertEqual(final?.sharedTagFacts.first?.decision, .rejected)
+        let awaitedProjection = await shares.projection(deviceID: projection.deviceID)
+        let final = try XCTUnwrap(awaitedProjection)
+        let remaining = await shares.previewIDs(deviceID: projection.deviceID, sequence: final.snapshotSequence)
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(final.assets.count, 2)
+        XCTAssertEqual(final.sharedTagFacts.first?.decision, .rejected)
     }
     #endif
 

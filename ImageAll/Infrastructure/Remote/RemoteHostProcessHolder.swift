@@ -693,6 +693,10 @@ enum RemoteHostProcessHolder {
             return store
         }
 
+        func previewIDs(_ deviceID: UUID, _ sequence: Int64) async -> Set<UUID> {
+            (try? await pairedStore(deviceID).previewIDs(deviceID: deviceID, sequence: sequence)) ?? []
+        }
+
         func preview(_ deviceID: UUID, _ sequence: Int64, _ assetID: UUID) async -> Data? {
             try? await pairedStore(deviceID).preview(deviceID: deviceID, sequence: sequence, assetID: assetID)
         }

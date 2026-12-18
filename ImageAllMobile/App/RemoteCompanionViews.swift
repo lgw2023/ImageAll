@@ -4864,13 +4864,13 @@ struct PairedReviewProbeView: View {
                 let videoID = try local.simulatorAssetID(run: id, video: true)
                 try Data(videoID.uuidString.utf8).write(to: root.appendingPathComponent("video"), options: .atomic)
                 try Data(photoID.uuidString.utf8).write(to: root.appendingPathComponent("tile"), options: .atomic)
-                try await waitFor("界面选片", attempts: 600) { !local.sharedSelections.isEmpty }
-                try await local.checkSimulatorDecision(assetID: photoID, expected: .accepted)
+                try await waitFor("界面选片", attempts: 600) { local.sharedSelections.count == 2 }
+                try await local.checkSimulatorDecision(assetID: photoID, videoID: videoID, expected: .accepted)
                 try signal("selection")
                 try await waitFor("手机标签回传", attempts: 750) {
                     FileManager.default.fileExists(atPath: root.appendingPathComponent("corrected").path)
                 }
-                try await local.checkSimulatorDecision(assetID: photoID, expected: .rejected)
+                try await local.checkSimulatorDecision(assetID: photoID, videoID: videoID, expected: .rejected)
                 try signal("pulled")
             }
         } catch {

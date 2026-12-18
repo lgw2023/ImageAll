@@ -360,6 +360,8 @@ struct RemotePhoneLibraryView: View {
     @State private var applyingTag = false
     @StateObject private var archiveModel = PhoneArchiveImportModel()
     @State private var searchText = ""
+    @State private var previewsOnly = false
+    @State private var previewIDs = Set<UUID>()
     @State private var editedProjection: RemoteLocalLibrarySyncStore.Projection?
     @State private var syncEditError: String?
     @State private var collectionCreateAssetID: UUID?
@@ -397,7 +399,10 @@ struct RemotePhoneLibraryView: View {
     }
 
     private var visibleAssets: [RemoteLocalLibrarySyncStore.ProjectedAsset] {
-        let sorted = currentProjection.assets.sorted {
+        let candidates = previewsOnly ? currentProjection.assets.filter {
+            $0.lastVisibleSnapshotSequence == currentProjection.snapshotSequence && previewIDs.contains($0.id)
+        } : currentProjection.assets
+        let sorted = candidates.sorted {
             let left = $0.asset.createdAtMs ?? Int64.min
             let right = $1.asset.createdAtMs ?? Int64.min
             return left == right ? $0.id.uuidString < $1.id.uuidString : left > right
@@ -460,20 +465,33 @@ struct RemotePhoneLibraryView: View {
             if let message = archiveModel.message {
                 Text(message).font(.footnote).foregroundStyle(.orange)
             }
-            TextField("搜索媒体 ID、集合或标签", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-            if visibleAssets.isEmpty {
+            let filteredAssets = visibleAssets
+            HStack {
+                TextField("搜索媒体 ID、集合或标签", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                Text("显示 \(filteredAssets.count) 项")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("只看有预览", isOn: $previewsOnly)
+                    .task(id: "\(currentProjection.deviceID)|\(currentProjection.snapshotSequence)|\(previewsOnly)") {
+                        previewIDs = []
+                        guard previewsOnly else { return }
+                        let loaded = await actions.previewIDs(currentProjection.deviceID, currentProjection.snapshotSequence)
+                        if !Task.isCancelled { previewIDs = loaded }
+                    }
+            }
+            if filteredAssets.isEmpty {
                 ContentUnavailableView(
-                    searchText.isEmpty ? "分享目录暂无可见记录" : "没有匹配的项目",
+                    !searchText.isEmpty ? "没有匹配的项目" : (previewsOnly ? "本次目录暂无可查看的预览" : "分享目录暂无可见记录"),
                     systemImage: "photo.on.rectangle.angled"
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(visibleAssets) { projected in
+                List(filteredAssets) { projected in
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Image(systemName: projected.asset.mediaKind == .video ? "video" : "photo")
                         Text(projected.asset.id.uuidString)
+                            .accessibilityIdentifier("shared-phone.asset.\(projected.id.uuidString)")
                             .font(.system(.caption, design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)
