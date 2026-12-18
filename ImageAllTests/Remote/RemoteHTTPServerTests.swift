@@ -2067,7 +2067,8 @@ final class RemoteHTTPServerTests: XCTestCase {
                                        certificateFingerprintSHA256: identity?.certificateFingerprintSHA256 ?? "")
         let shares = try RemoteLocalLibrarySyncStore(hostID: run, storageURL: root.appendingPathComponent("shares.json"))
         let (server, _) = makeServer(port: port, catalog: catalog, review: review, pairingStore: pairing,
-                                     localLibrarySyncStore: shares, hostID: run, identity: identity)
+                                     localLibrarySyncStore: shares, hostID: run, identity: identity,
+                                     eventBroker: RemoteEventBroker(database: env.database))
         let phoneFixture = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures
             .requireEncodedData(uti: UTType.jpeg.identifier, width: 373, height: 259)
         try phoneFixture.write(to: root.appendingPathComponent(run.uuidString + ".jpg"), options: .atomic)
@@ -3450,7 +3451,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         mediaResources: any RemoteMediaResourceProviding = UnavailableRemoteMediaResourceProvider(),
         originalAssetOpener: (any LibraryOriginalAssetOpening)? = nil,
         hostID: UUID? = nil,
-        identity: RemoteHostIdentity? = nil
+        identity: RemoteHostIdentity? = nil,
+        eventBroker: RemoteEventBroker = RemoteEventBroker()
     ) -> (RemoteHTTPServer, RemotePairingStore) {
         let store = pairingStore ?? makePairingStore(listenPort: Int(port))
         let facade = RemoteCatalogFacade(
@@ -3481,7 +3483,7 @@ final class RemoteHTTPServerTests: XCTestCase {
             exportCleanupReceiptProvider: exportCleanupReceiptProvider,
             importTaskStatusProvider: importTaskStatusProvider,
             accessAccountStore: accessAccountStore ?? makeAccessAccountStore(),
-            eventBroker: RemoteEventBroker(),
+            eventBroker: eventBroker,
             mediaResources: mediaResources,
             originalAssetOpener: originalAssetOpener,
             webAssetStore: webAssetStore,

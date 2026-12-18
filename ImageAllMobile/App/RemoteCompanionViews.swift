@@ -1352,6 +1352,7 @@ private struct RemoteLibraryView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(model.isLibrarySelectionMode ? (selected ? "取消选择" : "选择") : "预览") \(asset.fileName ?? String(asset.id.uuidString.prefix(8)))")
                 .highPriorityGesture(
                     LongPressGesture(minimumDuration: 0.45)
                         .onEnded { _ in
@@ -2874,6 +2875,7 @@ private struct RemoteAssetPreviewView: View {
                                             .contentShape(Rectangle())
                                             .padding(.vertical, 9)
                                         }
+                                        .accessibilityLabel("\(tag.displayName)，\(inspectorTagTitle(tag.decision))")
                                         .disabled(!model.canSendCommands || model.isBusy)
 
                                         if index < detail.tags.count - 1 {
@@ -4735,15 +4737,18 @@ struct PairedReviewProbeView: View {
                       model.capabilities?.usesTLS == !pin.isEmpty, model.savedPairingFingerprint == pin,
                       let asset = model.assets.first(where: { $0.id.uuidString == defaults.string(forKey: "reviewCandidate") })
                 else { throw CancellationError() }
-                step = "读取手机确认结果"
-                await model.loadPreview(assetID: asset.id)
-                guard model.previewDetail?.tags.contains(where: { $0.displayName == "海边" && $0.decision == .accepted }) == true
-                else { throw CancellationError() }
+                try signal("restored")
+                try await waitFor("打开已确认照片") {
+                    model.previewDetail?.assetID == asset.id && model.previewData != nil
+                        && model.previewDetail?.tags.contains { $0.displayName == "海边" && $0.decision == .accepted } == true
+                }
+                let visibleImage = model.previewData
                 try signal("applied")
-                try await waitFor("Mac 纠错") { FileManager.default.fileExists(atPath: root.appendingPathComponent("rejected").path) }
-                await model.loadPreview(assetID: asset.id)
-                guard model.previewDetail?.tags.contains(where: { $0.displayName == "海边" && $0.decision == .rejected }) == true
-                else { throw CancellationError() }
+                try await waitFor("当前详情接收 Mac 标签变化") {
+                    model.previewDetail?.assetID == asset.id
+                        && model.previewDetail?.tags.contains { $0.displayName == "海边" && $0.decision == .rejected } == true
+                }
+                guard model.previewData == visibleImage else { throw CancellationError() }
                 try signal("received")
 
                 step = "手机目录与预览"

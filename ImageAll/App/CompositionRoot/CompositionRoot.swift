@@ -629,6 +629,7 @@ struct CompositionRoot {
         )
         PhoneArchiveImportProcessHolder.attach(database: runtime.database, resumeHostJobs: true)
         RemoteHostProcessHolder.attach(
+            database: runtime.database,
             catalog: service,
             review: personalizationReview,
             trainingWorkspace: trainingWorkspace,

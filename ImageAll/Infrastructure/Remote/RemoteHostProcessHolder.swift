@@ -312,6 +312,7 @@ enum RemoteHostProcessHolder {
     }
 
     private struct Attachment: Sendable {
+        let database: CatalogDatabase
         let catalog: any RemoteCatalogServing
         let review: any PersonalizationReviewPort
         let trainingWorkspace: any TrainingWorkspacePort
@@ -492,6 +493,7 @@ enum RemoteHostProcessHolder {
     /// Attach catalog + review ports and start the companion host when enabled. New installs
     /// default to enabled; the Settings switch can stop/start this same process immediately.
     static func attach(
+        database: CatalogDatabase,
         catalog: any RemoteCatalogServing,
         review: any PersonalizationReviewPort,
         trainingWorkspace: any TrainingWorkspacePort,
@@ -507,6 +509,7 @@ enum RemoteHostProcessHolder {
         hostAppVersion: String
     ) {
         let attachment = Attachment(
+            database: database,
             catalog: catalog,
             review: review,
             trainingWorkspace: trainingWorkspace,
@@ -972,7 +975,7 @@ enum RemoteHostProcessHolder {
             }
         }
         let accessAccountStore = makeAccessAccountStore()
-        let eventBroker = RemoteEventBroker()
+        let eventBroker = RemoteEventBroker(database: attachment.database)
         let facade = RemoteCatalogFacade(
             catalog: attachment.catalog,
             review: attachment.review,

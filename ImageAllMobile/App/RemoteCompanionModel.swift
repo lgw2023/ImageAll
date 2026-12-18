@@ -351,6 +351,7 @@ final class RemoteCompanionModel: ObservableObject {
     private let credentialVault: RemoteSessionCredentialVault
     private var storedRefreshToken: String?
     private var previewRequestID: UUID?
+    private var detailRefreshID: UUID?
     private var activePreviewAssetID: UUID?
     private var activePreviewMediaKind: RemoteAssetMediaKind?
     private var previewImageCacheByAssetID: [UUID: RemotePreviewImageCacheEntry] = [:]
@@ -2867,6 +2868,27 @@ final class RemoteCompanionModel: ObservableObject {
         await reloadReviewQueue(reset: true)
         guard recoveryMachine.isCurrent(generation) else { return }
         await reloadReviewOverview()
+        guard recoveryMachine.isCurrent(generation) else { return }
+        await refreshVisibleDetail()
+    }
+
+    /// Re-read metadata without replacing the current photo or interrupting playback.
+    private func refreshVisibleDetail() async {
+        guard let client, let assetID = activePreviewAssetID,
+              let original = previewDetail, original.assetID == assetID,
+              let request = previewRequestID else { return }
+        let refresh = UUID()
+        detailRefreshID = refresh
+        do {
+            let detail = try await client.fetchAssetDetail(assetID: assetID)
+            guard detailRefreshID == refresh, previewRequestID == request,
+                  activePreviewAssetID == assetID, detail.assetID == assetID,
+                  detail.contentRevision == original.contentRevision else { return }
+            previewDetail = detail
+        } catch {
+            guard detailRefreshID == refresh, previewRequestID == request else { return }
+            statusMessage = "当前详情未能刷新，请重新打开核对标签。"
+        }
     }
 
     private func isUnauthorized(_ error: Error) -> Bool {
@@ -3019,6 +3041,7 @@ final class RemoteCompanionModel: ObservableObject {
                 await loadPreview(assetID: previewAssetID)
             }
         case .tagsChanged:
+            await refreshVisibleDetail()
             await reloadTagLibrary()
             await reloadAssets(reset: true, preservingLoadedWindow: true)
             await reloadReviewQueue(reset: true)
