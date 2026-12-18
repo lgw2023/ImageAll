@@ -1,6 +1,8 @@
 import SwiftUI
 
+#if !IMAGEALL_DEMO
 @main
+#endif
 struct ImageAllApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var settingsSection: AppModelSettingsSection = .general

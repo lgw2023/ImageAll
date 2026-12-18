@@ -2,7 +2,9 @@ import SwiftUI
 import ImageAllRemoteClient
 import ImageAllRemoteProtocol
 
+#if !IMAGEALL_DEMO
 @main
+#endif
 struct ImageAllMobileApp: App {
     var body: some Scene {
         WindowGroup {
