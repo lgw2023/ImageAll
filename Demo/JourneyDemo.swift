@@ -321,6 +321,11 @@ struct JourneyDemoApp: App {
         .defaultLaunchBehavior(.presented)
         .commands { CommandGroup(replacing: .newItem) {} }
         #endif
+        #if os(macOS)
+        Settings {
+            SemanticModelSettings().frame(width: 630, height: 540)
+        }
+        #endif
     }
 }
 
@@ -328,12 +333,87 @@ private struct JourneyLibrary: View {
     @StateObject private var model = JourneyModel()
     @State private var search = ""
     @State private var scope = "全部"
+    #if os(macOS)
+    @State private var question = ""
+    @State private var interpreting = false
+    @State private var interpretationError = ""
+    @State private var plan: SemanticFilters?
+    @State private var result: SemanticResult?
+    private struct SemanticResult: Decodable {
+        let confirmed, pending: [String]
+        let missing: Int
+    }
+
+    private var semanticBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                TextField("用一句话找旅行素材", text: $question)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(interpreting)
+                    .onChange(of: question) { clearSemantic() }
+                Button(interpreting ? "解析中…" : "发送并语义查找") {
+                    clearSemantic()
+                    interpreting = true
+                    Task {
+                        defer { interpreting = false }
+                        do {
+                            let provider = try SemanticProviderStore.active()
+                            let parsed = try await SemanticSearch.interpret(question, provider: provider)
+                            scope = "全部"
+                            search = ""
+                            plan = parsed
+                        } catch { interpretationError = error.localizedDescription }
+                    }
+                }.disabled(interpreting || question.isEmpty || !model.connected || !model.online)
+                SettingsLink { Label("语言模型", systemImage: "gearshape") }
+                if plan != nil { Button("清除条件") { clearSemantic() } }
+            }
+            Text("仅将输入文字、日期和固定字段说明发送给所选模型，可能计费。匹配在本机旅行来源内完成。")
+                .font(.caption).foregroundStyle(.secondary)
+            if let plan {
+                Text(plan.summary).font(.callout.bold())
+                if let result {
+                    Text("确定匹配 \(result.confirmed.count) 项 · 模型待核实 \(result.pending.count) 项 · 信息不足 \(result.missing) 项")
+                }
+            }
+            if !interpretationError.isEmpty { Text(interpretationError).foregroundStyle(.orange) }
+        }
+        .task(id: refreshID) {
+            guard let plan, model.online else { return }
+            do {
+                let bytes = try await model.send("discover", plan)
+                let response = try JSONDecoder().decode(SemanticResult.self, from: bytes)
+                guard !Task.isCancelled else { return }
+                result = response
+                interpretationError = ""
+            } catch {
+                if !Task.isCancelled { interpretationError = "本地查找失败，请检查连接与条件。" }
+            }
+        }
+    }
+
+    private var refreshID: String {
+        let revisions = model.state?.items.map { $0.id + String($0.version) }.joined(separator: ",") ?? ""
+        return [plan?.summary ?? "", revisions, String(model.state?.ready ?? false), String(model.online), String(model.connected)].joined(separator: "|")
+    }
+
+    private func clearSemantic() {
+        plan = nil
+        result = nil
+        interpretationError = ""
+    }
+    #endif
     @State private var picked = Set<String>()
     @State private var allowPreview = true
     @State private var allowOriginal = false
     @State private var copied = false
     private var rows: [JourneyPhoto] {
         (model.state?.items ?? []).filter { row in
+            #if os(macOS)
+            if plan != nil, result?.confirmed.contains(row.id) != true && result?.pending.contains(row.id) != true {
+                return false
+            }
+            #endif
             let matches = search.split(separator: " ").allSatisfy { row.summary.localizedCaseInsensitiveContains($0) }
             guard matches else { return false }
             switch scope {
@@ -353,6 +433,7 @@ private struct JourneyLibrary: View {
                     header
                     #if os(macOS)
                     if let state = model.state { permissions(state) }
+                    semanticBar
                     #endif
                     Picker("显示", selection: $scope) {
                         ForEach(["全部", "待确认", "收藏", "视频", "iPhone"], id: \.self) { Text($0) }
@@ -361,7 +442,14 @@ private struct JourneyLibrary: View {
                         .textFieldStyle(.roundedBorder)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 292), spacing: 18)], spacing: 20) {
                         ForEach(rows) { row in
-                            JourneyCard(model: model, row: row)
+                            VStack(alignment: .leading) {
+                                #if os(macOS)
+                                if result?.pending.contains(row.id) == true {
+                                    Text("仅模型线索 · 待核实").foregroundStyle(.orange)
+                                }
+                                #endif
+                                JourneyCard(model: model, row: row)
+                            }
                         }
                     }
                     if rows.isEmpty { Text("没有符合条件的素材").foregroundStyle(.secondary) }

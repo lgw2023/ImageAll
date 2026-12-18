@@ -3,6 +3,7 @@ import argparse
 import base64
 import json
 import os
+import subprocess
 from pathlib import Path
 import urllib.request
 import urllib.error
@@ -19,6 +20,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["query", "preview", "original", "selection"])
     parser.add_argument("--ref", action="append")
+    parser.add_argument("--ask", help="仅向 DeepSeek 发送本次需求文字、日期及字段说明，可能计费")
+    parser.add_argument("--month", type=int)
+    parser.add_argument("--scene", choices=["scene.water", "scene.outdoor"])
+    for name in ("latitude", "longitude", "radiusKm"):
+        parser.add_argument("--"+name, type=float)
     parser.add_argument("--year", type=int, help="默认本地当前拍摄年份")
     for key in ("country", "place", "tag", "format"):
         parser.add_argument("--"+key)
@@ -27,11 +33,24 @@ def main():
     parser.add_argument("--maxSeconds", type=float)
     args = vars(parser.parse_args())
     action, refs = args.pop("action"), args.pop("ref")
+    question = args.pop("ask")
+    if question is not None and (action != "query" or refs or any(v is not None for v in args.values())):
+        parser.error("--ask 仅用于独立自然语言查询")
     grant = os.environ.get("IMAGEALL_GRANT", "")
     if ":" not in grant:
         parser.error("请先在 Mac 复制本次授权并设置 IMAGEALL_GRANT")
     port, token = grant.split(":", 1)
     try:
+        if question is not None:
+            call(int(port), token, "access", {})
+            tool = Path(__file__).resolve().parents[2] / ".build/demo/interpret"
+            if not tool.is_file():
+                parser.error("请先运行 scripts/demo/build.sh mac")
+            env = {k: v for k, v in os.environ.items() if k in ("ACS_DeepSeek", "acs_deepseek", "HOME", "TMPDIR", "LANG", "TZ")}
+            proc = subprocess.run([str(tool)], input=question, text=True, capture_output=True, env=env)
+            if proc.returncode:
+                parser.error(proc.stderr.strip() or "无法解析取材条件")
+            args = json.loads(proc.stdout)
         if action in ("query", "selection"):
             result = call(int(port), token, action, {k: v for k, v in args.items() if v is not None})
             print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -83,7 +83,10 @@ def generate(root: Path):
         else:
             target.hardlink_to(frame)
         image.resize((400, 225)).save(root / "previews" / (key+".jpg"), quality=85)
-        items.append(dict(id=key, place=place, country=country, captured=captured,
+        # Synthetic capture coordinates, never returned to clients.
+        point = {"普吉岛": [7.88, 98.39], "甲米": [8.07, 98.91],
+                 "清迈": [18.79, 98.98], "巴厘岛": [-8.41, 115.19]}.get(place)
+        items.append(dict(id=key, point=point, place=place, country=country, captured=captured,
                           imported=datetime.now().astimezone().isoformat(), format=ext,
                           seconds=3 if video else 0, width=960, height=540,
                           decision=decision, tags=[], album="", favorite=False, version=0,

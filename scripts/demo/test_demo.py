@@ -64,6 +64,28 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(len(result["matches"]), 2)
         self.assertRaises(PermissionError, self.call, "mac", "approve", dict(refs=[ref], preview=True, original=True))
 
+    def test_semantic_filters_stay_local_and_keep_suggestions_separate(self):
+        self.call("mac", "grant", {})
+        self.library.features["beach"]["scenes"] = ["scene.water"]
+        self.library.features["lake"]["scenes"] = ["scene.water"]
+        self.call("phone", "edit", self.edit("beach", "yes"))
+        self.call("phone", "edit", self.edit("lake", "lake"))
+        geo = dict(latitude=7.88, longitude=98.39, radiusKm=5, month=2, tag="海边")
+        result = self.call("agent", "query", geo)
+        self.assertEqual(len(result["matches"]), 2)
+        self.assertTrue(all("point" not in m and "latitude" not in m for m in result["matches"]))
+        self.assertNotIn("point", self.call("mac", "state", {})["items"][0])
+        self.assertRaises(ValueError, self.call, "agent", "query", dict(radiusKm=5))
+        self.assertRaises(PermissionError, self.call, "agent", "discover", geo)
+        self.assertRaises(PermissionError, self.call, "phone", "discover", geo)
+        local = self.call("mac", "discover", dict(scene="scene.water", month=2, country="泰国"))
+        self.assertIn("lake", local["pending"])
+        self.assertNotIn("lake", local["confirmed"])
+        self.assertEqual(self.call("mac", "discover", dict(geo, kind="video"))["confirmed"], ["sail"])
+        self.assertEqual(set(self.call("mac", "state", {})["refs"].values()), {"beach", "sail"})
+        local = self.call("mac", "discover", dict(tag="海边", scene="scene.water"))
+        self.assertNotIn("lake", local["pending"] + local["confirmed"])
+
     def test_replay_stale_conflict_and_permissions(self):
         self.call("mac", "folder", {})
         self.assertTrue(self.call("mac", "preview", dict(id="pier"))["data"])

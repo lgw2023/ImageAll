@@ -406,6 +406,7 @@ enum AppModelSettingsSection: Hashable {
     case general
     case devicesAndImport
     case openMontage
+    case languageModel
 }
 
 struct AppModelSettingsView: View {
@@ -546,6 +547,10 @@ struct AppModelSettingsView: View {
             DevicePhotoImportSettingsView()
                 .tabItem { Label("设备与导入", systemImage: "iphone") }
                 .tag(AppModelSettingsSection.devicesAndImport)
+
+            SemanticModelSettings()
+                .tabItem { Label("语言模型", systemImage: "text.bubble") }
+                .tag(AppModelSettingsSection.languageModel)
 
             OpenMontageIntegrationSettingsView()
                 .tabItem { Label("OpenMontage", systemImage: "film.stack") }

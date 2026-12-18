@@ -43,21 +43,38 @@ def evaluate(scores, truth):
                 correct=sum(truth[key] for key in ordered[:20]))
 
 
+def distance_km(lat, lon, point):
+    a, b = map(math.radians, (lat, point[0]))
+    delta = math.radians(lon - point[1])
+    h = math.sin((a-b)/2)**2 + math.cos(a)*math.cos(b)*math.sin(delta/2)**2
+    return 12742 * math.asin(math.sqrt(min(1, h)))
+
+
 def search(rows, filters, token, now):
-    fields = {"year", "country", "place", "tag", "kind", "format", "minSeconds", "maxSeconds"}
-    if filters.keys() - fields:
+    coordinates = {"latitude", "longitude", "radiusKm"}
+    fields = {"year", "month", "country", "place", "tag", "scene", "kind", "format", "minSeconds", "maxSeconds"}
+    if filters.keys() - fields - coordinates:
         raise ValueError("不支持的条件")
     for k, v in filters.items():
-        if k in {"minSeconds", "maxSeconds"}:
-            if type(v) not in (float, int) or not math.isfinite(v) or v < 0:
+        if k in coordinates or k in {"minSeconds", "maxSeconds"}:
+            if type(v) not in (float, int) or not math.isfinite(v):
                 raise ValueError
-        elif k != "year" and (not isinstance(v, str) or not v.strip() or len(v) > 80):
+        elif k not in {"year", "month"} and (not isinstance(v, str) or not v.strip() or len(v) > 80):
             raise ValueError
-    year = filters.get("year", now.year)
-    if type(year) is not int or not 1 <= year < 9999:
-        raise ValueError("年份无效")
-    start = datetime(year, 1, 1).astimezone()
-    end = datetime(year+1, 1, 1).astimezone()
+    if coordinates.intersection(filters):
+        if not coordinates.issubset(filters) or not (-90 <= filters["latitude"] <= 90 and
+                -180 <= filters["longitude"] <= 180 and 0 < filters["radiusKm"] <= 20_050):
+            raise ValueError("坐标与半径必须完整")
+    if filters.get("scene") not in (None, "scene.water", "scene.outdoor"):
+        raise ValueError("场景无效")
+    if not 0 <= filters.get("minSeconds", 0) <= filters.get("maxSeconds", math.inf):
+        raise ValueError("时长无效")
+    year, month = filters.get("year", now.year), filters.get("month", 1)
+    if type(year) is not int or not 1 <= year < 9999 or type(month) is not int or not 1 <= month <= 12:
+        raise ValueError("日期无效")
+    start = datetime(year, month, 1).astimezone()
+    end = (datetime(year, month+1, 1) if "month" in filters and month < 12
+           else datetime(year+1, 1, 1)).astimezone()
     hits, pending, missing = [], [], []
     for row in rows:
         if row["source"] != "旅行":
@@ -65,12 +82,19 @@ def search(rows, filters, token, now):
         kind = "video" if row["seconds"] else "photo"
         if filters.get("kind", kind) != kind or filters.get("format", row["format"]) != row["format"]:
             continue
+        if kind != "video" and ("minSeconds" in filters or "maxSeconds" in filters):
+            continue
         if not filters.get("minSeconds", 0) <= row["seconds"] <= filters.get("maxSeconds", math.inf):
             continue
         tag = filters.get("tag")
         state = row["decision"]
         predicted = tag == "海边" and not state and row["suggested"]
         if tag and tag not in row["labels"] and not predicted:
+            continue
+        scene = filters.get("scene")
+        scene_label = {"scene.water": "水域", "scene.outdoor": "户外"}.get(scene)
+        inferred = bool(scene and scene_label not in row["labels"])
+        if inferred and scene not in row["scenes"]:
             continue
         date = datetime.fromisoformat(row["captured"]) if row["captured"] else None
         if date and not start <= date < end:
@@ -80,16 +104,27 @@ def search(rows, filters, token, now):
         unknown = [k for k in ("country", "place") if filters.get(k) and not row[k]]
         if not date:
             unknown.append("captured")
+        if "radiusKm" in filters:
+            point = row.get("point")
+            if point is None:
+                unknown.append("coordinates")
+            elif distance_km(filters["latitude"], filters["longitude"], point) > filters["radiusKm"]:
+                continue
         if unknown:
             missing.append(unknown)
             continue
-        ref = hashlib.blake2s(row["id"].encode(), key=token.encode()[:32], digest_size=12).hexdigest()
+        ref = (row["id"] if token is None else
+               hashlib.blake2s(row["id"].encode(), key=token.encode()[:32], digest_size=12).hexdigest())
         item = {k: row[k] for k in ("captured", "country", "place", "format", "width", "height", "seconds")}
         item.update(ref=ref, kind=kind, confirmedTags=row["labels"], available=True,
-                    suggestedTags=["海边"] if row["suggested"] else [],
+                    suggestedTags=(["海边"] if row["suggested"] else []) + ([scene_label] if inferred else []),
                     evidence=["拍摄时间", "已确认地点" if row["place"] else "地点未知",
                               "个人模型推测" if predicted else "人工标签" if tag else "媒体信息"])
-        (pending if predicted else hits).append(item)
+        if scene:
+            item["evidence"].append(("通用模型推测 · " if inferred else "人工标签 · ") + scene_label)
+        if "radiusKm" in filters:
+            item["evidence"].append("坐标在指定半径内")
+        (pending if predicted or inferred else hits).append(item)
 
     hits.sort(key=lambda x: x["captured"])
     trips = []
@@ -153,6 +188,8 @@ class Catalog:
             if not self.token:
                 raise PermissionError
             rows, _ = self.rows(state)
+            if action == "access":
+                return {"allowed": True}
             if action == "query":
                 result = search(rows, body, self.token, datetime.now())
                 if self.filters != body:
@@ -221,6 +258,11 @@ class Catalog:
             self.save(state)
             return {}
         if role == "mac":
+            if action == "discover" and body:
+                rows, _ = self.rows(state)
+                result = search(rows, body, None, datetime.now())
+                return dict(confirmed=[m["ref"] for m in result["matches"]],
+                            pending=[m["ref"] for m in result["pending"]], missing=len(result["missing"]))
             if action == "folder" and "pier" not in index:
                 # Only the fixed, generated source can be connected in a synthetic session.
                 path = self.root / "day-trip" / "pier.jpg"
@@ -260,7 +302,7 @@ class Catalog:
         rows, scores = self.rows(state)
         if role == "phone":
             rows = [row for row in rows if row["source"] != "私密"]
-        response = dict(items=rows, ready=bool(self.features), requested=state.get("requested", False))
+        response = dict(items=[{k: v for k, v in row.items() if k != "point"} for row in rows], ready=bool(self.features), requested=state.get("requested", False))
         if role == "mac":
             before = ranking(self.features, state["baseline"]) if self.features else {}
             response.update(before=evaluate(before, state["truth"]), after=evaluate(scores, state["truth"]),

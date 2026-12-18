@@ -25,7 +25,10 @@ build_demo() {
     tail -3 "$log"
 }
 case "${1:-both}" in
-    both|mac) build_demo ImageAll 'platform=macOS,arch=arm64' com.gwlee.ImageAll.Journey ;;
+    both|mac)
+        xcrun swiftc -swift-version 6 ImageAll/Application/Story/OpenMontageConfiguration.swift \
+            ImageAll/Application/SemanticSearch.swift scripts/demo/interpret.swift -o .build/demo/interpret
+        build_demo ImageAll 'platform=macOS,arch=arm64' com.gwlee.ImageAll.Journey ;;
 esac
 case "${1:-both}" in
     device) build_demo ImageAllMobile 'generic/platform=iOS' com.gwlee.ImageAllMobile.Journey ;;
