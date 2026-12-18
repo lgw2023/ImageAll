@@ -24,7 +24,9 @@ struct DiscoveryContext {
 final class DiscoverySession: ObservableObject, Identifiable {
     let catalog: LibraryDiscovery
     let media: any TimeStoryMediaLoading
-    private let provider: () throws -> SemanticProvider
+    let models: SemanticProviderStore
+    @Published private(set) var target: SemanticProvider.Target?
+    @Published private(set) var modelIssue: String?
     @Published private(set) var source: UUID?
     @Published private(set) var result = DiscoveryResult()
     @Published private(set) var filters: SemanticFilters?
@@ -57,12 +59,22 @@ final class DiscoverySession: ObservableObject, Identifiable {
                  canCreateDirectories: false
              ).chooseParentDirectory()
          },
-         provider: @escaping () throws -> SemanticProvider = SemanticProviderStore.active) {
+         models: SemanticProviderStore = .standard) {
         self.catalog = catalog
         self.media = media
         self.exporter = exporter
         self.pickDirectory = pickDirectory
-        self.provider = provider
+        self.models = models
+    }
+
+    func refreshModel() {
+        do {
+            target = try models.selected().target
+            modelIssue = nil
+        } catch {
+            target = nil
+            modelIssue = error.localizedDescription
+        }
     }
 
     func cancelExport() {
@@ -140,7 +152,21 @@ final class DiscoverySession: ObservableObject, Identifiable {
         message = "已撤销 Agent 访问。"
     }
 
-    func search(_ plan: SemanticFilters? = nil, question: String = "", fromAgent: Bool = false) async throws {
+    func search(question: String) async throws {
+        guard let target else { throw configurationError("请先核对语言模型。") }
+        let provider: SemanticProvider
+        do { provider = try models.checked(target) }
+        catch { refreshModel(); throw error }
+        try await performSearch(fromAgent: false) {
+            try await SemanticSearch.interpret(question, provider: provider)
+        }
+    }
+
+    func search(_ plan: SemanticFilters, fromAgent: Bool = false) async throws {
+        try await performSearch(fromAgent: fromAgent) { plan }
+    }
+
+    private func performSearch(fromAgent: Bool, resolve: () async throws -> SemanticFilters) async throws {
         guard let source, !busy else { throw CatalogQueryError.notFound }
         generation = UUID()
         let request = generation
@@ -152,9 +178,7 @@ final class DiscoverySession: ObservableObject, Identifiable {
         exportedFolder = nil
         refs = [:]
         defer { if generation == request { busy = false } }
-        let conditions: SemanticFilters
-        if let plan { conditions = plan }
-        else { conditions = try await SemanticSearch.interpret(question, provider: provider()) }
+        let conditions = try await resolve()
         guard generation == request else { throw CancellationError() }
         let found = try await Task.detached(priority: .userInitiated) { [catalog] in
             try catalog.search(conditions, source: source)

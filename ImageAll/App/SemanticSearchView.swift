@@ -1,6 +1,10 @@
 import SwiftUI
 
 struct SemanticModelSettings: View {
+    var store: SemanticProviderStore = .standard
+    @State private var target: SemanticProvider.Target?
+    @State private var savedDraft = SemanticProvider()
+    @State private var savedStory = false
     @State private var draft = SemanticProvider()
     @State private var useStory = false
     @State private var savedAddress: String?
@@ -8,6 +12,10 @@ struct SemanticModelSettings: View {
     @State private var example = "帮我剪辑一个今年在泰国海边的小短片"
     @State private var busy = false
     @State private var readable = false
+
+    private var needsSave: Bool {
+        savedStory != useStory || (!useStory && draft != savedDraft)
+    }
 
     var body: some View {
         Form {
@@ -36,46 +44,66 @@ struct SemanticModelSettings: View {
                     Button("重新读取") { load() }
                     Button("移除独立配置并停用", role: .destructive) {
                         do {
-                            try SemanticProviderStore.clear()
-                            draft = SemanticProvider()
-                            savedAddress = nil
-                            useStory = false
+                            try store.clear()
+                            load()
                             message = "已停用语义查找。时光故事配置保持不变。"
                         } catch { message = error.localizedDescription }
                     }.disabled(!readable)
                 }
             }.disabled(busy)
             Section("试解析已保存的模型") {
+                if needsSave {
+                    Text("配置有改动。请先保存，或重新读取已保存的配置。")
+                } else if let target {
+                    Text("接收方 · " + target.label).textSelection(.enabled)
+                }
                 TextField("取材需求", text: $example).disabled(busy)
                 Text("仅发送文字、当前日期和固定字段说明。明确的起止日只发送起始年月。文字中写出的地点或坐标也会发送。不会附加图库、标签列表或照片。调用可能计费。")
                     .font(.caption).foregroundStyle(.secondary)
-                Button(busy ? "解析中…" : "发送并试解析") {
-                    busy = true
-                    message = ""
-                    Task {
-                        defer { busy = false }
-                        do {
-                            let plan = try await SemanticSearch.interpret(example, provider: SemanticProviderStore.active())
-                            message = plan.summary
-                        } catch { message = error.localizedDescription }
-                    }
-                }.disabled(busy || example.isEmpty)
+                HStack {
+                    Button(busy ? "解析中…" : "发送并试解析") { tryExample() }
+                        .disabled(busy || example.isEmpty || needsSave || target == nil)
+                    Text(message).textSelection(.enabled)
+                }
             }
-            if !message.isEmpty { Text(message).textSelection(.enabled) }
         }
         .formStyle(.grouped)
         .onAppear { load() }
+        .onChange(of: needsSave) { if needsSave { message = "" } }
+    }
+
+    private func tryExample() {
+        guard !needsSave, let target, !busy else { return }
+        do {
+            let provider = try store.checked(target)
+            busy = true
+            message = ""
+            Task {
+                defer { busy = false }
+                do {
+                    let plan = try await SemanticSearch.interpret(example, provider: provider)
+                    message = plan.summary
+                } catch { message = error.localizedDescription }
+            }
+        } catch {
+            load()
+            message = error.localizedDescription
+        }
     }
 
     private func load() {
         readable = false
+        target = nil
         do {
-            let provider = try SemanticProviderStore.saved()
+            let provider = try store.saved()
             draft = provider ?? SemanticProvider()
             savedAddress = provider.flatMap { $0.key.isEmpty ? nil : $0.baseURL }
             draft.key = ""
-            useStory = SemanticProviderStore.usesStory
+            savedDraft = draft
+            useStory = store.usesStory()
+            savedStory = useStory
             readable = true
+            target = useStory ? try store.story().target : try provider?.target
             message = useStory ? "已选择时光故事的连接。" : provider == nil ? "尚未配置语言模型。" : "已读取配置。"
         } catch { message = error.localizedDescription }
     }
@@ -83,17 +111,17 @@ struct SemanticModelSettings: View {
     private func save() {
         do {
             if useStory {
-                try SemanticProviderStore.selectStory()
+                try store.selectStory()
             } else {
                 var provider = draft
-                if provider.key.isEmpty, let existing = try SemanticProviderStore.saved(),
+                if provider.key.isEmpty, let existing = try store.saved(),
                    existing.baseURL == provider.baseURL {
                     provider.key = existing.key
                 }
-                try SemanticProviderStore.save(provider)
+                try store.save(provider)
             }
             load()
-            if readable { message = "已保存，未发送请求。" }
+            if target != nil { message = "已保存，未发送请求。" }
         } catch { message = error.localizedDescription }
     }
 }

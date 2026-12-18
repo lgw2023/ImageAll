@@ -8,6 +8,7 @@ struct LibraryDiscoveryView: View {
     @State private var viewing: DiscoveryMatch?
     @State private var confirmDelivery = false
     @State private var manual = false
+    @State private var configuringModel = false
     @State private var useDays = false
     @State private var firstDay = Date()
     @State private var lastDay: Date?
@@ -83,10 +84,21 @@ struct LibraryDiscoveryView: View {
                             } else { try await session.search(question: question) }
                         } catch { session.message = error.localizedDescription }
                     }
-                }.disabled(session.source == nil || session.busy)
+                }.disabled(session.source == nil || session.busy || (!manual && session.target == nil))
+            }
+            if !manual {
+                HStack {
+                    Button("语言模型…") { configuringModel = true }.disabled(session.busy)
+                    if let target = session.target {
+                        Text("接收方 · " + target.label).lineLimit(1).help(target.label)
+                    } else {
+                        Text(session.modelIssue ?? "正在读取模型配置…").foregroundStyle(.secondary)
+                    }
+                }.font(.callout)
+                .onAppear { session.refreshModel() }
             }
             Text(manual ? "按 Mac 当地拍摄日期查找，默认今年。指定日期包含首尾两天。按坐标估算的国家或附近城市（20 公里内）需确认。"
-                 : "向「设置 → 语言模型」所选服务发送文字、当前日期和字段说明，可能计费。明确的起止日只发送起始年月。默认查今年。")
+                 : "向上方服务发送文字、当前日期和字段说明，可能计费。明确的起止日只发送起始年月。默认查今年。")
                 .font(.caption).foregroundStyle(.secondary)
             if session.busy && session.exportProgress == nil { ProgressView().controlSize(.small) }
             if let plan = session.filters {
@@ -174,6 +186,15 @@ struct LibraryDiscoveryView: View {
             if let id = session.source, !sources.contains(where: { $0.id == id }) { session.choose(nil) }
         }
         .onChange(of: session.source) { tagScope = nil }
+        .sheet(isPresented: $configuringModel, onDismiss: { session.refreshModel() }) {
+            VStack {
+                SemanticModelSettings(store: session.models)
+                HStack {
+                    Spacer()
+                    Button("返回取材") { configuringModel = false }.keyboardShortcut(.cancelAction)
+                }.padding([.horizontal, .bottom])
+            }.frame(width: 680, height: 620)
+        }
         .sheet(item: $tagScope) { scope in
             DiscoveryTagPicker(catalog: session.catalog, source: scope.id, period: scope.period) { row in
                 if session.source == scope.id {

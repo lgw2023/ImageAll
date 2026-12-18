@@ -9,6 +9,17 @@ import XCTest
 @testable import ImageAll
 
 final class LibraryDiscoveryTests: XCTestCase {
+    // Keep the real settings form and serialization, with no access to user defaults or credentials.
+    static func isolatedModels(story: SemanticProvider? = nil) -> SemanticProviderStore {
+        var data: Data?
+        var usesStory = false
+        return SemanticProviderStore(read: { data }, write: { data = $0 },
+            usesStory: { usesStory }, switchStory: { usesStory = $0 }, story: {
+                guard let story else { throw CancellationError() }
+                return story
+            })
+    }
+
     // Direct XCTest loads the application code without launching its Photos host.
     static func productGeography() throws -> DiscoveryGeography {
         let app = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
@@ -420,9 +431,24 @@ extension LibraryDiscoveryTests {
         let provider = SemanticProvider(baseURL: "http://127.0.0.1:\(port)/v1", model: "local-test")
         let images = DerivedImageTestSupport.makeLibraryAssetImageLoader(
             database: env.database, fileImages: env.makeService().0, maximumConcurrentLoads: 2)
-        let session = DiscoverySession(catalog: .init(database: env.database), media: images, provider: { provider })
+        let models = Self.isolatedModels(story: provider)
+        let session = DiscoverySession(catalog: .init(database: env.database), media: images, models: models)
         session.choose(env.sourceID)
+        try models.save(SemanticProvider(baseURL: provider.baseURL, model: "other-model", key: "test-only"))
+        session.refreshModel()
+        XCTAssertEqual(session.target?.label, "http://127.0.0.1:\(port) · other-model")
+        try models.selectStory()
+        do {
+            try await session.search(question: "不应发送给更改后的模型")
+            XCTFail("Should require a new send after changing the destination")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("未发送"))
+        }
+        XCTAssertEqual(session.target, try provider.target)
+        XCTAssertEqual(try models.saved()?.model, "other-model")
         try await session.search(question: "帮我剪辑一个2026年在泰国海边的小短片")
+        try models.clear()
+        XCTAssertThrowsError(try models.selected())
         let result = session.result
         XCTAssertEqual(result.matches.map(\.id), [env.assetID])
         XCTAssertEqual(result.pendingCount, 0)
@@ -523,15 +549,13 @@ extension LibraryDiscoveryTests {
             folderAuthorization: authorization, photosLibrary: CloudVideoPhotosFake(url: movie))
         var presented: DiscoverySession?
         let geo = try Self.productGeography()
+        let models = Self.isolatedModels()
         let context = DiscoveryContext(catalog: .init(database: fixture.database, geography: { geo })) { catalog in
             let session = DiscoverySession(catalog: catalog, media: storyMedia,
                 exporter: DiscoveryFolderExporter(isolation: isolation), pickDirectory: { count in
                     XCTAssertEqual(count, 2)
                     return exportParent
-                }) {
-                guard let localPort else { throw CancellationError() }
-                return SemanticProvider(baseURL: "http://127.0.0.1:\(localPort)/v1", model: "qwen2.5:1.5b")
-            }
+                }, models: models)
             presented = session
             return session
         }
@@ -565,7 +589,60 @@ extension LibraryDiscoveryTests {
         let session = try XCTUnwrap(presented)
         XCTAssertEqual(session.source, fixture.sourceID)
         XCTAssertNil(session.grant)
-        if localPort != nil {
+        XCTAssertNil(session.target)
+        if let localPort {
+            try await ui.press("语言模型…", in: sheet)
+            let settings = try XCTUnwrap(sheet.attachedSheet)
+            try await ui.press("本机示例", in: settings)
+            func editable(_ view: NSView) -> [NSTextField] {
+                if let field = view as? NSTextField, field.isEditable { return [field] }
+                return view.subviews.flatMap { editable($0) }
+            }
+            let fields = editable(try XCTUnwrap(settings.contentView))
+            let address = try XCTUnwrap(fields.first { $0.stringValue == "http://127.0.0.1:11434/v1" })
+            let name = try XCTUnwrap(fields.first { $0.stringValue.isEmpty && !($0 is NSSecureTextField) })
+            func replace(_ field: NSTextField, _ text: String) throws {
+                XCTAssertTrue(settings.makeFirstResponder(field))
+                let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+                editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            }
+            let addressText = "http://127.0.0.1:\(localPort)/v1"
+            try replace(address, addressText)
+            try await ui.settle(150)
+            try replace(name, "qwen2.5:1.5b")
+            try await ui.settle(150)
+            try ui.capture("model-draft", settings)
+            func trialEnabled() throws -> Bool {
+                let trial = try XCTUnwrap(ui.nodes(settings).first {
+                    $0.accessibilityLabel?() == "发送并试解析" || $0.accessibilityTitle?() == "发送并试解析"
+                })
+                return try XCTUnwrap(trial.isAccessibilityEnabled?())
+            }
+            XCTAssertFalse(try trialEnabled())
+            try await ui.press("保存配置", in: settings)
+            try ui.capture("model-saved", settings)
+            // A saved provider exists. An unsaved draft must still disable the trial.
+            try await ui.press("DeepSeek V4.1 Flash", in: settings)
+            XCTAssertFalse(try trialEnabled())
+            try await ui.press("重新读取", in: settings)
+            let selected = try models.selected()
+            XCTAssertEqual(selected.baseURL, addressText)
+            XCTAssertEqual(selected.model, "qwen2.5:1.5b")
+            XCTAssertTrue(selected.key.isEmpty)
+            XCTAssertTrue(try trialEnabled())
+            try await ui.press("发送并试解析", in: settings)
+            for _ in 0..<140 {
+                if ui.nodes(settings).contains(where: { $0.accessibilityLabel?() == "发送并试解析" || $0.accessibilityTitle?() == "发送并试解析" }) { break }
+                try await ui.settle(250)
+            }
+            try ui.capture("model-trial", settings)
+            XCTAssertTrue(ui.nodes(settings).contains { node in
+                let value = (node as? any NSAccessibilityProtocol)?.accessibilityValue() as? String
+                let texts = [value, node.accessibilityLabel?(), node.accessibilityTitle?()]
+                return texts.contains { $0?.contains("泰国 · 标签「海边」") == true }
+            })
+            try await ui.press("返回取材", in: settings)
+            XCTAssertEqual(session.target, try selected.target)
             func queryField(in view: NSView) -> NSTextField? {
                 if let field = view as? NSTextField, field.isEditable { return field }
                 for child in view.subviews {

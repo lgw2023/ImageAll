@@ -2603,7 +2603,8 @@ final class PhotosIntegrationTests: XCTestCase {
         let cloud = FakePhotosCloudPreview(data: Data())
         let images = LibraryAssetImageLoader(database: database, fileImages: FakeDerivedImageCache(data: Data()),
             photosImages: FakePhotosLibraryAccess(state: .authorized, localImageError: .cloudOnly), cloudPreviews: cloud)
-        let session = DiscoverySession(catalog: .init(database: database), media: images)
+        let session = DiscoverySession(catalog: .init(database: database), media: images,
+                                       models: LibraryDiscoveryTests.isolatedModels())
         session.choose(sourceID)
         try session.start()
         defer { session.revoke() }

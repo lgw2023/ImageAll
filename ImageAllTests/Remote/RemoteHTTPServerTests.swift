@@ -2198,11 +2198,12 @@ final class RemoteHTTPServerTests: XCTestCase {
         let query = LibraryDiscovery(database: env.database, geography: { geography })
         let localPort = ProcessInfo.processInfo.environment["IMAGEALL_TEST_OLLAMA_PORT"].flatMap(UInt16.init)
         var presented: DiscoverySession?
+        let models = LibraryDiscoveryTests.isolatedModels()
+        if let localPort {
+            try models.save(SemanticProvider(baseURL: "http://127.0.0.1:\(localPort)/v1", model: "qwen2.5:1.5b"))
+        }
         let discovery = DiscoveryContext(catalog: query) { catalog in
-            let session = DiscoverySession(catalog: catalog, media: media, provider: {
-                guard let localPort else { throw CancellationError() }
-                return SemanticProvider(baseURL: "http://127.0.0.1:\(localPort)/v1", model: "qwen2.5:1.5b")
-            })
+            let session = DiscoverySession(catalog: catalog, media: media, models: models)
             presented = session
             return session
         }

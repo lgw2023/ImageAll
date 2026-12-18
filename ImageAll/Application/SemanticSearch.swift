@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-struct SemanticProvider: Codable, Sendable {
+struct SemanticProvider: Codable, Sendable, Equatable {
     var baseURL = "https://api.deepseek.com"
     var model = "deepseek-flash"
     var key = ""
@@ -19,6 +19,18 @@ struct SemanticProvider: Codable, Sendable {
         }
     }
 
+    struct Target: Equatable, Sendable {
+        fileprivate let url: URL
+        let model: String
+
+        var label: String {
+            let port = url.port.map { ":\($0)" } ?? ""
+            return "\(url.scheme ?? "")://\(url.host ?? "")\(port) · \(model)"
+        }
+    }
+
+    var target: Target { get throws { Target(url: try endpoint, model: model) } }
+
     static func official(environment: [String: String]) throws -> Self {
         let key = ["ACS_DeepSeek", "acs_deepseek"].compactMap { environment[$0] }.first { !$0.isEmpty }
         guard let key else { throw configurationError("当前进程没有 DeepSeek 密钥。请配置语言模型或设置 ACS_DeepSeek。") }
@@ -26,9 +38,66 @@ struct SemanticProvider: Codable, Sendable {
     }
 }
 
-enum SemanticProviderStore {
+struct SemanticProviderStore {
+    let read: () throws -> Data?
+    let write: (Data?) throws -> Void
+    let usesStory: () -> Bool
+    let switchStory: (Bool) -> Void
+    let story: () throws -> SemanticProvider
+
+    static var standard: Self {
+        Self(read: readKeychain, write: writeKeychain,
+             usesStory: { UserDefaults.standard.bool(forKey: storyKey) },
+             switchStory: { UserDefaults.standard.set($0, forKey: storyKey) },
+             story: storyProvider)
+    }
+
+    static func active() throws -> SemanticProvider { try standard.selected() }
+
+    func saved() throws -> SemanticProvider? {
+        guard let data = try read() else { return nil }
+        return try JSONDecoder().decode(SemanticProvider.self, from: data)
+    }
+
+    func selected() throws -> SemanticProvider {
+        if usesStory() { return try story() }
+        guard let provider = try saved() else { throw configurationError("请先设置语言模型。") }
+        return provider
+    }
+
+    func checked(_ expected: SemanticProvider.Target) throws -> SemanticProvider {
+        let provider = try selected()
+        guard try provider.target == expected else {
+            throw configurationError("模型连接已更改，未发送。请核对接收方后重新发送。")
+        }
+        return provider
+    }
+
+    func selectStory() throws {
+        _ = try story().endpoint
+        switchStory(true)
+    }
+
+    func save(_ provider: SemanticProvider) throws {
+        _ = try provider.endpoint
+        try write(JSONEncoder().encode(provider))
+        switchStory(false)
+    }
+
+    func clear() throws {
+        try write(nil)
+        switchStory(false)
+    }
+
+    private static func storyProvider() throws -> SemanticProvider {
+        guard let connection = try OpenMontageConfiguration.load().connection else {
+            throw configurationError("请先在 OpenMontage 设置中配置模型。")
+        }
+        return SemanticProvider(baseURL: connection.baseURL, model: connection.model,
+                                key: try OpenMontageCredentials.load()["OPENMONTAGE_MODEL_API_KEY"] ?? "")
+    }
+
     private static let storyKey = "ImageAll.Semantics.useStory"
-    static var usesStory: Bool { UserDefaults.standard.bool(forKey: storyKey) }
 
     private static var query: [String: Any] {
         var fields: [String: Any] = [
@@ -42,7 +111,7 @@ enum SemanticProviderStore {
         return fields
     }
 
-    static func saved() throws -> SemanticProvider? {
+    private static func readKeychain() throws -> Data? {
         var request = query
         request[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -51,31 +120,17 @@ enum SemanticProviderStore {
         guard status == errSecSuccess, let data = result as? Data else {
             throw configurationError("无法读取语言模型钥匙串项目（\(status)）。")
         }
-        return try JSONDecoder().decode(SemanticProvider.self, from: data)
+        return data
     }
 
-    static func active() throws -> SemanticProvider {
-        if usesStory {
-            guard let connection = try OpenMontageConfiguration.load().connection else {
-                throw configurationError("请先在 OpenMontage 设置中配置模型。")
+    private static func writeKeychain(_ data: Data?) throws {
+        guard let data else {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw configurationError("无法移除模型配置（\(status)）。")
             }
-            return SemanticProvider(baseURL: connection.baseURL, model: connection.model,
-                                    key: try OpenMontageCredentials.load()["OPENMONTAGE_MODEL_API_KEY"] ?? "")
+            return
         }
-        guard let provider = try saved() else { throw configurationError("请先设置语言模型。") }
-        return provider
-    }
-
-    static func selectStory() throws {
-        guard try OpenMontageConfiguration.load().connection != nil else {
-            throw configurationError("未找到时光故事的模型连接。")
-        }
-        UserDefaults.standard.set(true, forKey: storyKey)
-    }
-
-    static func save(_ provider: SemanticProvider) throws {
-        _ = try provider.endpoint
-        let data = try JSONEncoder().encode(provider)
         let fields = [kSecValueData as String: data]
         var status = SecItemUpdate(query as CFDictionary, fields as CFDictionary)
         if status == errSecItemNotFound {
@@ -87,15 +142,6 @@ enum SemanticProviderStore {
             status = SecItemAdd(request as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw configurationError("模型配置未保存（钥匙串错误 \(status)）。") }
-        UserDefaults.standard.set(false, forKey: storyKey)
-    }
-
-    static func clear() throws {
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw configurationError("无法移除模型配置（\(status)）。")
-        }
-        UserDefaults.standard.removeObject(forKey: storyKey)
     }
 }
 
