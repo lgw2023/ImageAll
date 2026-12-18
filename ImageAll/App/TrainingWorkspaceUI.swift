@@ -1993,13 +1993,17 @@ struct TagFeedbackSheet: View {
                     scoreRow("之前", report.initialTraining, report.before, report.heldOut)
                     scoreRow("之后", report.finalTraining, report.after, report.heldOut)
                 }.monospacedDigit()
-                let gain = report.before.errors - report.after.errors
-                Text(gain == 0 ? "两轮判断正确的照片数量相同。" : "加入近期反馈后，判断正确的照片\(gain > 0 ? "增加" : "减少")了 \(abs(gain)) 张。")
-                    .fontWeight(.medium)
+                if report.corrected == 0 && report.regressed == 0 {
+                    Text("加入近期反馈后，所有留出照片的判断都没有变化。")
+                        .fontWeight(.medium).accessibilityIdentifier("feedback.unchanged")
+                } else {
+                    Text("加入近期反馈后，\(report.corrected) 张由错变对，\(report.regressed) 张由对变错。")
+                        .fontWeight(.medium)
+                }
                 Text("两轮使用当前阈值 \(report.threshold.formatted())。误报指建议了你拒绝的标签，漏报指未建议你接受的标签。正确数按全部留出照片计算，结果仅代表这批样本。")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+            if !message.isEmpty { Text(message).foregroundStyle(.secondary).accessibilityIdentifier("feedback.message") }
             HStack {
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()

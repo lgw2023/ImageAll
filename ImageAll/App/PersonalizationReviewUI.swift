@@ -1113,14 +1113,6 @@ struct ReviewOverviewView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("待审核建议")
-        .sheet(
-            item: Binding(
-                get: { model.pendingSuggestionConfirmation },
-                set: { model.pendingSuggestionConfirmation = $0 }
-            )
-        ) { pending in
-            SuggestionEnqueueConfirmationSheet(model: model, pending: pending)
-        }
     }
 
     private func reviewScrollContent(width: CGFloat) -> some View {
@@ -2260,6 +2252,12 @@ struct ReviewQueueContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
+                Button("返回建议总览", systemImage: "chevron.left") {
+                    Task { await model.enterReviewOverview() }
+                }
+                .labelStyle(.iconOnly)
+                .disabled(model.isApplyingReviewDecision)
+                .persistentHelp("返回建议总览，保留待审核项目。")
                 VStack(alignment: .leading, spacing: 2) {
                     Label(displayName, systemImage: "checklist")
                         .font(.headline)
@@ -2354,7 +2352,6 @@ struct ReviewQueueContentView: View {
                 } description: {
                     Text(emptyDescription)
                 } actions: {
-                    Button("返回建议总览") { Task { await model.enterReviewOverview() } }
                     ReviewSourceFilterMenu(model: model)
                 }
             } else {

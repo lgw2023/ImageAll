@@ -41,7 +41,9 @@ def exercise(products, mobile, simulator, run, scratch, secure):
 
     def wait_for(name, dirs):
         start = time.monotonic()
-        while time.monotonic() - start < 35:
+        # The Mac learns from the synthetic folder in its library window before pairing.
+        timeout = 75 if name in ("camera.png", "offer.json") else 35
+        while time.monotonic() - start < timeout:
             for directory in dirs:
                 if (directory / name).is_file():
                     print("Observed", name, flush=True)

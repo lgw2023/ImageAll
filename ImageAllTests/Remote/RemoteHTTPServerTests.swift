@@ -1876,8 +1876,8 @@ final class RemoteHTTPServerTests: XCTestCase {
     #if DEBUG
     /// Index distinct synthetic JPEGs through the same folder reconciliation used by the workspace.
     /// The held-back camera frame is not labelled or used in the training set.
-    private static func learnedReview(env: DerivedImageTestSupport.TempEnvironment) async throws
-        -> (review: PersonalizationReviewService, tag: UUID, candidate: Data, media: TimeStoryProductionMedia) {
+    private static func learningInputs(env: DerivedImageTestSupport.TempEnvironment) async throws
+        -> (review: PersonalizationReviewService, tag: UUID, candidate: Data, media: TimeStoryProductionMedia, features: FeaturePrintCacheService) {
         typealias Fixtures = DerivedImageTestSupport.DerivedImageRenderingTestFixtures
         func capture(_ date: String, _ lat: Double, _ lon: Double) -> CFDictionary {
             let exif: [CFString: Any] = [kCGImagePropertyExifDateTimeOriginal: date + " 09:40:00",
@@ -1933,16 +1933,6 @@ final class RemoteHTTPServerTests: XCTestCase {
             XCTAssertEqual(positives + negatives, 0)
             XCTAssertEqual(skipped, 10)
         }
-        let comparison = try evaluation.evaluate(tag: beach.id, generateMissing: true)
-        XCTAssertEqual(comparison.skipped, 0)
-        XCTAssertEqual(comparison.heldOut, 2)
-        XCTAssertEqual(comparison.after.errors, 0)
-        let cached = try evaluation.evaluate(tag: beach.id)
-        XCTAssertEqual(cached.before, comparison.before)
-        XCTAssertEqual(cached.after, comparison.after)
-        print("Vision holdout \(cached.heldOut), training \(cached.initialTraining) -> \(cached.finalTraining), errors \(cached.before.errors) -> \(cached.after.errors)")
-        XCTAssertNil(try features.loadCachedSync(assetID: env.assetID))
-
         let queue = JobTestSupport.makeQueue(database: env.database, nowMs: clock.nowMs)
         let thresholds = GRDBSuggestionThresholdRepository(database: env.database)
         let handler = FullLibrarySuggestionsHandler(dependencies: .init(database: env.database, queue: queue,
@@ -1953,16 +1943,73 @@ final class RemoteHTTPServerTests: XCTestCase {
             leaseContextProvider: GRDBJobLeaseContextProvider(queue: queue))
         let review = PersonalizationReviewService(database: env.database, queue: queue,
             executionCoordinator: coordinator, tags: tags, clock: clock)
-        let job = try review.enqueueFullLibrarySuggestions(tagID: beach.id, mode: .generate)
-        XCTAssertTrue(try review.runPendingSuggestionJobs(maxSteps: 10))
-        XCTAssertEqual(try queue.fetchJob(id: job).state, .completed)
-        let page = try review.fetchReviewQueue(tagID: beach.id, cursor: nil, limit: 10)
-        XCTAssertEqual(page.items.map(\.assetID), [env.assetID])
         let images = DerivedImageTestSupport.makeLibraryAssetImageLoader(
             database: env.database, fileImages: files, maximumConcurrentLoads: 2)
         let media = TimeStoryProductionMedia(images: images, videos: FolderVideoAnalysisService(
             database: env.database, sourceAccess: access, clock: clock))
-        return (review, beach.id, jpeg, media)
+        return (review, beach.id, jpeg, media, features)
+    }
+
+    @MainActor
+    private func generateReviewInWindow(_ window: NSWindow, workspace: LibraryWorkspaceModel,
+                                        tag: UUID, env: DerivedImageTestSupport.TempEnvironment,
+                                        features: FeaturePrintCacheService) async throws {
+        let ui = SyntheticWindowControls()
+        // In the library section, All Photos is followed by Favorites, Untagged, then Review.
+        func sidebar(_ view: NSView) -> NSOutlineView? {
+            if let table = view as? NSOutlineView { return table }
+            for child in view.subviews {
+                if let table = sidebar(child) { return table }
+            }
+            return nil
+        }
+        let table = try XCTUnwrap(sidebar(try XCTUnwrap(window.contentView)))
+        let reviewIndex = table.selectedRow + 3
+        guard table.selectedRow >= 0, reviewIndex < table.numberOfRows else { return XCTFail("Missing library section") }
+        table.selectRowIndexes(IndexSet(integer: reviewIndex), byExtendingSelection: false)
+        try await ui.settle(800)
+        try ui.capture("review-start", window)
+        XCTAssertEqual(workspace.reviewMode, .overview)
+        try await ui.press("比较海边的反馈效果", in: window)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        try await ui.press("开始比较", in: sheet)
+        func waitForResult(_ identifier: String) async throws {
+            for _ in 0..<70 {
+                if ui.nodes(sheet).contains(where: { $0.accessibilityIdentifier?() == identifier }) { return }
+                try await ui.settle(100)
+            }
+            XCTFail("Missing feedback result \(identifier)")
+        }
+        try await waitForResult("feedback.message")
+        try ui.capture("feedback-missing", sheet)
+        try await ui.press("从本机照片补算缺少的特征", in: sheet)
+        try await ui.press("开始比较", in: sheet)
+        try await waitForResult("feedback.unchanged")
+        try ui.capture("feedback-report", sheet)
+        let comparison = try await workspace.compareTagFeedback(tag)
+        XCTAssertEqual(comparison.skipped, 0)
+        XCTAssertEqual(comparison.heldOut, 2)
+        XCTAssertEqual(comparison.after.errors, 0)
+        let cached = try FeedbackEvaluation(database: env.database, cache: features).evaluate(tag: tag)
+        XCTAssertEqual(cached.before, comparison.before)
+        XCTAssertEqual(cached.after, comparison.after)
+        print("Vision holdout \(cached.heldOut), training \(cached.initialTraining) -> \(cached.finalTraining), errors \(cached.before.errors) -> \(cached.after.errors)")
+        XCTAssertNil(try features.loadCachedSync(assetID: env.assetID))
+        try await ui.press("关闭", in: sheet)
+        try await ui.press("海边：正反样本对比（可选）", in: window)
+        let selection = try XCTUnwrap(window.attachedSheet)
+        XCTAssertEqual(workspace.pendingSuggestionConfirmation?.selectedSourceIDs, [env.sourceID])
+        try ui.capture("generation-source", selection)
+        try await ui.press("开始", in: selection)
+        for _ in 0..<90 where workspace.reviewQueueItems.isEmpty { try await ui.settle(100) }
+        try await ui.settle()
+        try ui.capture("generated-review", window)
+        XCTAssertEqual(workspace.reviewQueueItems.map(\.assetID), [env.assetID])
+        XCTAssertEqual(workspace.reviewQueueItems.first?.suggestionOrigin, .featurePrint)
+        try await ui.press("返回建议总览", in: window)
+        try await ui.press("返回图库", in: window)
+        XCTAssertNil(workspace.reviewMode)
+        XCTAssertEqual(workspace.pendingSuggestionTotal, 1)
     }
 
     @MainActor
@@ -2100,8 +2147,21 @@ final class RemoteHTTPServerTests: XCTestCase {
     /// Driven only by the disposable simulator runner, with no Bonjour advertisement.
     @MainActor
     func testCompanionOfflineReviewAcrossProcesses() async throws {
-        guard let raw = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_RUN"],
-              let run = UUID(uuidString: raw) else { throw XCTSkip("Requires the isolated simulator runner") }
+        guard let run = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_RUN"].flatMap(UUID.init(uuidString:))
+        else { throw XCTSkip("Requires the isolated simulator runner") }
+        try await exerciseLearningAndReview(run: run, macOnly: false)
+    }
+
+    @MainActor
+    func testFeedbackAndSuggestionFromLibraryWindow() async throws {
+        guard ProcessInfo.processInfo.environment["IMAGEALL_TEST_HOST_ISOLATION"] == "1" else {
+            throw XCTSkip("Requires isolated direct XCTest")
+        }
+        try await exerciseLearningAndReview(run: UUID(), macOnly: true)
+    }
+
+    @MainActor
+    private func exerciseLearningAndReview(run: UUID, macOnly: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ImageAll-ReviewPair-" + run.uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -2122,11 +2182,16 @@ final class RemoteHTTPServerTests: XCTestCase {
         let port = UInt16.random(in: 19_000...29_000)
         let env = try DerivedImageTestSupport.TempEnvironment(label: "paired-simulator")
         defer { env.cleanup() }
-        let (review, tag, jpeg, media) = try await Self.learnedReview(env: env)
+        let (review, tag, jpeg, media, features) = try await Self.learningInputs(env: env)
         let tags = GRDBTagCatalogRepository(database: env.database)
         let service = pairedWorkspaceService(env, tags: tags)
         service.fixtureImages = try XCTUnwrap(media.images as? LibraryAssetImageLoader)
-        let workspace = LibraryWorkspaceModel(service: service, review: review, idlePrewarmInstallEventMonitor: false)
+        let discovery = DiscoveryContext(catalog: .init(database: env.database)) {
+            DiscoverySession(catalog: $0, media: media)
+        }
+        let workspace = LibraryWorkspaceModel(service: service, discovery: discovery, review: review,
+            idleFeaturePrintCache: features, suggestionThresholds: GRDBSuggestionThresholdRepository(database: env.database),
+            idlePrewarmInstallEventMonitor: false)
         await workspace.start()
         let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
         let previous = NSApplication.shared.accessibilityAttributeValue(enhanced)
@@ -2142,11 +2207,13 @@ final class RemoteHTTPServerTests: XCTestCase {
         window.orderBack(nil)
         defer { window.close() }
         try await ui.settle(900)
+        try await generateReviewInWindow(window, workspace: workspace, tag: tag, env: env, features: features)
         try await ui.press("显示检查器", in: window)
         try await ui.press("000-candidate.jpg", in: window)
         XCTAssertEqual(workspace.selectedAssetIDs, [env.assetID])
         XCTAssertEqual(workspace.assetPendingSuggestions.map(\.tagID), [tag])
         try ui.capture("mac-pending", window)
+        if macOnly { return }
         let catalog = RemoteHTTPServerTestCatalog(pendingTags: tags, source: env.sourceID,
             thumbnailData: jpeg, originalAspectThumbnailData: jpeg, previewData: jpeg)
         let secure = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_QR"] == "1"

@@ -270,6 +270,15 @@ extension LibraryDiscoveryTests {
         XCTAssertEqual(report.finalTraining, 6)
         XCTAssertEqual(report.before, .init(hits: 1, evaluated: 2, suggestions: 2, falsePositives: 1, falseNegatives: 0))
         XCTAssertEqual(report.after, .init(hits: 1, evaluated: 1, suggestions: 1, falsePositives: 0, falseNegatives: 0))
+        XCTAssertEqual(report.corrected, 1)
+        XCTAssertEqual(report.regressed, 0)
+        // The same shift now also misses the positive holdout. Total correct stays flat.
+        var tied = samples
+        tied[0] = .init(id: samples[0].id, updated: 0, accepted: true, values: [4])
+        let exchange = try FeedbackEvaluation.compare(tied, threshold: 0)
+        XCTAssertEqual(exchange.before.errors, exchange.after.errors)
+        XCTAssertEqual(exchange.corrected, 1)
+        XCTAssertEqual(exchange.regressed, 1)
         XCTAssertThrowsError(try FeedbackEvaluation.compare(Array(samples.dropLast()), threshold: 0))
     }
 }

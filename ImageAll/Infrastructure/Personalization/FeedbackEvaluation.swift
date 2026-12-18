@@ -27,6 +27,8 @@ struct FeedbackEvaluation: Sendable {
         let finalTraining: Int
         let before: Score
         let after: Score
+        let corrected: Int
+        let regressed: Int
         let skipped: Int
         let added: Int
         let threshold: Double
@@ -106,26 +108,31 @@ struct FeedbackEvaluation: Sendable {
             return earlier.filter(\.accepted).count >= 2 && earlier.filter({ !$0.accepted }).count >= 2
                 && pool.count - earlier.count >= max(1, pool.count / 4)
         }) else { throw PersonalizedSuggestionError.insufficientSamples }
-        func evaluate(_ fit: [Sample]) -> (Int, Score) {
+        func evaluate(_ fit: [Sample]) -> (size: Int, score: Score, errors: Set<UUID>) {
             let pos = fit.filter(\.accepted).suffix(12).map(\.values)
             let neg = fit.filter { !$0.accepted }.suffix(12).map(\.values)
             var ranked = [(score: Double, accepted: Bool)]()
+            var errors = Set<UUID>()
             for sample in test {
                 let score = PersonalizedSuggestionScoringCore.scoreCandidate(
                     candidateValues: sample.values, positiveSamples: pos, negativeSamples: neg,
                     neighborCount: min(3, pos.count, neg.count))
-                if score > threshold { ranked.append((score, sample.accepted)) }
+                let suggested = score > threshold
+                if suggested != sample.accepted { errors.insert(sample.id) }
+                if suggested { ranked.append((score, sample.accepted)) }
             }
             let top = ranked.sorted { $0.score > $1.score }.prefix(20)
             let hits = ranked.filter(\.accepted).count
             return (pos.count + neg.count, Score(hits: top.filter(\.accepted).count,
                 evaluated: top.count, suggestions: ranked.count, falsePositives: ranked.count - hits,
-                falseNegatives: count - hits))
+                falseNegatives: count - hits), errors)
         }
         let before = evaluate(pool.filter { $0.updated <= cutoff })
         let after = evaluate(pool)
-        return Report(heldOut: test.count, initialTraining: before.0, finalTraining: after.0,
-                      before: before.1, after: after.1, skipped: skipped,
+        return Report(heldOut: test.count, initialTraining: before.size, finalTraining: after.size,
+                      before: before.score, after: after.score,
+                      corrected: before.errors.subtracting(after.errors).count,
+                      regressed: after.errors.subtracting(before.errors).count, skipped: skipped,
                       added: pool.filter { $0.updated > cutoff }.count, threshold: threshold)
     }
 }
