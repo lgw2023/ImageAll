@@ -640,6 +640,7 @@ struct CompositionRoot {
             storageMaintenanceCommands: storageMaintenanceCommands,
             generalSettingsCommands: generalSettingsCommands,
             workspaceNotices: workspaceModel,
+            onTagCommit: { [weak workspaceModel] in workspaceModel?.remoteTagsDidChange() },
             mediaResources: ProductionRemoteMediaResourceProvider(
                 database: runtime.database,
                 folderAuthorization: authorization,

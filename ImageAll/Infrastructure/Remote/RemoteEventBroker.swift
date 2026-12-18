@@ -25,7 +25,9 @@ actor RemoteEventBroker {
     // only after commit, and the writer never waits on a network operation.
     private func observeTagsIfNeeded() {
         guard tagObservation == nil, let database else { return }
-        let changes = DatabaseRegionObservation(tracking: Table("asset_tag_decision"), Table("tag"))
+        let changes = DatabaseRegionObservation(
+            tracking: Table("asset_tag_decision"), Table("tag"), Table("tag_group")
+        )
         tagObservation = changes.start(in: database.pool) { error in
             Logger(subsystem: "com.gwlee.ImageAll", category: "RemoteEvents")
                 .error("Cannot observe catalog tags: \(error.localizedDescription, privacy: .private)")

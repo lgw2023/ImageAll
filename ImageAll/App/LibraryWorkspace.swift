@@ -9786,27 +9786,31 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
+    private func removeArchivedTagFromFilters(_ tagID: UUID) {
+        selectedTagFilterDecisions.removeValue(forKey: tagID)
+        selectedTagFilterIDs.remove(tagID)
+        excludedTagFilterIDs.remove(tagID)
+        if excludedContextualTagFeedTagIDs.remove(tagID) != nil {
+            contextualTagFeedScopePreferences.saveExcludedTagIDs(
+                excludedContextualTagFeedTagIDs
+            )
+        }
+        let normalizedScope = contextualTagFeedTagScope
+            .normalized(activeTagIDs: Set(tags.map(\.id)))
+            .excluding(excludedContextualTagFeedTagIDs)
+        if normalizedScope != contextualTagFeedTagScope {
+            contextualTagFeedTagScope = normalizedScope
+            contextualTagFeedScopePreferences.save(normalizedScope)
+        }
+    }
+
     func archiveTag(_ tagID: UUID) async -> Bool {
         let service = service
         do {
             notice = nil
             try await Self.offMain { try service.archiveTag(tagID: tagID) }
             tags.removeAll { $0.id == tagID }
-            selectedTagFilterDecisions.removeValue(forKey: tagID)
-            selectedTagFilterIDs.remove(tagID)
-            excludedTagFilterIDs.remove(tagID)
-            if excludedContextualTagFeedTagIDs.remove(tagID) != nil {
-                contextualTagFeedScopePreferences.saveExcludedTagIDs(
-                    excludedContextualTagFeedTagIDs
-                )
-            }
-            let normalizedScope = contextualTagFeedTagScope
-                .normalized(activeTagIDs: Set(tags.map(\.id)))
-                .excluding(excludedContextualTagFeedTagIDs)
-            if normalizedScope != contextualTagFeedTagScope {
-                contextualTagFeedTagScope = normalizedScope
-                contextualTagFeedScopePreferences.save(normalizedScope)
-            }
+            removeArchivedTagFromFilters(tagID)
             lastTagMutation = nil
             await enqueueAutomaticPersonalModelRebuildIfReady()
             await loadFirstPage()
@@ -10034,6 +10038,54 @@ final class LibraryWorkspaceModel: ObservableObject {
         if runPendingJobs {
             startCatalogReconcileRunnerIfNeeded()
             startPersonalizationRunnerIfNeeded()
+        }
+    }
+
+    private var remoteTagRefreshPending = false
+    private var remoteTagRefreshRunning = false
+
+    func remoteTagsDidChange() {
+        remoteTagRefreshPending = true
+        guard !remoteTagRefreshRunning else { return }
+        remoteTagRefreshRunning = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { remoteTagRefreshRunning = false }
+            // Coalesce offline submissions and repeat if another commit lands during a read.
+            while remoteTagRefreshPending {
+                try? await Task.sleep(for: .milliseconds(200))
+                remoteTagRefreshPending = false
+                await refreshRemoteTagLibrary()
+                if phase == .content, reviewMode == nil {
+                    await reloadLoadedAssetWindow()
+                }
+                await refreshInspector()
+                if currentContextualTagFeed != nil { await refreshContextualTagFeedInspector() }
+                await refreshReviewState(deferQueueReloadWhileLoading: true)
+            }
+        }
+    }
+
+    private func refreshRemoteTagLibrary() async {
+        let service = service
+        do {
+            let (updated, groups) = try await Self.offMain {
+                (try service.listTags(), try service.listTagGroups())
+            }
+            if groups != tagGroups { tagGroups = groups }
+            guard updated != tags else { return }
+            let removed = Set(tags.map(\.id)).subtracting(updated.map(\.id))
+            tags = updated
+            for id in removed { removeArchivedTagFromFilters(id) }
+            if case let .tagQueue(tagID, _) = reviewMode {
+                if let tag = updated.first(where: { $0.id == tagID }) {
+                    reviewMode = .tagQueue(tagID: tagID, displayName: tag.displayName)
+                } else {
+                    applyReviewOverviewPresentation()
+                }
+            }
+        } catch {
+            notice = .tagSelectionRefreshFailed
         }
     }
 
@@ -13485,6 +13537,10 @@ struct LibraryInspectorTagDecisionChip: View {
                 Image(systemName: "checkmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+            } else if decision == .rejected {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             } else if decision == .mixed {
                 Text("混")
                     .font(.caption2.weight(.semibold))
@@ -13558,7 +13614,9 @@ struct LibraryInspectorTagDecisionChip: View {
             return "已打上“\(tag.displayName)”；左键保持打上，右键取消\(reorderSuffix)"
         case .mixed:
             return "所选媒体对该标签状态不一致；左键全部打上，右键全部取消\(reorderSuffix)"
-        case .rejected, .unknown:
+        case .rejected:
+            return "已标记为不属于“\(tag.displayName)”；左键改为接受，右键清除决定\(reorderSuffix)"
+        case .unknown:
             return "左键打上“\(tag.displayName)”，右键取消\(reorderSuffix)"
         }
     }
@@ -16837,7 +16895,7 @@ struct LibraryWorkspaceView: View {
             Text("人工标签")
                 .font(.headline)
 
-            Text("左键打上标签，右键取消；拖拽可调整分组与顺序。")
+            Text("左键接受，右键清除。红叉表示已明确拒绝。拖拽可调整分组与顺序。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -16967,18 +17025,32 @@ struct LibraryWorkspaceView: View {
 
     private func inspectorTagChip(_ tag: TagListItem, decision: LibraryInspectorTagDecisionState) -> some View {
         let labelingEnabled = !model.selectedAssetIDs.isEmpty
-        return LibraryInspectorTagDecisionChip(
-            tag: tag,
-            decision: decision,
-            isEnabled: labelingEnabled,
-            supportsReordering: true,
-            onAccept: {
-                Task { await model.requestTagDecision(tagID: tag.id, action: .accept) }
-            },
-            onClear: {
-                Task { await model.requestTagDecision(tagID: tag.id, action: .clear) }
+        return HStack(spacing: 3) {
+            LibraryInspectorTagDecisionChip(
+                tag: tag,
+                decision: decision,
+                isEnabled: labelingEnabled,
+                supportsReordering: true,
+                onAccept: {
+                    Task { await model.requestTagDecision(tagID: tag.id, action: .accept) }
+                },
+                onClear: {
+                    Task { await model.requestTagDecision(tagID: tag.id, action: .clear) }
+                }
+            )
+            if decision == .accepted, model.selectedAssetIDs.count == 1,
+               let assetID = model.selectedAssetIDs.first {
+                Button("不属于") {
+                    Task {
+                        guard model.selectedAssetIDs == [assetID] else { return }
+                        await model.requestTagDecision(tagID: tag.id, action: .reject)
+                    }
+                }
+                .controlSize(.small)
+                .accessibilityLabel("标记为不属于“\(tag.displayName)”")
+                .persistentHelp("拒绝此标签，作为个人分类的反例。右键清除标签则不作判断。")
             }
-        )
+        }
     }
 
     private func metadata(_ detail: AssetInspectorDetail) -> some View {

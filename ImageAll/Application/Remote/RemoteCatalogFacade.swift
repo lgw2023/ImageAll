@@ -16,6 +16,7 @@ actor RemoteCatalogFacade {
     private let storageMaintenanceCommands: (any RemoteStorageMaintenanceCommandPort)?
     private let generalSettingsCommands: (any RemoteGeneralSettingsCommandPort)?
     private let workspaceNotices: (any RemoteWorkspaceNoticePort)?
+    private let onTagCommit: @MainActor @Sendable () -> Void
     private let idempotency: RemoteIdempotencyStore
     private let hostAppVersion: String
     private let listenPort: Int
@@ -36,6 +37,7 @@ actor RemoteCatalogFacade {
         storageMaintenanceCommands: (any RemoteStorageMaintenanceCommandPort)? = nil,
         generalSettingsCommands: (any RemoteGeneralSettingsCommandPort)? = nil,
         workspaceNotices: (any RemoteWorkspaceNoticePort)? = nil,
+        onTagCommit: @escaping @MainActor @Sendable () -> Void = {},
         idempotency: RemoteIdempotencyStore,
         hostAppVersion: String,
         listenPort: Int,
@@ -53,6 +55,7 @@ actor RemoteCatalogFacade {
         self.storageMaintenanceCommands = storageMaintenanceCommands
         self.generalSettingsCommands = generalSettingsCommands
         self.workspaceNotices = workspaceNotices
+        self.onTagCommit = onTagCommit
         self.idempotency = idempotency
         self.hostAppVersion = hostAppVersion
         self.listenPort = listenPort
@@ -334,7 +337,7 @@ actor RemoteCatalogFacade {
             action: "install"
         )
         do {
-            let (createdTags, replayed): ([RemoteTagSummary], Bool) = try await idempotency.perform(
+            let (createdTags, replayed): ([RemoteTagSummary], Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2230,7 +2233,7 @@ actor RemoteCatalogFacade {
         )
         let snapshotBox = SnapshotBox()
         do {
-            let (result, replayed): (CreateTagResult, Bool) = try await idempotency.perform(
+            let (result, replayed): (CreateTagResult, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2332,7 +2335,7 @@ actor RemoteCatalogFacade {
             action: "restore"
         )
         do {
-            let (restoredAssetCount, replayed): (Int, Bool) = try await idempotency.perform(
+            let (restoredAssetCount, replayed): (Int, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2372,7 +2375,7 @@ actor RemoteCatalogFacade {
             action: "restore"
         )
         do {
-            let (restoredAssetCount, replayed): (Int, Bool) = try await idempotency.perform(
+            let (restoredAssetCount, replayed): (Int, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2412,7 +2415,7 @@ actor RemoteCatalogFacade {
             action: request.name
         )
         do {
-            let (tag, replayed): (RemoteTagSummary, Bool) = try await idempotency.perform(
+            let (tag, replayed): (RemoteTagSummary, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2437,7 +2440,7 @@ actor RemoteCatalogFacade {
             action: "archive"
         )
         do {
-            let (_, replayed): (Bool, Bool) = try await idempotency.perform(
+            let (_, replayed): (Bool, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2463,7 +2466,7 @@ actor RemoteCatalogFacade {
             action: request.groupID.uuidString.lowercased()
         )
         do {
-            let (tag, replayed): (RemoteTagSummary, Bool) = try await idempotency.perform(
+            let (tag, replayed): (RemoteTagSummary, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2490,7 +2493,7 @@ actor RemoteCatalogFacade {
             action: "create"
         )
         do {
-            let (group, replayed): (RemoteTagGroupSummary, Bool) = try await idempotency.perform(
+            let (group, replayed): (RemoteTagGroupSummary, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2518,7 +2521,7 @@ actor RemoteCatalogFacade {
             action: "rename"
         )
         do {
-            let (group, replayed): (RemoteTagGroupSummary, Bool) = try await idempotency.perform(
+            let (group, replayed): (RemoteTagGroupSummary, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2546,7 +2549,7 @@ actor RemoteCatalogFacade {
             action: "delete"
         )
         do {
-            let (_, replayed): (Bool, Bool) = try await idempotency.perform(
+            let (_, replayed): (Bool, Bool) = try await performTagMutation(
                 operationID: request.operationID,
                 key: key
             ) {
@@ -2561,6 +2564,19 @@ actor RemoteCatalogFacade {
         } catch is RemoteIdempotencyStore.IdempotencyError {
             throw RemoteAPIError(code: .conflict, message: "operationID was already used for a different mutation")
         }
+    }
+
+    // A slow workspace refresh must not delay the phone receipt or reorder undo IDs.
+    private func performTagMutation<Response: Codable & Sendable>(
+        operationID: UUID,
+        key: RemoteIdempotencyStore.MutationKey,
+        mutate: @Sendable () throws -> Response
+    ) async throws -> (response: Response, replayed: Bool) {
+        let result = try await idempotency.perform(operationID: operationID, key: key, mutate: mutate)
+        if !result.replayed {
+            Task { @MainActor [onTagCommit] in onTagCommit() }
+        }
+        return result
     }
 
     /// Shared idempotent-mutation plumbing for both tag and review decisions: both mutate
@@ -2587,7 +2603,7 @@ actor RemoteCatalogFacade {
         )
         let snapshotBox = SnapshotBox()
         do {
-            let (appliedAssetCount, replayed): (Int, Bool) = try await idempotency.perform(
+            let (appliedAssetCount, replayed): (Int, Bool) = try await performTagMutation(
                 operationID: operationID,
                 key: key,
                 mutate: {

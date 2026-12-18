@@ -323,6 +323,7 @@ enum RemoteHostProcessHolder {
         let storageMaintenanceCommands: any RemoteStorageMaintenanceCommandPort
         let generalSettingsCommands: (any RemoteGeneralSettingsCommandPort)?
         let workspaceNotices: any RemoteWorkspaceNoticePort
+        let onTagCommit: @MainActor @Sendable () -> Void
         let mediaResources: any RemoteMediaResourceProviding
         let originalAssetOpener: any LibraryOriginalAssetOpening
         let hostAppVersion: String
@@ -504,6 +505,7 @@ enum RemoteHostProcessHolder {
         storageMaintenanceCommands: any RemoteStorageMaintenanceCommandPort,
         generalSettingsCommands: (any RemoteGeneralSettingsCommandPort)? = nil,
         workspaceNotices: any RemoteWorkspaceNoticePort,
+        onTagCommit: @escaping @MainActor @Sendable () -> Void,
         mediaResources: any RemoteMediaResourceProviding = UnavailableRemoteMediaResourceProvider(),
         originalAssetOpener: any LibraryOriginalAssetOpening,
         hostAppVersion: String
@@ -520,6 +522,7 @@ enum RemoteHostProcessHolder {
             storageMaintenanceCommands: storageMaintenanceCommands,
             generalSettingsCommands: generalSettingsCommands,
             workspaceNotices: workspaceNotices,
+            onTagCommit: onTagCommit,
             mediaResources: mediaResources,
             originalAssetOpener: originalAssetOpener,
             hostAppVersion: hostAppVersion,
@@ -987,6 +990,7 @@ enum RemoteHostProcessHolder {
             storageMaintenanceCommands: attachment.storageMaintenanceCommands,
             generalSettingsCommands: attachment.generalSettingsCommands,
             workspaceNotices: attachment.workspaceNotices,
+            onTagCommit: attachment.onTagCommit,
             idempotency: idempotency,
             hostAppVersion: attachment.hostAppVersion,
             listenPort: Int(port),

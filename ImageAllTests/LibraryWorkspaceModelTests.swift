@@ -19963,7 +19963,8 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func listTagGroups() throws -> [TagGroupListItem] {
-        lock.withLock { storedTagGroups }
+        if let sceneReviewTags { return try sceneReviewTags.listTagGroups() }
+        return lock.withLock { storedTagGroups }
     }
 
     func installPresetTags() throws -> TagPresetInstallResult {

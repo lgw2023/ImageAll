@@ -2032,6 +2032,59 @@ final class RemoteHTTPServerTests: XCTestCase {
         try ui.capture("phone-paired", window)
     }
 
+    private func pairedWorkspaceService(_ env: DerivedImageTestSupport.TempEnvironment,
+                                        tags: GRDBTagCatalogRepository) -> FakeLibraryWorkspaceService {
+        let source = LibrarySourceSummary(id: env.sourceID, displayName: "合成图库", state: .active)
+        let service = FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: [],
+            startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.mapFixtureDatabase = env.database
+        service.sceneReviewTags = tags
+        return service
+    }
+
+    @MainActor
+    func testRemoteTagEditsRefreshMacGroupsAndRemoveArchivedFiltersWithoutWebSocket() async throws {
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "remote-tag-library")
+        defer { env.cleanup() }
+        try env.seedAvailableAsset()
+        let tags = GRDBTagCatalogRepository(database: env.database)
+        let tag = try tags.createTag(rawName: "旧名称", timestampMs: 1)
+        _ = try tags.batchAccept(tagID: tag.id, assetIDs: [env.assetID], timestampMs: 2)
+        let workspace = LibraryWorkspaceModel(service: pairedWorkspaceService(env, tags: tags),
+                                              idlePrewarmInstallEventMonitor: false)
+        await workspace.start()
+        await workspace.showAcceptedTag(tag.id)
+        await workspace.selectAsset(env.assetID)
+        XCTAssertEqual(workspace.selectedTagFilterIDs, [tag.id])
+        var changes = 0
+        let facade = RemoteCatalogFacade(catalog: RemoteHTTPServerTestCatalog(pendingTags: tags),
+            review: EmptyPersonalizationReviewPort(), onTagCommit: {
+                changes += 1
+                workspace.remoteTagsDidChange()
+            }, idempotency: makeIdempotencyStore(), hostAppVersion: "test", listenPort: 0)
+        let group = try await facade.createTagGroup(.init(operationID: UUID(), name: "旅行"))
+        let groupID = try XCTUnwrap(group.group?.id)
+        _ = try await facade.moveTag(tagID: tag.id, request: .init(operationID: UUID(), groupID: groupID))
+        let rename = RemoteRenameTagRequest(operationID: UUID(), name: "日落")
+        _ = try await facade.renameTag(tagID: tag.id, request: rename)
+        let replay = try await facade.renameTag(tagID: tag.id, request: rename)
+        XCTAssertTrue(replay.replayed)
+        for _ in 0..<50 where workspace.inspectorTags.first?.displayName != "日落" {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(changes, 3)
+        XCTAssertEqual(workspace.inspectorTags.first?.displayName, "日落")
+        XCTAssertTrue(workspace.tagGroupSections.contains { $0.group.id == groupID && $0.tags.first?.id == tag.id })
+        _ = try await facade.archiveTag(tagID: tag.id, request: .init(operationID: UUID()))
+        for _ in 0..<50 where !workspace.inspectorTags.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(changes, 4)
+        XCTAssertTrue(workspace.selectedTagFilterIDs.isEmpty)
+        XCTAssertTrue(workspace.inspectorTags.isEmpty)
+        XCTAssertEqual(workspace.selectedAssetIDs, [env.assetID])
+    }
+
     /// Driven only by the disposable simulator runner, with no Bonjour advertisement.
     @MainActor
     func testCompanionOfflineReviewAcrossProcesses() async throws {
@@ -2059,6 +2112,29 @@ final class RemoteHTTPServerTests: XCTestCase {
         defer { env.cleanup() }
         let (review, tag, jpeg, media) = try await Self.learnedReview(env: env)
         let tags = GRDBTagCatalogRepository(database: env.database)
+        let service = pairedWorkspaceService(env, tags: tags)
+        service.fixtureImages = try XCTUnwrap(media.images as? LibraryAssetImageLoader)
+        let workspace = LibraryWorkspaceModel(service: service, review: review, idlePrewarmInstallEventMonitor: false)
+        await workspace.start()
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApplication.shared.accessibilityAttributeValue(enhanced)
+        NSApplication.shared.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApplication.shared.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        let ui = SyntheticWindowControls()
+        let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 1320, height: 1040),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll · 合成图库"
+        window.contentView = NSHostingView(rootView: LibraryWorkspaceView(model: workspace, initialSelection: .all)
+            .environmentObject(ToolbarDisplayModeSettingsModel()))
+        window.orderBack(nil)
+        defer { window.close() }
+        try await ui.settle(900)
+        try await ui.press("显示检查器", in: window)
+        try await ui.press("000-candidate.jpg", in: window)
+        XCTAssertEqual(workspace.selectedAssetIDs, [env.assetID])
+        XCTAssertEqual(workspace.assetPendingSuggestions.map(\.tagID), [tag])
+        try ui.capture("mac-pending", window)
         let catalog = RemoteHTTPServerTestCatalog(pendingTags: tags, source: env.sourceID,
             thumbnailData: jpeg, originalAspectThumbnailData: jpeg, previewData: jpeg)
         let secure = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_QR"] == "1"
@@ -2068,7 +2144,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         let shares = try RemoteLocalLibrarySyncStore(hostID: run, storageURL: root.appendingPathComponent("shares.json"))
         let (server, _) = makeServer(port: port, catalog: catalog, review: review, pairingStore: pairing,
                                      localLibrarySyncStore: shares, hostID: run, identity: identity,
-                                     eventBroker: RemoteEventBroker(database: env.database))
+                                     eventBroker: RemoteEventBroker(database: env.database),
+                                     onTagCommit: { [weak workspace] in workspace?.remoteTagsDidChange() })
         let phoneFixture = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures
             .requireEncodedData(uti: UTType.jpeg.identifier, width: 373, height: 259)
         try phoneFixture.write(to: root.appendingPathComponent(run.uuidString + ".jpg"), options: .atomic)
@@ -2105,6 +2182,16 @@ final class RemoteHTTPServerTests: XCTestCase {
         try await server.startIsolatedForTests()
         try signal("restart")
         try await waitFor("applied")
+        let reject = "标记为不属于“海边”"
+        for _ in 0..<30 {
+            if ui.nodes(window).contains(where: { $0.accessibilityLabel?() == reject }) { break }
+            try await ui.settle(100)
+        }
+        XCTAssertEqual(workspace.selectedAssetIDs, [env.assetID])
+        XCTAssertEqual(workspace.items.first { $0.assetID == env.assetID }?.acceptedTagCount, 2)
+        XCTAssertEqual(workspace.inspectorTags.first { $0.id == tag }?.decision, .accepted)
+        XCTAssertTrue(workspace.assetPendingSuggestions.isEmpty)
+        try ui.capture("mac-accepted", window)
         let confirmed = try current()
         XCTAssertEqual(confirmed.matches.map(\.id), [env.assetID])
         XCTAssertEqual(confirmed.pendingCount, 0)
@@ -2128,7 +2215,10 @@ final class RemoteHTTPServerTests: XCTestCase {
         let decoded = try XCTUnwrap(CGImageSourceCreateWithURL(copy as CFURL, nil))
         XCTAssertNotNil(CGImageSourceCreateImageAtIndex(decoded, 0, nil))
         try LibraryDiscoveryTests.checkDecodeIfConfigured(copy)
-        _ = try tags.batchReject(tagID: tag, assetIDs: [env.assetID], timestampMs: 100)
+        try await ui.press(reject, in: window)
+        XCTAssertEqual(workspace.inspectorTags.first { $0.id == tag }?.decision, .rejected)
+        XCTAssertEqual(workspace.items.first { $0.assetID == env.assetID }?.acceptedTagCount, 1)
+        try ui.capture("mac-rejected", window)
         _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
         XCTAssertTrue(try current().matches.isEmpty)
         try signal("rejected")
@@ -3452,7 +3542,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         originalAssetOpener: (any LibraryOriginalAssetOpening)? = nil,
         hostID: UUID? = nil,
         identity: RemoteHostIdentity? = nil,
-        eventBroker: RemoteEventBroker = RemoteEventBroker()
+        eventBroker: RemoteEventBroker = RemoteEventBroker(),
+        onTagCommit: @escaping @MainActor @Sendable () -> Void = {}
     ) -> (RemoteHTTPServer, RemotePairingStore) {
         let store = pairingStore ?? makePairingStore(listenPort: Int(port))
         let facade = RemoteCatalogFacade(
@@ -3465,6 +3556,7 @@ final class RemoteHTTPServerTests: XCTestCase {
             sourceManagementCommands: sourceManagementCommands,
             storageMaintenanceCommands: storageMaintenanceCommands,
             workspaceNotices: workspaceNotices,
+            onTagCommit: onTagCommit,
             idempotency: makeIdempotencyStore(),
             hostAppVersion: hostAppVersion,
             listenPort: Int(port),
@@ -9482,6 +9574,27 @@ private final class RemoteHTTPServerTestCatalog: RemoteCatalogServing, @unchecke
 
     func listTags() throws -> [TagListItem] {
         try pendingTags?.listTags(includeArchived: false) ?? []
+    }
+
+    func createTagGroup(rawName: String) throws -> TagGroupListItem {
+        guard let pendingTags else { throw CatalogQueryError.notFound }
+        return try pendingTags.createTagGroup(rawName: rawName, timestampMs: 3)
+    }
+
+    func moveTag(tagID: UUID, toGroupID: UUID) throws -> TagListItem {
+        guard let pendingTags else { throw CatalogQueryError.notFound }
+        return try pendingTags.moveTag(tagID: tagID, toGroupID: toGroupID, timestampMs: 4)
+    }
+
+    func renameTag(tagID: UUID, rawName: String) throws -> TagListItem {
+        guard let pendingTags else { throw CatalogQueryError.notFound }
+        _ = try pendingTags.renameTag(tagID: tagID, rawName: rawName, timestampMs: 5)
+        return try XCTUnwrap(listTags().first { $0.id == tagID })
+    }
+
+    func archiveTag(tagID: UUID) throws {
+        guard let pendingTags else { throw CatalogQueryError.notFound }
+        _ = try pendingTags.archiveTag(tagID: tagID, timestampMs: 6)
     }
 
     func installPresetTags() throws -> TagPresetInstallResult {
