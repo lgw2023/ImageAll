@@ -1958,60 +1958,94 @@ private extension TrainingRunState {
     }
 }
 
-private struct TagFeedbackSheet: View {
+struct TagFeedbackSheet: View {
     @ObservedObject var model: LibraryWorkspaceModel
     @Environment(\.dismiss) private var dismiss
     @State private var tag: UUID?
-    @State private var busy = false
+    @State private var generateMissing = false
+    @State private var task: Task<Void, Never>?
     @State private var report: FeedbackEvaluation.Report?
     @State private var message = ""
+
+    init(model: LibraryWorkspaceModel, tagID: UUID? = nil) {
+        self.model = model
+        _tag = State(initialValue: tagID)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("比较反馈效果 · 照片").font(.title2.bold())
-            Text("用现有人工标注回放「正反样本对比」。每类从最近 96 条中取已有特征的照片，固定留出相同数量的接受和拒绝样本。两次训练均不使用留出照片。")
-            Text("采用当前建议阈值，对比加入近期标注前后各自最新的正反样本，每类最多 12 项。不会发布模型或更改标签。")
-                .foregroundStyle(.secondary)
+            Text("回放「正反样本对比」。从全部活跃来源中取最近接受和拒绝的照片各最多 96 张，留出同样多的正反样本检验结果。两轮训练都不使用这些留出的照片。")
             Picker("个人标签", selection: $tag) {
                 Text("请选择").tag(nil as UUID?)
                 ForEach(model.tags.filter { $0.state == .active }) { Text($0.displayName).tag(Optional($0.id)) }
-            }.disabled(busy).onChange(of: tag) { report = nil; message = "" }
+            }.disabled(task != nil).onChange(of: tag) { report = nil; message = "" }
+            Toggle("从本机照片补算缺少的特征", isOn: $generateMissing)
+                .disabled(task != nil).onChange(of: generateMissing) { report = nil; message = "" }
+            Text(generateMissing ? "读取本机可用照片，保存特征缓存。不会下载原件、修改标注或发布模型。"
+                 : "只使用已有的本机特征缓存。每轮训练取当时最新的正反样本各最多 12 张。")
+                .foregroundStyle(.secondary)
             if let report {
-                Text("留出 \(report.heldOut) 张 · 近期反馈前后对照").font(.headline)
-                Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 8) {
-                    GridRow { Text("阶段"); Text("训练样本"); Text("前 20 条内命中"); Text("总建议") }
-                    scoreRow("之前", report.initialTraining, report.before)
-                    scoreRow("之后", report.finalTraining, report.after)
+                Divider()
+                Text("留出 \(report.heldOut) 张 · 新增 \(report.added) 条反馈 · 跳过 \(report.skipped) 张").font(.headline)
+                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
+                    GridRow { Text("阶段"); Text("训练样本"); Text("前 20 条命中"); Text("总建议"); Text("误报"); Text("漏报"); Text("正确") }
+                    scoreRow("之前", report.initialTraining, report.before, report.heldOut)
+                    scoreRow("之后", report.finalTraining, report.after, report.heldOut)
                 }.monospacedDigit()
-                Text("仅代表本次留出集，建议不足 20 条时按实际条数计算。").font(.caption)
+                let gain = report.before.errors - report.after.errors
+                Text(gain == 0 ? "两轮判断正确的照片数量相同。" : "加入近期反馈后，判断正确的照片\(gain > 0 ? "增加" : "减少")了 \(abs(gain)) 张。")
+                    .fontWeight(.medium)
+                Text("两轮使用当前阈值 \(report.threshold.formatted())。误报指建议了你拒绝的标签，漏报指未建议你接受的标签。正确数按全部留出照片计算，结果仅代表这批样本。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
             HStack {
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(busy ? "计算中…" : "开始比较") {
-                    guard let tag else { return }
-                    busy = true
-                    report = nil
-                    message = ""
-                    Task {
-                        defer { busy = false }
-                        do { report = try await model.compareTagFeedback(tag) }
-                        catch PersonalizedSuggestionError.insufficientSamples {
-                            message = "样本不足。需要接受和拒绝各至少 4 张有特征缓存的照片，且较早一批要能提供各 2 张训练样本。可先运行正反样本对比。"
-                        } catch { message = "读取特征或计算失败，请核对来源和特征缓存。" }
-                    }
-                }.disabled(busy || tag == nil)
+                if let task {
+                    ProgressView().controlSize(.small)
+                    Button("停止比较") { task.cancel() }
+                } else {
+                    Button("开始比较") { start() }.disabled(tag == nil)
+                }
             }
-        }.padding(24).frame(width: 520).fixedSize(horizontal: false, vertical: true)
+        }.padding(24).frame(width: 608).fixedSize(horizontal: false, vertical: true)
+            .onDisappear { task?.cancel() }
     }
 
-    private func scoreRow(_ title: String, _ size: Int, _ score: FeedbackEvaluation.Score) -> some View {
+    private func start() {
+        guard let tag, task == nil else { return }
+        report = nil
+        message = ""
+        task = Task {
+            defer { task = nil }
+            do {
+                let result = try await model.compareTagFeedback(tag, generateMissing: generateMissing)
+                try Task.checkCancellation()
+                report = result
+            } catch is CancellationError {
+                message = "已停止，已生成的特征可供下次使用。"
+            } catch let FeedbackEvaluation.Unavailable.labels(accepted, rejected) {
+                message = "可用照片中已接受 \(accepted) 张、拒绝 \(rejected) 张。请先分别标注至少 4 张。"
+            } catch let FeedbackEvaluation.Unavailable.features(accepted, rejected, skipped) {
+                message = "有特征的照片中已接受 \(accepted) 张、拒绝 \(rejected) 张，每类至少需要 4 张。跳过 \(skipped) 张。"
+                    + (generateMissing ? "请检查来源与本机可用状态。" : "可勾选补算后再比较。")
+            } catch PersonalizedSuggestionError.insufficientSamples {
+                message = "还不能按时间分成两轮。扣除留出照片后，较早一批需要接受、拒绝各 2 张，并有后续反馈可比较。"
+            } catch { message = "读取特征或计算失败，请核对来源和特征缓存。" }
+        }
+    }
+
+    private func scoreRow(_ title: String, _ size: Int, _ score: FeedbackEvaluation.Score, _ total: Int) -> some View {
         GridRow {
             Text(title)
             Text(String(size))
             Text(score.evaluated == 0 ? "无建议" : "\(score.hits) / \(score.evaluated)")
             Text(String(score.suggestions))
+            Text(String(score.falsePositives))
+            Text(String(score.falseNegatives))
+            Text("\(total - score.errors) / \(total)")
         }
     }
 }

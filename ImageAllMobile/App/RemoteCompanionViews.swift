@@ -3988,25 +3988,23 @@ private struct RemoteThumbnailView: View {
     let isSelected: Bool
 
     var body: some View {
-        Group {
+        Color.secondary.opacity(0.14)
+        .aspectRatio(1, contentMode: .fit)
+        .overlay {
             if let data, let image = UIImage(data: data) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
             } else {
-                Color.secondary.opacity(0.14)
-                    .overlay {
-                        Text(placeholder)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .padding(6)
-                    }
+                Text(placeholder)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(6)
             }
         }
-        .frame(maxWidth: .infinity)
-        .aspectRatio(1, contentMode: .fit)
         .clipped()
+        .contentShape(Rectangle())
         .overlay {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
@@ -4626,7 +4624,11 @@ struct PairedReviewProbeView: View {
                 model.discoveredHosts = [.init(name: offer.hostDisplayName, domain: "local.", host: "127.0.0.1",
                     port: offer.listenPort, protocolVersion: offer.protocolVersion, hostID: id)]
                 await model.pairUsingScannedPayload(payload)
-                try await waitFor("加载建议") { model.canSendCommands && model.reviewOverview?.tags.first?.canReview == true }
+                try await waitFor("加载建议") {
+                    model.canSendCommands && model.reviewOverview?.tags.contains {
+                        $0.displayName == "海边" && $0.canReview && $0.pendingSuggestionCount == 1
+                    } == true
+                }
                 guard let tag = model.tags.first(where: { $0.displayName == "海边" }),
                       model.hasStoredPairing, model.capabilities?.hostID == id else { throw CancellationError() }
                 connected = model
@@ -4635,8 +4637,9 @@ struct PairedReviewProbeView: View {
                 let item = model.reviewItems[0]
                 step = "打开预览"
                 await model.loadPreview(assetID: item.assetID)
-                guard model.previewDetail?.assetID == item.assetID,
+                guard item.fileName == "000-candidate.jpg", model.previewDetail?.assetID == item.assetID,
                       model.previewData.flatMap({ UIImage(data: $0) }) != nil else { throw CancellationError() }
+                defaults.set(item.assetID.uuidString, forKey: "reviewCandidate")
                 model.toggleReviewSelection(item.assetID)
                 try signal("loaded")
                 try await waitFor("等待断线") { model.canQueueReview }
@@ -4657,7 +4660,9 @@ struct PairedReviewProbeView: View {
                 try await waitFor("恢复后自动同步") {
                     model.canSendCommands && model.offlineReviews.isEmpty && !model.sendingOfflineReviews
                 }
-                guard model.capabilities?.hostID == id, let asset = model.assets.first else { throw CancellationError() }
+                guard model.capabilities?.hostID == id,
+                      let asset = model.assets.first(where: { $0.id.uuidString == defaults.string(forKey: "reviewCandidate") })
+                else { throw CancellationError() }
                 connected = model
                 step = "读取手机确认结果"
                 await model.loadPreview(assetID: asset.id)

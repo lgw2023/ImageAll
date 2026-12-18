@@ -1616,6 +1616,7 @@ private struct ReviewTagOverviewCard: View {
     @ObservedObject var model: LibraryWorkspaceModel
     let overview: SuggestionTagOverview
     let onOpenQueue: (UUID, String) -> Void
+    @State private var showingFeedback = false
     private var showsGenerationControls: Bool { model.expandedReviewTagIDs.contains(overview.id) }
     private func toggleExpanded() {
         if showsGenerationControls { model.expandedReviewTagIDs.remove(overview.id) }
@@ -1657,6 +1658,14 @@ private struct ReviewTagOverviewCard: View {
             .controlSize(.regular)
 
             ReviewTagGenerateActions(model: model, overview: overview)
+
+            if model.selectedMediaKind == .image {
+                Button("比较反馈效果") { showingFeedback = true }
+                    .accessibilityLabel("比较\(overview.displayName)的反馈效果")
+                    .sheet(isPresented: $showingFeedback) {
+                        TagFeedbackSheet(model: model, tagID: overview.id)
+                    }
+            }
 
             if showsGenerationControls {
                 Divider()

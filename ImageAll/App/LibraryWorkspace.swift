@@ -4872,10 +4872,15 @@ final class LibraryWorkspaceModel: ObservableObject {
         }
     }
 
-    func compareTagFeedback(_ tag: UUID) async throws -> FeedbackEvaluation.Report {
+    func compareTagFeedback(_ tag: UUID, generateMissing: Bool = false) async throws -> FeedbackEvaluation.Report {
         guard let discovery, let idleFeaturePrintCache else { throw PersonalizedSuggestionError.insufficientSamples }
         let evaluator = FeedbackEvaluation(database: discovery.catalog.database, cache: idleFeaturePrintCache)
-        return try await Self.offMain(priority: .userInitiated) { try evaluator.evaluate(tag: tag) }
+        let worker = Task.detached(priority: .userInitiated) {
+            try evaluator.evaluate(tag: tag, generateMissing: generateMissing)
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: { worker.cancel() }
     }
 
     func refreshTrainingWorkspace(

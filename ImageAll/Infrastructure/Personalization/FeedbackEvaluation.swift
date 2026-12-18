@@ -13,6 +13,13 @@ struct FeedbackEvaluation: Sendable {
         let hits: Int
         let evaluated: Int
         let suggestions: Int
+        let falsePositives: Int
+        let falseNegatives: Int
+        var errors: Int { falsePositives + falseNegatives }
+    }
+    enum Unavailable: Error {
+        case labels(accepted: Int, rejected: Int)
+        case features(accepted: Int, rejected: Int, skipped: Int)
     }
     struct Report: Sendable {
         let heldOut: Int
@@ -20,12 +27,15 @@ struct FeedbackEvaluation: Sendable {
         let finalTraining: Int
         let before: Score
         let after: Score
+        let skipped: Int
+        let added: Int
+        let threshold: Double
     }
 
     let database: CatalogDatabase
     let cache: any SyncFeatureVectorLoading
 
-    func evaluate(tag: UUID) throws -> Report {
+    func evaluate(tag: UUID, generateMissing: Bool = false) throws -> Report {
         let rows = try database.pool.read { db in
             try Row.fetchAll(db, sql: """
                 WITH recent AS (
@@ -41,22 +51,39 @@ struct FeedbackEvaluation: Sendable {
                 SELECT * FROM recent WHERE n <= 96 ORDER BY updated_at_ms, id
                 """, arguments: [tag.uuidString.lowercased()])
         }
+        let accepted = rows.filter { $0["decision"] as String == "accepted" }.count
+        guard min(accepted, rows.count - accepted) >= 4 else {
+            throw Unavailable.labels(accepted: accepted, rejected: rows.count - accepted)
+        }
         var samples = [Sample]()
         for row in rows {
             try Task.checkCancellation()
-            guard let id = UUID(uuidString: row["id"]),
-                  let feature = try? cache.loadCachedSync(assetID: id),
-                  feature.identity.contentRevision == row["content_revision"] as Int else { continue }
+            guard let id = UUID(uuidString: row["id"]) else { continue }
+            let payload: FeatureVectorPayload?
+            do {
+                payload = generateMissing ? try cache.loadOrGenerateSync(assetID: id) : try cache.loadCachedSync(assetID: id)
+            } catch let error as FeaturePrintError {
+                switch error {
+                case .cacheUnsafePath, .cachePersistenceFailed: throw error
+                default: continue
+                }
+            }
+            guard let feature = payload, feature.identity.contentRevision == row["content_revision"] as Int else { continue }
             try PersonalizedSuggestionScoringCore.validateIdentity(feature, assetID: id)
             samples.append(Sample(id: id, updated: row["updated_at_ms"], accepted: row["decision"] as String == "accepted",
                                   values: try PersonalizedSuggestionScoringCore.decode(feature)))
         }
+        try Task.checkCancellation()
+        let usable = samples.filter(\.accepted).count
+        guard min(usable, samples.count - usable) >= 4 else {
+            throw Unavailable.features(accepted: usable, rejected: samples.count - usable, skipped: rows.count - samples.count)
+        }
         let threshold = try GRDBSuggestionThresholdRepository(database: database)
             .effectiveMinScore(tagID: tag, method: .featureKnn)
-        return try Self.compare(samples, threshold: threshold)
+        return try Self.compare(samples, threshold: threshold, skipped: rows.count - samples.count)
     }
 
-    static func compare(_ samples: [Sample], threshold: Double) throws -> Report {
+    static func compare(_ samples: [Sample], threshold: Double, skipped: Int = 0) throws -> Report {
         let positives = samples.filter(\.accepted)
         let negatives = samples.filter { !$0.accepted }
         guard min(positives.count, negatives.count) >= 4,
@@ -72,7 +99,7 @@ struct FeedbackEvaluation: Sendable {
         let test = (held(positives) + held(negatives)).sorted { $0.id.uuidString < $1.id.uuidString }
         let excluded = Set(test.map(\.id))
         let pool = samples.filter { !excluded.contains($0.id) }.sorted {
-            $0.updated == $1.updated ? $0.id.uuidString < $1.id.uuidString : $0.updated < $1.updated
+            $0.updated == $1.updated ? $0.id.uuidString > $1.id.uuidString : $0.updated < $1.updated
         }
         guard let cutoff = Set(pool.map(\.updated)).sorted().dropLast().reversed().first(where: { time in
             let earlier = pool.filter { $0.updated <= time }
@@ -90,12 +117,15 @@ struct FeedbackEvaluation: Sendable {
                 if score > threshold { ranked.append((score, sample.accepted)) }
             }
             let top = ranked.sorted { $0.score > $1.score }.prefix(20)
+            let hits = ranked.filter(\.accepted).count
             return (pos.count + neg.count, Score(hits: top.filter(\.accepted).count,
-                                                 evaluated: top.count, suggestions: ranked.count))
+                evaluated: top.count, suggestions: ranked.count, falsePositives: ranked.count - hits,
+                falseNegatives: count - hits))
         }
         let before = evaluate(pool.filter { $0.updated <= cutoff })
         let after = evaluate(pool)
         return Report(heldOut: test.count, initialTraining: before.0, finalTraining: after.0,
-                      before: before.1, after: after.1)
+                      before: before.1, after: after.1, skipped: skipped,
+                      added: pool.filter { $0.updated > cutoff }.count, threshold: threshold)
     }
 }

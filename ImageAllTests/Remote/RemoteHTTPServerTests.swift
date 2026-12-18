@@ -1871,7 +1871,88 @@ final class RemoteHTTPServerTests: XCTestCase {
     }
 
     #if DEBUG
+    /// Index distinct synthetic JPEGs through the same folder reconciliation used by the workspace.
+    /// The held-back camera frame is not labelled or used in the training set.
+    private static func learnedReview(env: DerivedImageTestSupport.TempEnvironment) async throws
+        -> (review: PersonalizationReviewService, tag: UUID, candidate: Data, media: TimeStoryProductionMedia) {
+        typealias Fixtures = DerivedImageTestSupport.DerivedImageRenderingTestFixtures
+        for i in 0..<10 {
+            let image = i.isMultiple(of: 2)
+                ? Fixtures.makeQuadrantImage(width: 256 + i, height: 192 + i)
+                : Fixtures.makeHorizontalStripeImage(width: 256 + i, height: 192 + i)
+            _ = try env.writeSource(relativePath: "sample-\(i).jpg",
+                contents: Fixtures.encodeImage(image, uti: UTType.jpeg.identifier))
+        }
+        let jpeg = try Fixtures.encodeImage(Fixtures.makeQuadrantImage(width: 270, height: 196),
+                                             uti: UTType.jpeg.identifier)
+        try await env.seedViaProductionReconcile(relativePath: "000-candidate.jpg", contents: jpeg)
+        let photos = try await env.database.pool.write { db -> [String] in
+            try db.execute(sql: "UPDATE asset SET media_created_at_ms = 1770000000000 WHERE id = ?",
+                           arguments: [env.assetID.uuidString.lowercased()])
+            return try String.fetchAll(db, sql: "SELECT id FROM asset WHERE file_name LIKE 'sample-%' ORDER BY file_name")
+        }
+        XCTAssertEqual(photos.count, 10)
+        let tags = GRDBTagCatalogRepository(database: env.database)
+        let beach = try tags.createTag(rawName: "海边", timestampMs: 1)
+        let country = try tags.createTag(rawName: "泰国", timestampMs: 1)
+        _ = try tags.batchAccept(tagID: country.id, assetIDs: [env.assetID], timestampMs: 2)
+        for (i, raw) in photos.enumerated() {
+            let id = try XCTUnwrap(UUID(uuidString: raw))
+            if i.isMultiple(of: 2) {
+                _ = try tags.batchAccept(tagID: beach.id, assetIDs: [id], timestampMs: Int64(i + 3))
+            } else {
+                _ = try tags.batchReject(tagID: beach.id, assetIDs: [id], timestampMs: Int64(i + 3))
+            }
+        }
+
+        let clock = FixedJobClock(nowMs: SystemJobClock().nowMs)
+        let (files, bookmark) = env.makeService(clock: clock)
+        let access = FolderReconcileSourceAccessService(repository: .init(database: env.database),
+            bookmarkPort: bookmark, rootValidator: FolderRootValidator(), clock: clock)
+        let features = FeaturePrintCacheService(database: env.database, cachesDirectory: env.cachesDirectory,
+                                               sourceAccess: access, clock: clock)
+        let evaluation = FeedbackEvaluation(database: env.database, cache: features)
+        do {
+            _ = try evaluation.evaluate(tag: beach.id)
+            XCTFail("Cache-only comparison generated features")
+        } catch FeedbackEvaluation.Unavailable.features(let positives, let negatives, let skipped) {
+            XCTAssertEqual(positives + negatives, 0)
+            XCTAssertEqual(skipped, 10)
+        }
+        let comparison = try evaluation.evaluate(tag: beach.id, generateMissing: true)
+        XCTAssertEqual(comparison.skipped, 0)
+        XCTAssertEqual(comparison.heldOut, 2)
+        XCTAssertEqual(comparison.after.errors, 0)
+        let cached = try evaluation.evaluate(tag: beach.id)
+        XCTAssertEqual(cached.before, comparison.before)
+        XCTAssertEqual(cached.after, comparison.after)
+        print("Vision holdout \(cached.heldOut), training \(cached.initialTraining) -> \(cached.finalTraining), errors \(cached.before.errors) -> \(cached.after.errors)")
+        XCTAssertNil(try features.loadCachedSync(assetID: env.assetID))
+
+        let queue = JobTestSupport.makeQueue(database: env.database, nowMs: clock.nowMs)
+        let thresholds = GRDBSuggestionThresholdRepository(database: env.database)
+        let handler = FullLibrarySuggestionsHandler(dependencies: .init(database: env.database, queue: queue,
+            featureLoader: features, clock: clock, minimumScoreForTag: {
+                try thresholds.effectiveMinScore(tagID: $0, method: .featureKnn)
+            }))
+        let coordinator = JobExecutionCoordinator(queue: queue, registry: MultiJobHandlerRegistry(handlers: [handler]),
+            leaseContextProvider: GRDBJobLeaseContextProvider(queue: queue))
+        let review = PersonalizationReviewService(database: env.database, queue: queue,
+            executionCoordinator: coordinator, tags: tags, clock: clock)
+        let job = try review.enqueueFullLibrarySuggestions(tagID: beach.id, mode: .generate)
+        XCTAssertTrue(try review.runPendingSuggestionJobs(maxSteps: 10))
+        XCTAssertEqual(try queue.fetchJob(id: job).state, .completed)
+        let page = try review.fetchReviewQueue(tagID: beach.id, cursor: nil, limit: 10)
+        XCTAssertEqual(page.items.map(\.assetID), [env.assetID])
+        let images = DerivedImageTestSupport.makeLibraryAssetImageLoader(
+            database: env.database, fileImages: files, maximumConcurrentLoads: 2)
+        let media = TimeStoryProductionMedia(images: images, videos: FolderVideoAnalysisService(
+            database: env.database, sourceAccess: access, clock: clock))
+        return (review, beach.id, jpeg, media)
+    }
+
     /// Driven only by the disposable simulator runner, with no Bonjour advertisement.
+    @MainActor
     func testCompanionOfflineReviewAcrossProcesses() async throws {
         guard let raw = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_RUN"],
               let run = UUID(uuidString: raw) else { throw XCTSkip("Requires the isolated simulator runner") }
@@ -1893,17 +1974,10 @@ final class RemoteHTTPServerTests: XCTestCase {
         let port = UInt16.random(in: 19_000...29_000)
         let env = try DerivedImageTestSupport.TempEnvironment(label: "paired-simulator")
         defer { env.cleanup() }
-        let jpeg = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures.metadataSentinelJPEGData()
-        try env.seedAvailableAsset(contents: jpeg)
+        let (review, tag, jpeg, media) = try await Self.learnedReview(env: env)
         let tags = GRDBTagCatalogRepository(database: env.database)
-        let tag = try await seedPendingBeach(env: env, tags: tags)
         let catalog = RemoteHTTPServerTestCatalog(pendingTags: tags, source: env.sourceID,
             thumbnailData: jpeg, originalAspectThumbnailData: jpeg, previewData: jpeg)
-        let queue = JobTestSupport.makeQueue(database: env.database)
-        let coordinator = JobExecutionCoordinator(queue: queue, registry: MultiJobHandlerRegistry(handlers: []),
-            leaseContextProvider: GRDBJobLeaseContextProvider(queue: queue))
-        let review = PersonalizationReviewService(database: env.database, queue: queue,
-            executionCoordinator: coordinator, tags: tags, clock: SystemJobClock())
         let pairing = makePairingStore(hostID: run, listenPort: Int(port))
         let shares = try RemoteLocalLibrarySyncStore(hostID: run, storageURL: root.appendingPathComponent("shares.json"))
         let (server, _) = makeServer(port: port, catalog: catalog, review: review, pairingStore: pairing,
@@ -1911,10 +1985,24 @@ final class RemoteHTTPServerTests: XCTestCase {
         let phoneFixture = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures
             .requireEncodedData(uti: UTType.jpeg.identifier, width: 373, height: 259)
         try phoneFixture.write(to: root.appendingPathComponent(run.uuidString + ".jpg"), options: .atomic)
-        let plan = try SemanticFilters.parse(Data(#"{"year":2026,"tag":"海边"}"#.utf8))
+        let plan = try SemanticFilters.parse(Data(#"{"year":2026,"country":"泰国","tag":"海边"}"#.utf8))
         let query = LibraryDiscovery(database: env.database)
         func current() throws -> DiscoveryResult { try query.search(plan, source: env.sourceID) }
-        XCTAssertEqual(try current().pendingCount, 1)
+        let session = DiscoverySession(catalog: query, media: media)
+        session.choose(env.sourceID)
+        try session.start()
+        defer { session.revoke() }
+        for _ in 0..<100 where session.grant == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let grant = try XCTUnwrap(session.grant)
+        func checkAgent(matches: Int, pending: Int) async throws {
+            let answer = try await LibraryDiscoveryTests.runAgent(grant: grant,
+                args: ["query", "--year", "2026", "--country", "泰国", "--tag", "海边"])
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(answer.utf8)) as? [String: Any])
+            XCTAssertEqual((body["matches"] as? [Any])?.count, matches)
+            XCTAssertEqual(session.result.matches.map(\.id), try current().matches.map(\.id))
+            XCTAssertEqual(session.result.pendingCount, pending)
+        }
+        try await checkAgent(matches: 1, pending: 1)
         try await server.startIsolatedForTests()
         defer { Task { await server.stop() } }
         let offer = await pairing.issueOffer()
@@ -1929,11 +2017,36 @@ final class RemoteHTTPServerTests: XCTestCase {
         let confirmed = try current()
         XCTAssertEqual(confirmed.matches.map(\.id), [env.assetID])
         XCTAssertEqual(confirmed.pendingCount, 0)
+        try await checkAgent(matches: 1, pending: 0)
+        session.selected = [env.assetID]
+        session.allow(.preview)
+        let delivery = ["delivery", root.path]
+        _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
+        let previews = try await LibraryDiscoveryTests.runAgent(grant: grant, args: ["preview", root.path])
+        session.allow(.delivery)
+        let copies = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery)
+        func singleFile(_ json: String) throws -> [String: String] {
+            let files = try JSONDecoder().decode([[String: String]].self, from: Data(json.utf8))
+            XCTAssertEqual(files.count, 1)
+            return try XCTUnwrap(files.first)
+        }
+        let thumbnail = try singleFile(previews)
+        let delivered = try singleFile(copies)
+        XCTAssertEqual(try XCTUnwrap(thumbnail["ref"]), delivered["ref"])
+        let copy = URL(fileURLWithPath: try XCTUnwrap(delivered["path"]))
+        let decoded = try XCTUnwrap(CGImageSourceCreateWithURL(copy as CFURL, nil))
+        XCTAssertNotNil(CGImageSourceCreateImageAtIndex(decoded, 0, nil))
+        try LibraryDiscoveryTests.checkDecodeIfConfigured(copy)
         _ = try tags.batchReject(tagID: tag, assetIDs: [env.assetID], timestampMs: 100)
+        _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
         XCTAssertTrue(try current().matches.isEmpty)
         try signal("rejected")
         try await waitFor("received")
-        XCTAssertTrue(try current().matches.isEmpty)
+        let update = try review.enqueueFullLibrarySuggestions(tagID: tag, mode: .update)
+        XCTAssertTrue(try review.runPendingSuggestionJobs(maxSteps: 10))
+        XCTAssertEqual(try review.queue.fetchJob(id: update).state, .completed)
+        XCTAssertTrue(try review.fetchReviewQueue(tagID: tag, cursor: nil, limit: 10).items.isEmpty)
+        try await checkAgent(matches: 0, pending: 0)
 
         // Reverse direction. A phone-only asset must stay out of the Mac asset table.
         try await waitFor("shared")
@@ -1950,7 +2063,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(CGImageSourceGetType(image) as String?, UTType.jpeg.identifier)
         XCTAssertNotNil(CGImageSourceCreateImageAtIndex(image, 0, nil))
         let ids = try await env.database.pool.read { db in try String.fetchAll(db, sql: "SELECT id FROM asset") }
-        XCTAssertEqual(ids, [env.assetID.uuidString.lowercased()])
+        XCTAssertEqual(ids.count, 11)
+        XCTAssertFalse(ids.contains(fact.assetID.uuidString.lowercased()))
         _ = try await shares.setTagDecisionFromMac(deviceID: projection.deviceID, assetID: fact.assetID,
             tagID: fact.tagID, decision: .rejected, expectedRevision: fact.revision,
             expectedInstallID: projection.installID, expectedSourceEpoch: projection.sourceEpoch,

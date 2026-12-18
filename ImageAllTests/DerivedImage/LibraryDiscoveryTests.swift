@@ -42,6 +42,27 @@ final class LibraryDiscoveryTests: XCTestCase {
 }
 
 extension LibraryDiscoveryTests {
+    static func runAgent(grant token: String, args: [String], valid: Bool = true) async throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let script = root.appendingPathComponent("scripts/imageall_agent.py")
+        let (code, text) = try await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.environment = ["IMAGEALL_GRANT": token, "PATH": "/usr/bin:/bin"]
+            process.arguments = [script.path] + args
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            try process.run()
+            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: bytes, as: UTF8.self))
+        }.value
+        XCTAssertEqual(code == 0, valid, text)
+        return text
+    }
+
     @MainActor
     func testLocalAgentAndViewerShareCatalogAndRevoke() async throws {
         for video in [false, true] { try await exerciseDelivery(video: video) }
@@ -76,23 +97,8 @@ extension LibraryDiscoveryTests {
         defer { session.revoke() }
         for _ in 0..<100 where session.grant == nil { try await Task.sleep(for: .milliseconds(50)) }
         let token = try XCTUnwrap(session.grant)
-        let script = root.appendingPathComponent("scripts/imageall_agent.py")
         func run(_ args: [String], valid: Bool = true) async throws -> String {
-            let (code, text) = try await Task.detached {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-                process.environment = ["IMAGEALL_GRANT": token, "PATH": "/usr/bin:/bin"]
-                process.arguments = [script.path] + args
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-                try process.run()
-                let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                return (process.terminationStatus, String(decoding: bytes, as: UTF8.self))
-            }.value
-            XCTAssertEqual(code == 0, valid, text)
-            return text
+            try await Self.runAgent(grant: token, args: args, valid: valid)
         }
         let tags = GRDBTagCatalogRepository(database: env.database)
         let beach = try tags.createTag(rawName: "海边", timestampMs: 100)
@@ -152,15 +158,7 @@ extension LibraryDiscoveryTests {
         let copy = URL(fileURLWithPath: try XCTUnwrap(entries.first?["path"]))
         if video { XCTAssertEqual(try Data(contentsOf: copy), original) }
         else { XCTAssertNotNil(NSImage(contentsOf: copy)) }
-        if let executable = ProcessInfo.processInfo.environment["IMAGEALL_TEST_FFMPEG"] {
-            let decoder = Process()
-            decoder.executableURL = URL(fileURLWithPath: executable)
-            decoder.environment = ["PATH": "/usr/bin:/bin"]
-            decoder.arguments = ["-v", "error", "-xerror", "-nostdin", "-i", copy.path, "-f", "null", "-"]
-            try decoder.run()
-            decoder.waitUntilExit()
-            XCTAssertEqual(decoder.terminationStatus, 0)
-        }
+        try Self.checkDecodeIfConfigured(copy)
         _ = try tags.batchReject(tagID: beach.id, assetIDs: [env.assetID], timestampMs: 300)
         _ = try await run(["delivery", env.root.path], valid: false)
         _ = try await run(query)
@@ -177,6 +175,17 @@ extension LibraryDiscoveryTests {
         _ = try await run(query, valid: false)
         XCTAssertEqual(try Data(contentsOf: file), original)
     }
+
+    static func checkDecodeIfConfigured(_ copy: URL) throws {
+        guard let executable = ProcessInfo.processInfo.environment["IMAGEALL_TEST_FFMPEG"] else { return }
+        let decoder = Process()
+        decoder.executableURL = URL(fileURLWithPath: executable)
+        decoder.environment = ["PATH": "/usr/bin:/bin"]
+        decoder.arguments = ["-v", "error", "-xerror", "-nostdin", "-i", copy.path, "-f", "null", "-"]
+        try decoder.run()
+        decoder.waitUntilExit()
+        XCTAssertEqual(decoder.terminationStatus, 0)
+    }
 }
 
 extension LibraryDiscoveryTests {
@@ -192,8 +201,8 @@ extension LibraryDiscoveryTests {
         XCTAssertEqual(report.heldOut, 2)
         XCTAssertEqual(report.initialTraining, 4)
         XCTAssertEqual(report.finalTraining, 6)
-        XCTAssertEqual(report.before, .init(hits: 1, evaluated: 2, suggestions: 2))
-        XCTAssertEqual(report.after, .init(hits: 1, evaluated: 1, suggestions: 1))
+        XCTAssertEqual(report.before, .init(hits: 1, evaluated: 2, suggestions: 2, falsePositives: 1, falseNegatives: 0))
+        XCTAssertEqual(report.after, .init(hits: 1, evaluated: 1, suggestions: 1, falsePositives: 0, falseNegatives: 0))
         XCTAssertThrowsError(try FeedbackEvaluation.compare(Array(samples.dropLast()), threshold: 0))
     }
 }
