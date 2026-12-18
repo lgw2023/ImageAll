@@ -367,7 +367,7 @@ struct RemotePhoneLibraryView: View {
     @State private var collectionRenameChoice: CollectionChoice?
     @State private var collectionRenameProjection: RemoteLocalLibrarySyncStore.Projection?
     @State private var renamedCollectionName = ""
-    @State private var sourceLinks: [UUID: PhoneArchiveSourceLink] = [:]
+    @State private var sourceLinks: [UUID: PhoneArchiveSourceLink]?
     @State private var archiveLinkError: String?
 
     private var currentProjection: RemoteLocalLibrarySyncStore.Projection {
@@ -489,7 +489,7 @@ struct RemotePhoneLibraryView: View {
                                               sequence: currentProjection.snapshotSequence, asset: projected.id,
                                               actions: actions)
                     }
-                    if let link = sourceLinks[projected.id] {
+                    if let link = sourceLinks?[projected.id] {
                         if link.matches(projected.asset) {
                             HStack {
                                 Label("Mac 已入库归档 · 打开前复验", systemImage: "archivebox.fill")
@@ -507,6 +507,11 @@ struct RemotePhoneLibraryView: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
+                    } else if sourceLinks != nil {
+                        Text("未找到匹配的 Mac 入库归档")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("shared-phone.unlinked")
                     }
                     if projected.lastVisibleSnapshotSequence < currentProjection.snapshotSequence {
                         Text("保留上次可见记录；可能是权限、离线或来源变化，不代表照片已删除")
@@ -668,22 +673,23 @@ struct RemotePhoneLibraryView: View {
     }
 
     private func refreshArchiveLinks() async {
+        sourceLinks = nil
         guard let importer = PhoneArchiveImportProcessHolder.importer() else {
-            sourceLinks = [:]
             archiveLinkError = "图库尚未就绪，暂不能核对 Mac 归档状态。"
             return
         }
-        await archiveModel.refresh()
         do {
-            sourceLinks = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
+            let links = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
                 try importer.sourceLinks(
                     sourceInstallID: projection.installID,
                     sourceEpoch: projection.sourceEpoch
                 )
             }
+            if !links.isEmpty { await archiveModel.refresh() }
+            guard !Task.isCancelled else { return }
+            sourceLinks = links
             archiveLinkError = nil
         } catch {
-            sourceLinks = [:]
             archiveLinkError = "核对 Mac 归档身份失败：\(error.localizedDescription)"
         }
     }

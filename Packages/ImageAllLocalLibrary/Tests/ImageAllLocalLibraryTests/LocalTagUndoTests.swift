@@ -77,3 +77,22 @@ private func staleTagUndoNeverOverwritesNewerState(change: UndoChange) async thr
     #expect(try await store.pendingOperations().count == before)
     #expect(try await store.tagUndoCandidates(assetID: asset.id)[tag] != undo)
 }
+
+@Test func newTagFromDetailIsPrivateUndoableAndNeverReplacesAnExistingDecision() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try LocalLibraryStore(url: root.appendingPathComponent("local.sqlite"))
+    try await store.observe([.init(localIdentifier: "synthetic", kind: "image", creationDate: nil, isFavorite: false)])
+    let asset = try #require(await store.assets(visibleIdentifiers: ["synthetic"]).first)
+    let tag = try #require(await store.createTag(name: " Opening ", acceptingOn: asset.id))
+    #expect(try await store.decisions(assetID: asset.id)[tag] == .accepted)
+    #expect(try await store.sharedSelections().isEmpty)
+    #expect(try await store.pendingSharedOperations().isEmpty)
+    let operation = try #require(await store.tagUndoCandidates(assetID: asset.id)[tag])
+    try await store.undoTagDecision(operationID: operation)
+    #expect(try await store.decisions(assetID: asset.id)[tag] == .cleared)
+    try await store.setDecision(assetID: asset.id, tagID: tag, decision: .rejected)
+    #expect(try await store.createTag(name: "opening", acceptingOn: asset.id) == nil)
+    #expect(try await store.decisions(assetID: asset.id)[tag] == .rejected)
+    #expect(try await store.tags().map(\.name) == ["Opening"])
+}

@@ -4660,9 +4660,9 @@ struct PairedReviewProbeView: View {
         let local = LocalLibraryModel()
         model.isBrowsing = true // Supply only the loopback discovery result on this disposable simulator.
         func signal(_ name: String) throws { try Data().write(to: root.appendingPathComponent(name), options: .atomic) }
-        func waitFor(_ label: String, _ condition: () -> Bool) async throws {
+        func waitFor(_ label: String, attempts: Int = 320, _ condition: () -> Bool) async throws {
             step = label
-            for _ in 0..<320 {
+            for _ in 0..<attempts {
                 if condition() { return }
                 try await Task.sleep(for: .milliseconds(100))
             }
@@ -4752,11 +4752,16 @@ struct PairedReviewProbeView: View {
                 try signal("received")
 
                 step = "手机目录与预览"
-                try await waitFor("本机照片权限") { local.authorization == .authorized }
-                let check = try await local.prepareSimulatorSelection(run: id)
+                try await waitFor("本机照片载入") { local.authorization == .authorized && !local.assets.isEmpty }
+                let photoID = try local.simulatorPhotoID(run: id)
+                try Data(photoID.uuidString.utf8).write(to: root.appendingPathComponent("tile"), options: .atomic)
+                try await waitFor("界面选片") { !local.sharedSelections.isEmpty }
+                try await local.checkSimulatorDecision(assetID: photoID, expected: .accepted)
                 try signal("selection")
-                try await waitFor("手机标签回传") { FileManager.default.fileExists(atPath: root.appendingPathComponent("corrected").path) }
-                try await check()
+                try await waitFor("手机标签回传", attempts: 750) {
+                    FileManager.default.fileExists(atPath: root.appendingPathComponent("corrected").path)
+                }
+                try await local.checkSimulatorDecision(assetID: photoID, expected: .rejected)
                 try signal("pulled")
             }
         } catch {

@@ -78,6 +78,13 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         time.sleep(0.65)
         sim("io", simulator, "screenshot", scratch / (phase + ".png"))
 
+    def back_to_library():
+        time.sleep(0.65)
+        subprocess.run(["axe", "swipe", "--udid", simulator, "--start-x", "1", "--start-y", "400",
+                        "--end-x", "365", "--end-y", "400", "--duration", "0.45"], check=True, timeout=10)
+        wait_for_receipt("待分享 1 项")
+
+    local_detail = False
     try:
         offer = "camera.png" if secure else "offer.json"
         mac = wait_for(offer, roots)
@@ -138,7 +145,20 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         # SpringBoard exposes the label during presentation, before it accepts taps.
         time.sleep(2)
         tap("允许完全访问")
+        wait_for("tile", [phone])
+        local_detail = True
+        tile = "local-photo-" + (phone / "tile").read_text()
+        tap(tile, "--id")
+        tap("新建标签并接受")
+        time.sleep(0.9)
+        subprocess.run(["axe", "type", "Opening", "--layout", "us", "--udid", simulator],
+                       check=True, timeout=12)
+        tap("创建并接受")
+        wait_for_receipt("Opening，已接受")
+        capture("local-tagged")
+        tap("加入待分享范围")
         wait_for("selection", [phone])
+        back_to_library()
         tap("待分享")
         capture("selection")
         tap("share.catalog", "--id")
@@ -151,12 +171,23 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         tap("同步目录与整理信息到 Mac")
         wait_for_receipt("Mac 标签回传 1 项")
         capture("corrected")
+        tap("完成")
+        back_to_library()
+        tap(tile, "--id")
+        wait_for_receipt("Opening，已拒绝")
+        capture("local-corrected")
         (phone / "corrected").touch()
         wait_for("pulled", [phone])
         (mac / "pulled").touch()
         if host.wait(timeout=12) != 0:
             raise RuntimeError("Mac paired review test failed")
         print("Paired review passed. Synthetic screenshots in", scratch)
+    except Exception:
+        if local_detail:
+            capture("failure")
+            (scratch / "failure.json").write_bytes(subprocess.check_output(
+                ["axe", "describe-ui", "--udid", simulator], timeout=8))
+        raise
     finally:
         if host.poll() is None:
             for root in roots:

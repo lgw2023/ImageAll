@@ -76,6 +76,9 @@ struct LocalPhotoLibraryContent<Destination: View>: View {
                     LocalPhotoGrid(items: items) { item in
                         NavigationLink { destination(item) } label: { LocalPhotoTile(item: item) }
                             .buttonStyle(.plain)
+                            #if DEBUG && targetEnvironment(simulator)
+                            .accessibilityIdentifier("local-photo-\(item.id.uuidString)")
+                            #endif
                     }
                 }
                 VStack(spacing: 8) {

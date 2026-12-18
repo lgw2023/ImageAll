@@ -504,6 +504,13 @@ final class LocalLibraryModel: ObservableObject {
         } catch { errorMessage = "创建标签失败：\(error.localizedDescription)" }
     }
 
+    func createAcceptedTag(_ name: String, for asset: LocalAsset) async throws -> Bool {
+        guard let store else { throw LocalFavoriteSourceError.storeUnavailable }
+        let tag = try await store.createTag(name: name, acceptingOn: asset.id)
+        await reloadFacts()
+        return tag != nil
+    }
+
     func createCollection(_ name: String) async {
         guard let store else { return }
         do {
@@ -4617,6 +4624,10 @@ private enum LocalPhotoArchiveExporter {
 private struct LocalAssetDetailView: View {
     @ObservedObject var model: LocalLibraryModel
     let asset: LocalAsset
+    @State private var showsNewTag = false
+    @State private var newTagName = ""
+    @State private var creationMessage: String?
+    @State private var changingShare = false
     @State private var decisions: [UUID: LocalDecision] = [:]
     @State private var memberships: Set<UUID> = []
     @State private var tagUndo: [UUID: UUID] = [:]
@@ -4638,9 +4649,79 @@ private struct LocalAssetDetailView: View {
         List {
             Button { showsPreview = true } label: {
                 LocalPhotoThumbnail(item: photoItem, preview: true)
-                    .frame(maxWidth: .infinity).frame(height: 320).background(Color.black)
+                    .frame(maxWidth: .infinity).frame(height: 274).background(Color.black)
             }.buttonStyle(.plain).listRowInsets(EdgeInsets())
                 .accessibilityLabel(asset.kind == "video" ? "预览视频封面" : "预览照片")
+            Section("跨端分享") {
+                Toggle("加入待分享范围", isOn: Binding(
+                    get: { currentAsset.isShared },
+                    set: { shared in
+                        changingShare = true
+                        Task {
+                            await model.setShared(
+                                shared, assetID: asset.id,
+                                localIdentifier: asset.localIdentifier
+                            )
+                            await reloadTagState()
+                            changingShare = false
+                        }
+                    }
+                ))
+                .disabled(changingShare || isEditingTags || model.shareSelectionEditing)
+                Text("返回「此 iPhone」后，在「待分享」中手动同步目录和整理信息。预览需另选，原件留在手机。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("标签决定") {
+                Button("新建标签并接受", systemImage: "tag") {
+                    newTagName = ""
+                    creationMessage = nil
+                    showsNewTag = true
+                }
+                .disabled(isEditingTags || changingShare)
+                if let creationMessage {
+                    Text(creationMessage).font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(model.tags) { tag in
+                    HStack {
+                        Text(tag.name)
+                            .accessibilityLabel("\(tag.name)，\(decisionTitle(decisions[tag.id] ?? .cleared))")
+                        Spacer()
+                        Picker(tag.name, selection: Binding(
+                            get: { decisions[tag.id] ?? .cleared },
+                            set: { value in
+                                decisions[tag.id] = value
+                                isEditingTags = true
+                                Task {
+                                    await model.setDecision(value, asset: asset, tag: tag)
+                                    await reloadTagState()
+                                    isEditingTags = false
+                                }
+                            }
+                        )) {
+                            Text("清除").tag(LocalDecision.cleared)
+                            Text("接受").tag(LocalDecision.accepted)
+                            Text("拒绝").tag(LocalDecision.rejected)
+                        }
+                        .labelsHidden()
+                        .disabled(isEditingTags || changingShare)
+                        if let operation = tagUndo[tag.id] {
+                            Button("撤销") {
+                                isEditingTags = true
+                                Task {
+                                    await model.undoTagDecision(operation)
+                                    await reloadTagState()
+                                    isEditingTags = false
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isEditingTags || changingShare)
+                            .accessibilityLabel("撤销标签“\(tag.name)”的上次修改")
+                        }
+                    }
+                }
+                Text("撤销仅恢复上次标签决定。同步版本或身份变化后，旧撤销会失效。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Section("收藏") {
                 Button(currentAsset.favoriteTarget ?? currentAsset.observedFavorite ? "取消 Photos 收藏" : "收藏到 Photos") {
                     Task {
@@ -4665,47 +4746,6 @@ private struct LocalAssetDetailView: View {
                     LabeledContent("ImageAll 目标", value: target ? "收藏" : "不收藏")
                 }
                 Text(favoriteWritebackMessage(currentAsset.favoriteWritebackState))
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Section("标签决定") {
-                ForEach(model.tags) { tag in
-                    HStack {
-                        Text(tag.name)
-                        Spacer()
-                        Picker(tag.name, selection: Binding(
-                            get: { decisions[tag.id] ?? .cleared },
-                            set: { value in
-                                decisions[tag.id] = value
-                                isEditingTags = true
-                                Task {
-                                    await model.setDecision(value, asset: asset, tag: tag)
-                                    await reloadTagState()
-                                    isEditingTags = false
-                                }
-                            }
-                        )) {
-                            Text("清除").tag(LocalDecision.cleared)
-                            Text("接受").tag(LocalDecision.accepted)
-                            Text("拒绝").tag(LocalDecision.rejected)
-                        }
-                        .labelsHidden()
-                        .disabled(isEditingTags)
-                        if let operation = tagUndo[tag.id] {
-                            Button("撤销") {
-                                isEditingTags = true
-                                Task {
-                                    await model.undoTagDecision(operation)
-                                    await reloadTagState()
-                                    isEditingTags = false
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(isEditingTags)
-                            .accessibilityLabel("撤销标签“\(tag.name)”的上次修改")
-                        }
-                    }
-                }
-                Text("撤销仅恢复上次标签决定。同步版本或身份变化后，旧撤销会失效。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("ImageAll 集合") {
@@ -4741,25 +4781,33 @@ private struct LocalAssetDetailView: View {
                     }
                 }
             }
-            Section("跨端分享") {
-                Toggle("加入待分享范围", isOn: Binding(
-                    get: { currentAsset.isShared },
-                    set: { shared in
-                        Task {
-                            await model.setShared(
-                                shared, assetID: asset.id,
-                                localIdentifier: asset.localIdentifier
-                            )
-                        }
-                    }
-                ))
-                Text("只有选中的照片会在手动同步时发送目录与整理信息；原件不会因此上传。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
         }
         .buttonStyle(.bordered)
-        .navigationTitle("本机照片")
+        .listSectionSpacing(12)
+        .contentMargins(.top, 8, for: .scrollContent)
+        .navigationTitle(asset.kind == "video" ? "本机视频" : "本机照片")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("新建标签", isPresented: $showsNewTag) {
+            TextField("标签名称", text: $newTagName)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("取消", role: .cancel) { }
+            Button("创建并接受") {
+                let name = newTagName
+                isEditingTags = true
+                Task {
+                    defer { isEditingTags = false }
+                    do {
+                        if try await !model.createAcceptedTag(name, for: asset) {
+                            creationMessage = "已有同名标签，请在列表中修改它的决定。"
+                        }
+                        await reloadTagState()
+                    } catch { creationMessage = "未能创建标签：\(error.localizedDescription)" }
+                }
+            }
+            .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("将为当前项目接受这个标签。撤销决定后，标签仍会保留。")
+        }
         .sheet(isPresented: $showsPreview) {
             NavigationStack {
                 LocalPhotoThumbnail(item: photoItem, preview: true).background(Color.black)
@@ -4773,6 +4821,14 @@ private struct LocalAssetDetailView: View {
         .task(id: asset.id) {
             await reloadTagState()
             await reloadCollectionState()
+        }
+    }
+
+    private func decisionTitle(_ decision: LocalDecision) -> String {
+        switch decision {
+        case .accepted: "已接受"
+        case .rejected: "已拒绝"
+        case .cleared: "未决定"
         }
     }
 
@@ -4799,10 +4855,9 @@ private struct LocalAssetDetailView: View {
 #if DEBUG && targetEnvironment(simulator)
 extension LocalLibraryModel {
     /// Only the JPEG inserted by verify_paired_review.py in this disposable simulator.
-    func prepareSimulatorSelection(run: UUID) async throws -> @MainActor () async throws -> Void {
+    func simulatorPhotoID(run: UUID) throws -> UUID {
         guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] == "ImageAll-Review-" + run.uuidString
         else { throw CancellationError() }
-        guard let store else { throw LocalLibraryError.database(errorMessage ?? "模拟器本机库未打开") }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized else { throw LocalLibraryError.database("模拟器照片权限状态 \(status.rawValue)") }
         let options = PHFetchOptions()
@@ -4811,18 +4866,16 @@ extension LocalLibraryModel {
         guard pictures.count == 1, let image = pictures.firstObject,
               PHAssetResource.assetResources(for: image).contains(where: { $0.originalFilename == run.uuidString + ".jpg" })
         else { throw LocalLibraryError.database("合成照片不匹配，指定尺寸的数量 \(pictures.count)") }
-        let locator = image.localIdentifier
-        try await store.observe([.init(localIdentifier: locator, kind: "image", creationDate: image.creationDate, isFavorite: false)])
-        guard let asset = try await store.assets(visibleIdentifiers: [locator]).first else { throw CancellationError() }
-        let tag = try await store.createTag(name: "片头")
-        try await store.setShared(assetID: asset.id, shared: true)
-        _ = try await store.setDecision(assetID: asset.id, tagID: tag, decision: .accepted)
-        await reloadFacts()
-        guard sharedSelections.map(\.id) == [asset.id] else { throw CancellationError() }
-        return {
-            guard try await store.decisions(assetID: asset.id)[tag] == .rejected
-            else { throw LocalLibraryError.database("未收到 Mac 标签纠正") }
-        }
+        guard let asset = assets.first(where: { $0.localIdentifier == image.localIdentifier }),
+              !asset.isShared, sharedSelections.isEmpty, tags.isEmpty
+        else { throw LocalLibraryError.database("合成照片未载入或已预先整理") }
+        return asset.id
+    }
+
+    func checkSimulatorDecision(assetID: UUID, expected: LocalDecision) async throws {
+        guard sharedSelections.map(\.id) == [assetID], let tag = tags.first(where: { $0.name == "Opening" }),
+              try await store?.decisions(assetID: assetID)[tag.id] == expected
+        else { throw LocalLibraryError.database("手机选片或标签决定与预期不符") }
     }
 }
 #endif

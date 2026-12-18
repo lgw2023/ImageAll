@@ -1986,6 +1986,7 @@ final class RemoteHTTPServerTests: XCTestCase {
         try await ui.press("查看目录", in: window)
         let sheet = try XCTUnwrap(window.attachedSheet)
         try await ui.capture("phone-directory", sheet)
+        XCTAssertTrue(ui.nodes(sheet).contains { $0.accessibilityIdentifier?() == "shared-phone.unlinked" })
         try await ui.press("放大手机预览", in: sheet)
         try await ui.press("缩小手机预览", in: sheet)
         try await ui.press("拒绝", in: sheet)
@@ -2110,7 +2111,7 @@ final class RemoteHTTPServerTests: XCTestCase {
         }
         func waitFor(_ name: String) async throws {
             // The first step includes Simulator photo import, pairing and preview UI.
-            let attempts = name == "loaded" ? 900 : 450
+            let attempts = ["loaded", "shared", "pulled"].contains(name) ? 900 : 450
             for _ in 0..<attempts {
                 if FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path) { return }
                 if FileManager.default.fileExists(atPath: root.appendingPathComponent("abort").path) { break }
@@ -2157,8 +2158,9 @@ final class RemoteHTTPServerTests: XCTestCase {
                                      localLibrarySyncStore: shares, hostID: run, identity: identity,
                                      eventBroker: RemoteEventBroker(database: env.database),
                                      onTagCommit: { [weak workspace] in workspace?.remoteTagsDidChange() })
-        let phoneFixture = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures
-            .requireEncodedData(uti: UTType.jpeg.identifier, width: 373, height: 259)
+        typealias PhoneImages = DerivedImageTestSupport.DerivedImageRenderingTestFixtures
+        let phoneFixture = try PhoneImages.encodeImage(
+            PhoneImages.makeHorizontalStripeImage(width: 373, height: 259), uti: UTType.jpeg.identifier)
         try phoneFixture.write(to: root.appendingPathComponent(run.uuidString + ".jpg"), options: .atomic)
         let plan = try SemanticFilters.parse(Data(#"{"year":2026,"country":"泰国","tag":"海边"}"#.utf8))
         let geography = try LibraryDiscoveryTests.productGeography()
@@ -2268,7 +2270,7 @@ final class RemoteHTTPServerTests: XCTestCase {
         let projection = try XCTUnwrap(projections.first)
         XCTAssertEqual(projection.assets.count, 1)
         let fact = try XCTUnwrap(projection.sharedTagFacts.first)
-        XCTAssertEqual(fact.tagName, "片头")
+        XCTAssertEqual(fact.tagName, "Opening")
         XCTAssertEqual(fact.decision, .accepted)
         let preview = await shares.preview(deviceID: projection.deviceID, sequence: projection.snapshotSequence,
                                            assetID: fact.assetID)
@@ -2279,6 +2281,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         let ids = try await env.database.pool.read { db in try String.fetchAll(db, sql: "SELECT id FROM asset") }
         XCTAssertEqual(ids.count, 11)
         XCTAssertFalse(ids.contains(fact.assetID.uuidString.lowercased()))
+        // This runner owns the direct XCTest process and has no receive jobs or real sources.
+        PhoneArchiveImportProcessHolder.attach(database: env.database)
         let directory = RemoteHostProcessHolder.PhoneDirectory(
             devices: { await pairing.listDevices() }, store: { shares })
         try await reviewSharedPhonePreview(projection, actions: directory)

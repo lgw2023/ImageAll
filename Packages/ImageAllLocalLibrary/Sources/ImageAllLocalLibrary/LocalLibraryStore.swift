@@ -1263,11 +1263,29 @@ public actor LocalLibraryStore {
         if let existing = try scalar("SELECT id FROM tags WHERE name=? COLLATE NOCASE", [trimmed]),
            let id = UUID(uuidString: existing) { return id }
         let id = UUID()
-        try transaction {
-            try execute("INSERT INTO tags(id,name) VALUES(?,?)", [id.uuidString, trimmed])
-            try enqueue(id, field: "tag.create", value: trimmed, origin: .localEdit)
-        }
+        try transaction { try insertTag(id: id, name: trimmed) }
         return id
+    }
+
+    /// A duplicate returns nil without changing an earlier decision.
+    public func createTag(name: String, acceptingOn assetID: UUID) throws -> UUID? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw LocalLibraryError.invalidName }
+        var created: UUID?
+        try transaction {
+            guard try exists("assets", id: assetID) else { throw LocalLibraryError.unknownAsset }
+            guard try scalar("SELECT id FROM tags WHERE name=? COLLATE NOCASE", [trimmed]) == nil else { return }
+            let id = UUID()
+            try insertTag(id: id, name: trimmed)
+            _ = try recordTagDecision(assetID: assetID, tagID: id, decision: .accepted)
+            created = id
+        }
+        return created
+    }
+
+    private func insertTag(id: UUID, name: String) throws {
+        try execute("INSERT INTO tags(id,name) VALUES(?,?)", [id.uuidString, name])
+        try enqueue(id, field: "tag.create", value: name, origin: .localEdit)
     }
 
     /// Positive provenance exists only for collections created after this feature was installed.
@@ -1404,16 +1422,21 @@ public actor LocalLibraryStore {
         guard try exists("tags", id: tagID) else { throw LocalLibraryError.unknownTag }
         var operationID = UUID()
         try transaction {
-            let previous = try scalar("SELECT decision FROM tag_decisions WHERE asset_id=? AND tag_id=?",
-                                      [assetID.uuidString, tagID.uuidString]) ?? LocalDecision.cleared.rawValue
-            operationID = try writeTagDecision(assetID: assetID, tagID: tagID, decision: decision)
-            let context = try tagUndoContext(assetID: assetID, tagID: tagID)
-            try execute("""
-                INSERT INTO tag_undo(operation_id,asset_id,tag_id,previous_decision,context) VALUES(?,?,?,?,?)
-                ON CONFLICT(asset_id,tag_id) DO UPDATE SET operation_id=excluded.operation_id,
-                  previous_decision=excluded.previous_decision,context=excluded.context
-                """, [operationID.uuidString, assetID.uuidString, tagID.uuidString, previous, context])
+            operationID = try recordTagDecision(assetID: assetID, tagID: tagID, decision: decision)
         }
+        return operationID
+    }
+
+    private func recordTagDecision(assetID: UUID, tagID: UUID, decision: LocalDecision) throws -> UUID {
+        let previous = try scalar("SELECT decision FROM tag_decisions WHERE asset_id=? AND tag_id=?",
+                                  [assetID.uuidString, tagID.uuidString]) ?? LocalDecision.cleared.rawValue
+        let operationID = try writeTagDecision(assetID: assetID, tagID: tagID, decision: decision)
+        let context = try tagUndoContext(assetID: assetID, tagID: tagID)
+        try execute("""
+            INSERT INTO tag_undo(operation_id,asset_id,tag_id,previous_decision,context) VALUES(?,?,?,?,?)
+            ON CONFLICT(asset_id,tag_id) DO UPDATE SET operation_id=excluded.operation_id,
+              previous_decision=excluded.previous_decision,context=excluded.context
+            """, [operationID.uuidString, assetID.uuidString, tagID.uuidString, previous, context])
         return operationID
     }
 
