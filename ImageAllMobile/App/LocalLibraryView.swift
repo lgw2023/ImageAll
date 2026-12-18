@@ -4647,11 +4647,23 @@ private struct LocalAssetDetailView: View {
 
     var body: some View {
         List {
-            Button { showsPreview = true } label: {
-                LocalPhotoThumbnail(item: photoItem, preview: true)
-                    .frame(maxWidth: .infinity).frame(height: 274).background(Color.black)
-            }.buttonStyle(.plain).listRowInsets(EdgeInsets())
-                .accessibilityLabel(asset.kind == "video" ? "预览视频封面" : "预览照片")
+            Section {
+                Button { showsPreview = true } label: {
+                    LocalPhotoThumbnail(item: photoItem, preview: true)
+                        .frame(maxWidth: .infinity).frame(height: 260).background(Color.black)
+                        .overlay {
+                            if photoItem.isVideo {
+                                Image(systemName: "play.circle.fill")
+                                    .font(.system(size: 56))
+                                    .foregroundStyle(.white, .black.opacity(0.55))
+                                    .symbolRenderingMode(.palette)
+                            }
+                        }
+                }
+                .buttonStyle(.plain).listRowInsets(EdgeInsets())
+                .accessibilityLabel(photoItem.isVideo ? "播放本机视频" : "预览照片")
+                LocalCaptureInfo(item: photoItem)
+            }
             Section("跨端分享") {
                 Toggle("加入待分享范围", isOn: Binding(
                     get: { currentAsset.isShared },
@@ -4810,11 +4822,7 @@ private struct LocalAssetDetailView: View {
         }
         .sheet(isPresented: $showsPreview) {
             NavigationStack {
-                LocalPhotoThumbnail(item: photoItem, preview: true).background(Color.black)
-                    .navigationTitle(asset.kind == "video" ? "视频封面预览" : "照片预览")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbarBackground(.visible, for: .navigationBar)
-                    .toolbarColorScheme(.dark, for: .navigationBar)
+                LocalMediaPreview(item: photoItem)
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showsPreview = false } } }
             }.environment(\.colorScheme, .dark)
         }
@@ -4854,21 +4862,23 @@ private struct LocalAssetDetailView: View {
 
 #if DEBUG && targetEnvironment(simulator)
 extension LocalLibraryModel {
-    /// Only the JPEG inserted by verify_paired_review.py in this disposable simulator.
-    func simulatorPhotoID(run: UUID) throws -> UUID {
+    /// Only the two fixtures inserted by verify_paired_review.py in this disposable simulator.
+    func simulatorAssetID(run: UUID, video: Bool) throws -> UUID {
         guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] == "ImageAll-Review-" + run.uuidString
         else { throw CancellationError() }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized else { throw LocalLibraryError.database("模拟器照片权限状态 \(status.rawValue)") }
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "pixelWidth == 373 AND pixelHeight == 259")
-        let pictures = PHAsset.fetchAssets(with: .image, options: options)
-        guard pictures.count == 1, let image = pictures.firstObject,
-              PHAssetResource.assetResources(for: image).contains(where: { $0.originalFilename == run.uuidString + ".jpg" })
-        else { throw LocalLibraryError.database("合成照片不匹配，指定尺寸的数量 \(pictures.count)") }
-        guard let asset = assets.first(where: { $0.localIdentifier == image.localIdentifier }),
+        options.predicate = NSPredicate(format: "pixelWidth == %d AND pixelHeight == %d",
+                                        video ? 386 : 373, video ? 254 : 259)
+        let items = PHAsset.fetchAssets(with: video ? .video : .image, options: options)
+        let filename = run.uuidString + (video ? ".mp4" : ".jpg")
+        guard items.count == 1, let item = items.firstObject,
+              PHAssetResource.assetResources(for: item).contains(where: { $0.originalFilename == filename })
+        else { throw LocalLibraryError.database("合成素材不匹配，指定尺寸的数量 \(items.count)") }
+        guard let asset = assets.first(where: { $0.localIdentifier == item.localIdentifier }),
               !asset.isShared, sharedSelections.isEmpty, tags.isEmpty
-        else { throw LocalLibraryError.database("合成照片未载入或已预先整理") }
+        else { throw LocalLibraryError.database("合成素材未载入或已预先整理") }
         return asset.id
     }
 

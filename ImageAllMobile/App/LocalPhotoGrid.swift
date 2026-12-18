@@ -122,15 +122,7 @@ struct LocalPhotoThumbnail: View {
             image = nil
             unavailableMessage = nil
             loading = true
-            guard let identifier = item.localIdentifier else {
-                loading = false
-                unavailableMessage = "当前无法访问这项内容。已选记录仍保留，可回到系统照片核对。"
-                return
-            }
-            let fetchOptions = PHFetchOptions()
-            fetchOptions.includeHiddenAssets = false
-            fetchOptions.includeAssetSourceTypes = .typeUserLibrary
-            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: fetchOptions).firstObject else {
+            guard let asset = item.visiblePhotoAsset() else {
                 loading = false
                 unavailableMessage = "当前无法访问这项内容。已选记录仍保留，可回到系统照片核对。"
                 return

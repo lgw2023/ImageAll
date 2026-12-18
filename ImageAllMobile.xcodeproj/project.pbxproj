@@ -21,6 +21,7 @@
 		A51000010000000000000001 /* LocalSharePresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51000020000000000000001 /* LocalSharePresentation.swift */; };
 		A51000010000000000000002 /* LocalShareDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51000020000000000000002 /* LocalShareDashboard.swift */; };
 		A51000010000000000000003 /* LocalPhotoGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51000020000000000000003 /* LocalPhotoGrid.swift */; };
+		A51000010000000000000005 /* LocalMediaPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51000020000000000000005 /* LocalMediaPreview.swift */; };
 		A51000010000000000000004 /* USBImportTaskProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51000020000000000000004 /* USBImportTaskProbe.swift */; };
 /* End PBXBuildFile section */
 
@@ -38,6 +39,7 @@
 		A51000020000000000000001 /* LocalSharePresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSharePresentation.swift; sourceTree = "<group>"; };
 		A51000020000000000000002 /* LocalShareDashboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalShareDashboard.swift; sourceTree = "<group>"; };
 		A51000020000000000000003 /* LocalPhotoGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPhotoGrid.swift; sourceTree = "<group>"; };
+		A51000020000000000000005 /* LocalMediaPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMediaPreview.swift; sourceTree = "<group>"; };
 		A51000020000000000000004 /* USBImportTaskProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = USBImportTaskProbe.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -84,6 +86,7 @@
                 VC2800020000000000000001,
 				MB0001010000000000000007 /* LocalLibraryView.swift */,
 				A51000020000000000000003 /* LocalPhotoGrid.swift */,
+				A51000020000000000000005 /* LocalMediaPreview.swift */,
 				A51000020000000000000004 /* USBImportTaskProbe.swift */,
 				A51000020000000000000002 /* LocalShareDashboard.swift */,
 				A51000020000000000000001 /* LocalSharePresentation.swift */,
@@ -186,6 +189,7 @@
                 VC2800010000000000000001,
 				MB0000010000000000000007 /* LocalLibraryView.swift in Sources */,
 				A51000010000000000000003 /* LocalPhotoGrid.swift in Sources */,
+				A51000010000000000000005 /* LocalMediaPreview.swift in Sources */,
 				A51000010000000000000004 /* USBImportTaskProbe.swift in Sources */,
 				A51000010000000000000002 /* LocalShareDashboard.swift in Sources */,
 				A51000010000000000000001 /* LocalSharePresentation.swift in Sources */,

@@ -18,6 +18,11 @@ def exercise(products, mobile, simulator, run, scratch, secure):
     bundle = "com.gwlee.ImageAllMobile"
     sim("bootstatus", simulator, "-b")
     sim("install", simulator, mobile)
+    video = scratch / (run + ".mp4")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=386x254:rate=12:duration=12",
+                    "-vf", "drawbox=60:30:266:194:red:t=fill,drawbox=60:30:266:194:blue:t=fill:enable='gte(t,5)'",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-n", video], check=True, timeout=15)
     # Let the simulator accessibility service start before the short-lived offer is issued.
     subprocess.run(["axe", "describe-ui", "--udid", simulator], check=True,
                    timeout=25, stdout=subprocess.DEVNULL)
@@ -49,7 +54,9 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         raise TimeoutError(name)
 
     def launch(phase):
-        print(sim("launch", simulator, bundle, "--paired-review-probe", run, phase), flush=True)
+        instance = sim("launch", simulator, bundle, "--paired-review-probe", run, phase)
+        print(instance, flush=True)
+        return instance
 
     def tap(label, by="--label"):
         time.sleep(0.55)
@@ -78,11 +85,26 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         time.sleep(0.65)
         sim("io", simulator, "screenshot", scratch / (phase + ".png"))
 
-    def back_to_library():
+    def check_playback():
+        # Sample the rendered player, not its cover, URL or play state.
+        for phase, channel in (("movie-red", 0), ("movie-blue", 2)):
+            for _ in range(8):
+                capture(phase)
+                rgb = subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-nostdin", "-i", scratch / (phase + ".png"),
+                    "-vf", "crop=iw/3:ih/12:iw/3:ih*0.52,scale=1:1", "-pix_fmt", "rgb24",
+                    "-f", "rawvideo", "-"], timeout=8)
+                if rgb[channel] > max(rgb[1], rgb[2 - channel]) + 60:
+                    print("Observed", phase, list(rgb), flush=True)
+                    break
+            else:
+                raise AssertionError(f"Missing playback frame {phase}, last RGB {list(rgb)}")
+
+    def back_to_library(count=1):
         time.sleep(0.65)
         subprocess.run(["axe", "swipe", "--udid", simulator, "--start-x", "1", "--start-y", "400",
                         "--end-x", "365", "--end-y", "400", "--duration", "0.45"], check=True, timeout=10)
-        wait_for_receipt("待分享 1 项")
+        wait_for_receipt(f"待分享 {count} 项")
 
     local_detail = False
     try:
@@ -90,7 +112,7 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         mac = wait_for(offer, roots)
         shutil.copyfile(mac / offer, phone / offer)
         (mac / offer).unlink()
-        sim("addmedia", simulator, mac / (run + ".jpg"))
+        sim("addmedia", simulator, mac / (run + ".jpg"), video)
         launch("pair")
         if secure:
             wait_for("wrong-pin-rejected", [phone])
@@ -124,7 +146,7 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         sim("terminate", simulator, bundle)
         (mac / "queued").touch()
         wait_for("restart", [mac])
-        launch("restart")
+        instance = launch("restart")
         wait_for("reopened", [phone])
         tap("Mac 图库")
         wait_for("restored", [phone])
@@ -147,6 +169,21 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         tap("允许完全访问")
         wait_for("tile", [phone])
         local_detail = True
+        tap("local-photo-" + (phone / "video").read_text(), "--id")
+        wait_for_receipt("386 × 254")
+        wait_for_receipt("0:12")
+        capture("movie-detail")
+        tap("播放本机视频")
+        wait_for_receipt("视频播放")
+        check_playback()
+        subprocess.run(["axe", "button", "home", "--udid", simulator], check=True, timeout=10)
+        time.sleep(1.5)
+        if launch("restart") != instance:
+            raise RuntimeError("Video test unexpectedly relaunched the app")
+        wait_for_receipt("重新播放")
+        capture("movie-stopped")
+        tap("完成")
+        back_to_library(count=0)
         tile = "local-photo-" + (phone / "tile").read_text()
         tap(tile, "--id")
         tap("新建标签并接受")
@@ -216,6 +253,8 @@ def main():
         parser.error("Expected both Debug test products, including the simulator-only review probe")
     if not shutil.which("axe"):
         parser.error("AXe is required to accept the system prompt inside the disposable simulator")
+    if not shutil.which("ffmpeg"):
+        parser.error("FFmpeg is required to generate the silent test movie and check displayed frames")
     run = str(uuid.uuid4()).upper()
     scratch = Path(tempfile.mkdtemp(prefix="ImageAll-Paired-"))
     print("Evidence", scratch, flush=True)

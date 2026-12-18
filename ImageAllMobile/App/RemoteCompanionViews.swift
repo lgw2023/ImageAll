@@ -4753,9 +4753,11 @@ struct PairedReviewProbeView: View {
 
                 step = "手机目录与预览"
                 try await waitFor("本机照片载入") { local.authorization == .authorized && !local.assets.isEmpty }
-                let photoID = try local.simulatorPhotoID(run: id)
+                let photoID = try local.simulatorAssetID(run: id, video: false)
+                let videoID = try local.simulatorAssetID(run: id, video: true)
+                try Data(videoID.uuidString.utf8).write(to: root.appendingPathComponent("video"), options: .atomic)
                 try Data(photoID.uuidString.utf8).write(to: root.appendingPathComponent("tile"), options: .atomic)
-                try await waitFor("界面选片") { !local.sharedSelections.isEmpty }
+                try await waitFor("界面选片", attempts: 600) { !local.sharedSelections.isEmpty }
                 try await local.checkSimulatorDecision(assetID: photoID, expected: .accepted)
                 try signal("selection")
                 try await waitFor("手机标签回传", attempts: 750) {
