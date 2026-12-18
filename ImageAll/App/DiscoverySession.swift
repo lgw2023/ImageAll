@@ -3,10 +3,29 @@ import Foundation
 import Network
 import UniformTypeIdentifiers
 
+/// The catalog is shared across windows. Query results and access grants belong to one sheet.
+struct DiscoveryContext {
+    let catalog: LibraryDiscovery
+    let makeSession: @MainActor (LibraryDiscovery) -> DiscoverySession
+
+    @MainActor
+    func open(browsing: UUID?, sources: [LibrarySourceSummary]) -> DiscoverySession {
+        let session = makeSession(catalog)
+        let active = sources.filter { $0.state == .active }.map(\.id)
+        if let browsing {
+            if active.contains(browsing) { session.choose(browsing) }
+        } else if active.count == 1 {
+            session.choose(active[0])
+        }
+        return session
+    }
+}
+
 @MainActor
-final class DiscoverySession: ObservableObject {
+final class DiscoverySession: ObservableObject, Identifiable {
     let catalog: LibraryDiscovery
     let media: any TimeStoryMediaLoading
+    private let provider: () throws -> SemanticProvider
     @Published private(set) var source: UUID?
     @Published private(set) var result = DiscoveryResult()
     @Published private(set) var filters: SemanticFilters?
@@ -24,9 +43,11 @@ final class DiscoverySession: ObservableObject {
     private var refs: [UUID: UUID] = [:]
     private var connections: [UUID: NWConnection] = [:]
 
-    init(catalog: LibraryDiscovery, media: any TimeStoryMediaLoading) {
+    init(catalog: LibraryDiscovery, media: any TimeStoryMediaLoading,
+         provider: @escaping () throws -> SemanticProvider = SemanticProviderStore.active) {
         self.catalog = catalog
         self.media = media
+        self.provider = provider
     }
 
     func choose(_ id: UUID?) {
@@ -62,7 +83,7 @@ final class DiscoverySession: ObservableObject {
         defer { if generation == request { busy = false } }
         let conditions: SemanticFilters
         if let plan { conditions = plan }
-        else { conditions = try await SemanticSearch.interpret(question, provider: SemanticProviderStore.active()) }
+        else { conditions = try await SemanticSearch.interpret(question, provider: provider()) }
         guard generation == request else { throw CancellationError() }
         let found = try await Task.detached(priority: .userInitiated) { [catalog] in
             try catalog.search(conditions, source: source)

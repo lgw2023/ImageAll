@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import AVFoundation
 import SwiftUI
 import Foundation
 import GRDB
@@ -120,38 +121,6 @@ extension LibraryDiscoveryTests {
         _ = try await run(["delivery", env.root.path], valid: false)
         let preview = try await run(["preview", env.root.path])
         XCTAssertTrue(preview.contains(".jpg"))
-        if video {
-            let source = LibrarySourceSummary(id: env.sourceID, displayName: "合成素材", state: .active)
-            let poster = try await media.loadStoryImage(assetID: env.assetID)
-            let workspace = LibraryWorkspaceModel(
-                service: FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: [],
-                                                     startsConnected: true, thumbnailData: poster),
-                discovery: session, idlePrewarmInstallEventMonitor: false)
-            await workspace.start()
-            XCTAssertEqual(workspace.sources.map(\.id), [env.sourceID])
-            let size = NSSize(width: 940, height: 660)
-            let host = NSHostingView(rootView: LibraryDiscoveryView(session: session, model: workspace)
-                .frame(width: size.width, height: size.height)
-                .background(Color(nsColor: .windowBackgroundColor)))
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                                  styleMask: [.titled], backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.title = "ImageAll · 合成取材验证"
-            window.contentView = host
-            window.orderBack(nil)
-            defer { window.close() }
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(550))
-            host.layoutSubtreeIfNeeded()
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            XCTAssertGreaterThan(png.count, 1000)
-            if ProcessInfo.processInfo.environment["IMAGEALL_TEST_CAPTURE"] == "1" {
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("discovery-\(UUID()).png")
-                try png.write(to: url, options: .withoutOverwriting)
-            }
-        }
         session.allow(.delivery)
         let delivered = try await run(["delivery", env.root.path])
         let entries = try JSONDecoder().decode([[String: String]].self, from: Data(delivered.utf8))
@@ -208,6 +177,17 @@ extension LibraryDiscoveryTests {
 }
 
 extension LibraryDiscoveryTests {
+    func testModelCannotDropAnExplicitMonthOrInventOneForASeason() throws {
+        let now = Date(timeIntervalSince1970: 1_770_000_000)
+        let plan = try SemanticFilters.parse(Data(#"{"year":2025,"tag":"夏天"}"#.utf8))
+        XCTAssertNoThrow(try plan.validateCaptureDate(in: "找去年标签为「夏天」的素材", now: now))
+        XCTAssertThrowsError(try plan.validateCaptureDate(in: "找2025年12月的素材", now: now))
+        XCTAssertThrowsError(try plan.validateCaptureDate(in: "今年的照片", now: now))
+        let guessed = try SemanticFilters.parse(Data(#"{"year":2025,"month":7}"#.utf8))
+        XCTAssertThrowsError(try guessed.validateCaptureDate(in: "去年夏天的照片", now: now))
+        XCTAssertThrowsError(try guessed.validateCaptureDate(in: "2025年7月至8月的照片", now: now))
+    }
+
     @MainActor
     func testChosenLocalModelToScopedSearch() async throws {
         let env = try DerivedImageTestSupport.TempEnvironment(label: "local-interpret")
@@ -234,7 +214,7 @@ extension LibraryDiscoveryTests {
                     assert self.path == '/v1/chat/completions'
                     assert body['model'] == 'local-test'
                     assert '不会随请求发送的标注' not in str(body)
-                    assert body['messages'][-1]['content'] == '帮我剪辑一个今年在泰国海边的小短片'
+                    assert body['messages'][-1]['content'] == '帮我剪辑一个2026年在泰国海边的小短片'
                     filters = dict(year=2026, country='泰国', tag='海边')
                     answer = dict(finish_reason='stop', message=dict(content=json.dumps(filters)))
                     self.send_response(200)
@@ -252,8 +232,12 @@ extension LibraryDiscoveryTests {
         let port = try XCTUnwrap(Int(String(decoding: pipe.fileHandleForReading.availableData, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)))
         let provider = SemanticProvider(baseURL: "http://127.0.0.1:\(port)/v1", model: "local-test")
-        let filters = try await SemanticSearch.interpret("帮我剪辑一个今年在泰国海边的小短片", provider: provider)
-        let result = try LibraryDiscovery(database: env.database).search(filters, source: env.sourceID)
+        let images = DerivedImageTestSupport.makeLibraryAssetImageLoader(
+            database: env.database, fileImages: env.makeService().0, maximumConcurrentLoads: 2)
+        let session = DiscoverySession(catalog: .init(database: env.database), media: images, provider: { provider })
+        session.choose(env.sourceID)
+        try await session.search(question: "帮我剪辑一个2026年在泰国海边的小短片")
+        let result = session.result
         XCTAssertEqual(result.matches.map(\.id), [env.assetID])
         XCTAssertEqual(result.pendingCount, 0)
         let app = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
@@ -261,5 +245,220 @@ extension LibraryDiscoveryTests {
         let map = try XCTUnwrap(LibraryDiscovery.countryPolygon("泰国", bundle: XCTUnwrap(Bundle(url: app))))
         XCTAssertTrue(map.contains(CGPoint(x: 100.5, y: 13.75), using: .evenOdd))
         XCTAssertFalse(map.contains(CGPoint(x: 139.7, y: 35.7), using: .evenOdd))
+    }
+}
+
+extension LibraryDiscoveryTests {
+    /// Keep automation inside this XCTest window. Never send clicks to the frontmost app.
+    @MainActor
+    func testOverviewFindViewAndRevokeInWindow() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("find-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try SourceImportUIFixture(root: root)
+        let id = try XCTUnwrap(fixture.page().items.first?.assetID)
+        let movie = fixture.target.appendingPathComponent("clip.mp4")
+        let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("docs/evidence/time-story-phase-1-20260918/synthetic-silent.mp4")
+        try FileManager.default.copyItem(at: fixtureURL, to: movie)
+        try fixture.enqueue()
+        try fixture.scan()
+        let video = try await fixture.database.pool.read { db in
+            try String.fetchOne(db, sql: "SELECT id FROM asset WHERE file_name = 'clip.mp4'").flatMap(UUID.init(uuidString:))
+        }
+        let movieID = try XCTUnwrap(video)
+        let tags = GRDBTagCatalogRepository(database: fixture.database)
+        for name in ["京都", "片头"] {
+            let tag = try tags.createTag(rawName: name, timestampMs: 1)
+            _ = try tags.batchAccept(tagID: tag.id, assetIDs: [id, movieID], timestampMs: 2)
+        }
+        try await fixture.database.pool.write { db in
+            try db.execute(sql: "UPDATE asset SET media_created_at_ms = 1765771200000")
+        }
+        let source = LibrarySourceSummary(id: fixture.sourceID, displayName: "合成旅行素材", state: .active)
+        let items = try fixture.page().items
+        let service = FakeLibraryWorkspaceService(connectedSource: source, reconciledItems: items,
+            initialItems: items, startsConnected: true, hasPendingCatalogReconcileJobs: false)
+        service.sourceImportFixture = fixture
+        let media = DerivedImageTestSupport.makeLibraryAssetImageLoader(
+            database: fixture.database, fileImages: fixture.images, maximumConcurrentLoads: 2)
+        service.fixtureImages = media
+        let localPort = ProcessInfo.processInfo.environment["IMAGEALL_TEST_OLLAMA_PORT"].flatMap(UInt16.init)
+        var presented: DiscoverySession?
+        let context = DiscoveryContext(catalog: .init(database: fixture.database)) { catalog in
+            let session = DiscoverySession(catalog: catalog, media: media) {
+                guard let localPort else { throw CancellationError() }
+                return SemanticProvider(baseURL: "http://127.0.0.1:\(localPort)/v1", model: "qwen2.5:1.5b")
+            }
+            presented = session
+            return session
+        }
+        let second = LibrarySourceSummary(id: UUID(), displayName: "其他来源", state: .active)
+        XCTAssertNil(context.open(browsing: nil, sources: [source, second]).source)
+        XCTAssertNil(context.open(browsing: second.id, sources: [source]).source)
+        XCTAssertEqual(context.open(browsing: source.id, sources: [source, second]).source, source.id)
+        let workspace = LibraryWorkspaceModel(service: service, discovery: context,
+            videoPlaybackProvider: InteractiveSyntheticVideoProvider(url: movie), idlePrewarmInstallEventMonitor: false)
+        await workspace.start()
+        // SwiftUI builds the in-process accessibility tree lazily.
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApplication.shared.accessibilityAttributeValue(enhanced)
+        NSApplication.shared.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApplication.shared.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        let view = RootView(presentation: .init(productName: "ImageAll", foundationReady: true, catalogState: .catalogReady),
+                            workspaceModel: workspace).environmentObject(ToolbarDisplayModeSettingsModel())
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1240, height: 820),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll · 合成图库"
+        window.contentView = NSHostingView(rootView: view)
+        window.orderBack(nil)
+        defer { presented?.revoke(); window.close() }
+
+        func settle(_ ms: Int = 450) async throws {
+            for _ in 0..<(ms / 50) {
+                LibraryVideoViewingTests.processPendingAppKitEvents()
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        func nodes(_ parent: NSWindow) -> [AnyObject] {
+            var found = [AnyObject]()
+            func visit(_ node: AnyObject, _ depth: Int) {
+                guard depth < 28, found.count < 800 else { return }
+                found.append(node)
+                for child in node.accessibilityChildren?() ?? [] {
+                    visit(child as AnyObject, depth + 1)
+                }
+            }
+            visit(parent, 0)
+            if found.count < 4 || found.contains(where: { $0.accessibilityRole?() == .outline }) {
+                func subviews(_ view: NSView) {
+                    visit(view, 0)
+                    for child in view.subviews { subviews(child) }
+                }
+                if let view = parent.contentView { subviews(view) }
+            }
+            return found
+        }
+        func capture(_ name: String, _ parent: NSWindow) throws {
+            guard ProcessInfo.processInfo.environment["IMAGEALL_TEST_CAPTURE"] == "1" else { return }
+            let host = try XCTUnwrap(parent.contentView)
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            if let context = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext, let layer = host.layer {
+                context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+                context.fill(host.bounds)
+                context.translateBy(x: 0, y: host.bounds.height)
+                context.scaleBy(x: 1, y: -1)
+                layer.render(in: context)
+            }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID()).png")
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url, options: .withoutOverwriting)
+            print(name, url.path)
+        }
+        func press(_ label: String, in parent: NSWindow) async throws {
+            var elements = nodes(parent)
+            for _ in 0..<10 where !elements.contains(where: { $0.accessibilityLabel?() == label || $0.accessibilityTitle?() == label }) {
+                try await settle(100)
+                elements = nodes(parent)
+            }
+            let button = elements.first { $0.accessibilityLabel?() == label || $0.accessibilityTitle?() == label }
+            if button == nil {
+                try capture("missing", parent)
+                print("Missing", label, elements.prefix(80).map {
+                    ($0.accessibilityRole?()?.rawValue ?? "?") + "/" + ($0.accessibilityLabel?() ?? $0.accessibilityTitle?() ?? "")
+                })
+            }
+            let target = try XCTUnwrap(button, label)
+            // AppKit alert buttons can return false even when the action runs.
+            _ = target.accessibilityPerformPress?()
+            try await settle()
+        }
+        try await settle(900)
+        try capture("overview", window)
+        try await press("查找与取材", in: window)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        let session = try XCTUnwrap(presented)
+        XCTAssertEqual(session.source, fixture.sourceID)
+        XCTAssertNil(session.grant)
+        if localPort != nil {
+            func queryField(in view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.isEditable { return field }
+                for child in view.subviews {
+                    if let field = queryField(in: child) { return field }
+                }
+                return nil
+            }
+            let field = try XCTUnwrap(queryField(in: XCTUnwrap(sheet.contentView)))
+            XCTAssertTrue(sheet.makeFirstResponder(field))
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            editor.insertText("找2025年12月在京都拍摄、标签为片头的素材", replacementRange: editor.selectedRange())
+            try await settle(150)
+            try await press("发送并查找", in: sheet)
+            for _ in 0..<360 {
+                if !session.busy { break }
+                try await settle(100)
+            }
+            try capture("question", sheet)
+            XCTAssertTrue(session.message.isEmpty, session.message)
+            XCTAssertEqual(Set(session.result.matches.map(\.id)), [id, movieID])
+            XCTAssertEqual(session.filters?.year, 2025)
+            XCTAssertEqual(session.filters?.month, 12)
+            XCTAssertEqual(session.filters?.place, "京都")
+            XCTAssertEqual(session.filters?.tag, "片头")
+            XCTAssertNil(session.grant)
+        }
+        try await press("允许本机 Agent 查询所选来源", in: sheet)
+        let token = try XCTUnwrap(session.grant)
+        let query = ["query", "--year", "2025", "--month", "12", "--place", "京都", "--tag", "片头"]
+        _ = try await Self.runAgent(grant: token, args: query)
+        XCTAssertEqual(Set(session.result.matches.map(\.id)), [id, movieID])
+        try await settle()
+        try capture("found", sheet)
+        try await press("查看", in: sheet)
+        let viewer = try XCTUnwrap(sheet.attachedSheet)
+        try await settle(500)
+        try capture("viewer", viewer)
+        XCTAssertTrue(nodes(viewer).contains { $0.accessibilityLabel?() == "照片预览" })
+        try await press("返回候选", in: viewer)
+        try await press("播放", in: sheet)
+        let player = try XCTUnwrap(sheet.attachedSheet)
+        for _ in 0..<40 where workspace.videoViewingSession.state != .ready { try await settle(100) }
+        XCTAssertEqual(workspace.videoViewingSession.identity?.assetID, movieID)
+        XCTAssertEqual(workspace.videoViewingSession.state, .ready)
+        let playback = workspace.videoViewingSession.player
+        let playerItem = try XCTUnwrap(playback.currentItem)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        playerItem.add(output)
+        try await press("播放／暂停", in: player)
+        for _ in 0..<20 where playback.currentTime().seconds < 0.1 { try await settle(100) }
+        let time = playback.currentTime()
+        XCTAssertGreaterThan(time.seconds, 0)
+        XCTAssertNotNil(output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil))
+        playerItem.remove(output)
+        try await press("返回候选", in: player)
+        XCTAssertEqual(workspace.videoViewingSession.state, .idle)
+        XCTAssertNil(playback.currentItem)
+        try await press("选择 existing.png", in: sheet)
+        XCTAssertEqual(session.selected, [id])
+        try await press("仅允许预览", in: sheet)
+        XCTAssertEqual(session.permission, .preview)
+        _ = try await Self.runAgent(grant: token, args: ["preview", root.path])
+        try await press("交付所选…", in: sheet)
+        try await press("允许交付", in: sheet.attachedSheet ?? sheet)
+        XCTAssertEqual(session.permission, .delivery)
+        try capture("approved", sheet)
+        _ = try await Self.runAgent(grant: token, args: ["delivery", root.path])
+        try await press("完成", in: sheet)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertTrue(session.grant == nil)
+        _ = try await Self.runAgent(grant: token, args: query, valid: false)
+        try await press("查找与取材", in: window)
+        let next = try XCTUnwrap(presented)
+        XCTAssertFalse(next === session)
+        XCTAssertNil(next.grant)
+        XCTAssertNil(next.filters)
+        XCTAssertTrue(next.result.matches.isEmpty)
+        try await press("完成", in: XCTUnwrap(window.attachedSheet))
     }
 }

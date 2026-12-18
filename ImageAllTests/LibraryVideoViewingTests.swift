@@ -684,7 +684,7 @@ private actor CloudVideoPhotosFake: PhotosVideoResourcePort {
     }
 }
 
-private struct InteractiveSyntheticVideoProvider: LibraryVideoPlaybackProviding {
+struct InteractiveSyntheticVideoProvider: LibraryVideoPlaybackProviding {
     let url: URL
     func prepareVideoPlayback(assetID: UUID) async throws -> LibraryVideoPlaybackResource {
         LibraryVideoPlaybackResource(url: url)

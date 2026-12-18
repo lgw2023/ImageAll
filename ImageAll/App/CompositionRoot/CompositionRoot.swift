@@ -537,7 +537,9 @@ struct CompositionRoot {
                 clock: clock, photosSource: photosAccess))
         let workspaceModel = LibraryWorkspaceModel(
             service: service,
-            discovery: DiscoverySession(catalog: LibraryDiscovery(database: runtime.database), media: storyMedia),
+            discovery: DiscoveryContext(catalog: LibraryDiscovery(database: runtime.database)) {
+                DiscoverySession(catalog: $0, media: storyMedia)
+            },
             review: personalizationReview,
             contextualTagFeed: ContextualTagFeedService(database: runtime.database),
             trainingWorkspace: trainingWorkspace,

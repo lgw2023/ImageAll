@@ -20,7 +20,7 @@ struct LibraryDiscoveryView: View {
                     Text("请选择图库或文件夹").tag(nil as UUID?)
                     ForEach(sources) { Text($0.displayName).tag(Optional($0.id)) }
                 }
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("完成") { session.revoke(); dismiss() }.keyboardShortcut(.cancelAction)
             }
             HStack {
                 Picker("", selection: $manual) {
@@ -77,7 +77,9 @@ struct LibraryDiscoveryView: View {
                 HStack {
                     Toggle("选择", isOn: Binding(get: { session.selected.contains(item.id) }, set: {
                         if $0 { session.selected.insert(item.id) } else { session.selected.remove(item.id) }
-                    })).labelsHidden().disabled(item.facts.availability != "available")
+                    })).labelsHidden()
+                        .accessibilityLabel("选择 \(item.fileName ?? item.facts.format)")
+                        .disabled(item.facts.availability != "available")
                     DiscoveryThumbnail(item: item, model: model)
                     VStack(alignment: .leading) {
                         Text(item.fileName ?? item.facts.format).font(.headline)
@@ -107,9 +109,22 @@ struct LibraryDiscoveryView: View {
         .onChange(of: sources.map(\.id)) {
             if let id = session.source, !sources.contains(where: { $0.id == id }) { session.choose(nil) }
         }
-        .sheet(item: $viewing) { item in
-            DiscoveryViewer(item: item, model: model)
+        .sheet(item: viewerPresentation) { item in
+            DiscoveryViewer(item: item, model: model, onReturn: closeViewer)
         }
+    }
+
+    private var viewerPresentation: Binding<DiscoveryMatch?> {
+        Binding(get: { viewing }, set: { next in
+            if next == nil { closeViewer() }
+        })
+    }
+
+    private func closeViewer() {
+        if let viewing, viewing.facts.kind == "video" {
+            model.videoViewingSession.stop(ifMatching: .init(assetID: viewing.id, revision: viewing.revision))
+        }
+        viewing = nil
     }
 
     @ViewBuilder private var agentControls: some View {
@@ -181,7 +196,7 @@ private struct DiscoveryThumbnail: View {
 private struct DiscoveryViewer: View {
     let item: DiscoveryMatch
     let model: LibraryWorkspaceModel
-    @Environment(\.dismiss) private var dismiss
+    let onReturn: () -> Void
     @State private var image: NSImage?
     @State private var loading = true
 
@@ -190,12 +205,13 @@ private struct DiscoveryViewer: View {
             HStack {
                 Text(item.fileName ?? item.facts.kind)
                 Spacer()
-                Button("返回候选") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("返回候选", action: onReturn).keyboardShortcut(.cancelAction)
             }
             if item.facts.kind == "video" {
                 LibraryVideoViewer(assetID: item.id, contentRevision: item.revision, model: model)
             } else if let image {
                 Image(nsImage: image).resizable().scaledToFit()
+                    .accessibilityLabel("照片预览")
             } else if loading { ProgressView() }
             else { Text("预览不可用，请检查来源或原件状态。") }
         }.padding().frame(width: 780, height: 550)

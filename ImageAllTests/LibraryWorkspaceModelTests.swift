@@ -18714,6 +18714,12 @@ private final class RecordingContextualTagFeedPort: ContextualTagFeedPort, @unch
 final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendable {
     var sceneReviewTags: GRDBTagCatalogRepository?
     var sourceImportFixture: SourceImportUIFixture?
+    var fixtureImages: LibraryAssetImageLoader?
+    func fetchGalleryOverview() throws -> GalleryOverviewSnapshot {
+        guard let fixture = sourceImportFixture else { return .empty }
+        return try GRDBAssetCatalogQueryRepository(database: fixture.database).fetchGalleryOverview()
+    }
+
     func interruptedImports(sourceID: UUID) throws -> [InterruptedFolderImport] {
         try sourceImportFixture?.importer.interruptedImports(sourceID: sourceID) ?? []
     }
@@ -19816,7 +19822,10 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func loadThumbnailPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
-        try await LibraryImagePayload(data: loadThumbnail(assetID: assetID), contentRevision: contentRevision)
+        if let fixtureImages {
+            return try await fixtureImages.loadPayload(assetID: assetID, variant: .grid, contentRevision: contentRevision)
+        }
+        return try await LibraryImagePayload(data: loadThumbnail(assetID: assetID), contentRevision: contentRevision)
     }
 
     func loadOriginalAspectThumbnailPayloadIfCached(
@@ -19828,7 +19837,10 @@ final class FakeLibraryWorkspaceService: LibraryWorkspacePort, @unchecked Sendab
     }
 
     func loadPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
-        try await LibraryImagePayload(data: loadPreview(assetID: assetID), contentRevision: contentRevision)
+        if let fixtureImages {
+            return try await fixtureImages.loadPayload(assetID: assetID, variant: .preview, contentRevision: contentRevision)
+        }
+        return try await LibraryImagePayload(data: loadPreview(assetID: assetID), contentRevision: contentRevision)
     }
 
     func loadThumbnail(assetID: UUID) async throws -> Data {

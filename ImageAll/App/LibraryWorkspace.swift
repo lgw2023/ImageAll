@@ -1840,7 +1840,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     fileprivate let review: any PersonalizationReviewPort
     private let contextualTagFeed: any ContextualTagFeedPort
-    let discovery: DiscoverySession?
+    let discovery: DiscoveryContext?
     private let service: any LibraryWorkspacePort
     private let trainingWorkspace: (any TrainingWorkspacePort)?
     private let librarySlimming: (any LibrarySlimmingScanPort)?
@@ -1975,7 +1975,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     init(
         service: any LibraryWorkspacePort,
-        discovery: DiscoverySession? = nil,
+        discovery: DiscoveryContext? = nil,
         review: any PersonalizationReviewPort = EmptyPersonalizationReviewPort(),
         contextualTagFeed: any ContextualTagFeedPort = EmptyContextualTagFeedPort(),
         trainingWorkspace: (any TrainingWorkspacePort)? = nil,
@@ -13897,7 +13897,26 @@ struct LibraryWorkspaceView: View {
     @State private var selection: LibrarySidebarSelection? = .galleryOverview
     @State private var worldMapNavigationState = WorldMapNavigationState.empty
     @State private var worldMapGalleryScope: WorldMapGalleryScope?
-    @State private var showDiscovery = false
+    @State private var discoverySession: DiscoverySession?
+
+    private func openDiscovery() {
+        let browsing: UUID?
+        if case let .source(id) = selection { browsing = id } else { browsing = nil }
+        guard let context = model.discovery, discoverySession == nil else { return }
+        discoverySession = context.open(browsing: browsing, sources: model.sources)
+    }
+
+    private var discoveryPresentation: Binding<DiscoverySession?> {
+        Binding(get: { discoverySession }, set: { next in
+            if next == nil { closeDiscovery() }
+        })
+    }
+
+    private func closeDiscovery() {
+        discoverySession?.revoke()
+        discoverySession = nil
+    }
+
     @State private var searchText = ""
     @State private var newTagName = ""
     @State private var sourcePendingDisable: LibrarySourceSummary?
@@ -14009,6 +14028,9 @@ struct LibraryWorkspaceView: View {
                         layoutState.updateWindowWidth(width)
                     }
             }
+        }
+        .sheet(item: discoveryPresentation) { session in
+            LibraryDiscoveryView(session: session, model: model)
         }
         .sheet(
             item: Binding(
@@ -14193,7 +14215,8 @@ struct LibraryWorkspaceView: View {
             AnyView(GalleryOverviewView(
                 model: model,
                 sourceOnboarding: model.canSetUpFirstMediaSource ? sourceOnboarding : nil,
-                hasIndexedAssets: !model.items.isEmpty
+                hasIndexedAssets: !model.items.isEmpty,
+                onFind: openDiscovery
             )
             .equatable()
             .navigationTitle("图库总览"))
@@ -14251,12 +14274,9 @@ struct LibraryWorkspaceView: View {
             .navigationTitle(model.browsingTitle)
             .toolbar {
                 if model.discovery != nil {
-                    Button("查找与取材", systemImage: "sparkle.magnifyingglass") { showDiscovery = true }
+                    Button("查找与取材", systemImage: "sparkle.magnifyingglass", action: openDiscovery)
                         .help("自然语言查找、复核候选与 Agent 取材")
                 }
-            }
-            .sheet(isPresented: $showDiscovery, onDismiss: { model.discovery?.revoke() }) {
-                if let session = model.discovery { LibraryDiscoveryView(session: session, model: model) }
             }
             .searchable(
                 text: $searchText,
@@ -14594,6 +14614,7 @@ struct LibraryWorkspaceView: View {
             }
         }
         .onDisappear {
+            closeDiscovery()
             model.stopVideoHoverPlayback()
         }
         .alert(

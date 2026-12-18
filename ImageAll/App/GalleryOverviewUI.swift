@@ -6,6 +6,7 @@ struct GalleryOverviewView: View, Equatable {
     let model: LibraryWorkspaceModel
     let sourceOnboarding: GallerySourceOnboardingView?
     let hasIndexedAssets: Bool
+    let onFind: () -> Void
     @State private var snapshot: GalleryOverviewSnapshot?
     @State private var isLoading = false
     @State private var loadFailed = false
@@ -90,9 +91,11 @@ struct GalleryOverviewView: View, Equatable {
             VStack(alignment: .leading, spacing: 8) {
                 Text("图库总览")
                     .font(.system(size: 34, weight: .bold, design: .rounded))
-                Text("从规模、精确冗余、来源、时间与正样本标签，看清你的整座图库。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                if model.discovery != nil {
+                    Button("查找与取材", systemImage: "sparkle.magnifyingglass", action: onFind)
+                        .buttonStyle(.borderedProminent)
+                        .help("按描述或条件找照片和视频，也可授权本机 Agent 查询")
+                }
             }
 
             Spacer(minLength: 20)
