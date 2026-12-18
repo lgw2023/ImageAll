@@ -45,12 +45,7 @@ struct LibraryDiscovery: Sendable {
 
     func search(_ filters: SemanticFilters, source: UUID, now: Date = Date(),
                 zone: TimeZone = .current, only: UUID? = nil) throws -> DiscoveryResult {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = zone
-        let year = filters.year ?? calendar.component(.year, from: now)
-        guard let start = calendar.date(from: DateComponents(year: year, month: filters.month ?? 1, day: 1)),
-              let end = calendar.date(byAdding: filters.month == nil ? .year : .month, value: 1, to: start)
-        else { throw CatalogQueryError.notFound }
+        let interval = try filters.captureInterval(now: now, zone: zone)
         let iso = ISO8601DateFormatter()
         iso.timeZone = zone
         let sourceKey = source.uuidString.lowercased()
@@ -101,8 +96,8 @@ struct LibraryDiscovery: Sendable {
                     }
                 }
             }
-            args.append(Int64(start.timeIntervalSince1970 * 1000))
-            args.append(Int64(end.timeIntervalSince1970 * 1000))
+            args.append(Int64(interval.start.timeIntervalSince1970 * 1000))
+            args.append(Int64(interval.end.timeIntervalSince1970 * 1000))
             let rows = try Row.fetchCursor(db, sql: """
                 SELECT asset.id, l.source_kind AS location_kind, asset.media_kind, asset.media_type, asset.duration_ms, asset.content_revision,
                        asset.media_created_at_ms, asset.file_name, asset.width, asset.height, asset.availability,

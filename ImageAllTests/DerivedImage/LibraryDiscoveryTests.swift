@@ -275,6 +275,29 @@ extension LibraryDiscoveryTests {
 }
 
 extension LibraryDiscoveryTests {
+    func testCaptureDaysRespectCalendarAndRejectAmbiguousRanges() throws {
+        let now = Date(timeIntervalSince1970: 1_770_000_000)
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let leap = try XCTUnwrap(CaptureDays.extract("找2024年1月至2月在京都的照片", now: now))
+        XCTAssertEqual(leap.days.start, "2024-01-01")
+        XCTAssertEqual(leap.days.end, "2024-02-29")
+        XCTAssertEqual(leap.question, "找2024年1月在京都的照片")
+        XCTAssertEqual(try CaptureDays.extract("去年12月15号到17号的照片", now: now)?.days.end, "2025-12-17")
+        let single = try XCTUnwrap(CaptureDays.extract("找2025-03-09的素材", now: now))
+        XCTAssertEqual(try single.days.interval(in: zone).duration, 23 * 3600)
+        XCTAssertThrowsError(try CaptureDays.extract("2025年2月29日的照片", now: now))
+        XCTAssertThrowsError(try CaptureDays.extract("2025年12月31日到1月2日的照片", now: now))
+        XCTAssertThrowsError(try CaptureDays.extract("2025年1月2日和5日的照片", now: now))
+        XCTAssertThrowsError(try CaptureDays.extract("2026年1月1日到月底的照片", now: now))
+        for raw in [#"{"startDate":"2025-01-01"}"#, #"{"startDate":"2025-02-29","endDate":"2025-03-01"}"#,
+                    #"{"startDate":"2025-01-02","endDate":"2025-01-01"}"#,
+                    #"{"year":2025,"startDate":"2025-01-01","endDate":"2025-01-01"}"#] {
+            XCTAssertThrowsError(try SemanticFilters.parse(Data(raw.utf8)))
+        }
+        let only = try SemanticFilters.parse(Data(#"{"startDate":"2025-01-01","endDate":"2025-01-01"}"#.utf8))
+        XCTAssertThrowsError(try only.resolving(nil))
+    }
+
     func testModelCannotDropAnExplicitMonthOrInventOneForASeason() throws {
         let now = Date(timeIntervalSince1970: 1_770_000_000)
         let plan = try SemanticFilters.parse(Data(#"{"year":2025,"tag":"夏天"}"#.utf8))
@@ -367,7 +390,7 @@ extension LibraryDiscoveryTests {
         try jpeg.write(to: photo)
         let date = AVMutableMetadataItem()
         date.identifier = .quickTimeMetadataCreationDate
-        date.value = "2025-12-15T12:00:00+09:00" as NSString
+        date.value = "2026-01-02T12:00:00+09:00" as NSString
         let gps = AVMutableMetadataItem()
         gps.identifier = .quickTimeMetadataLocationISO6709
         gps.value = "+35.0100+135.7600/" as NSString
@@ -467,7 +490,7 @@ extension LibraryDiscoveryTests {
             let field = try XCTUnwrap(queryField(in: XCTUnwrap(sheet.contentView)))
             XCTAssertTrue(sheet.makeFirstResponder(field))
             let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
-            editor.insertText("找2025年12月在京都拍摄、标签为片头的素材", replacementRange: editor.selectedRange())
+            editor.insertText("找2025年12月15日到2026年1月2日在京都拍摄、标签为片头的素材", replacementRange: editor.selectedRange())
             try await ui.settle(150)
             try await ui.press("发送并查找", in: sheet)
             for _ in 0..<360 {
@@ -477,14 +500,14 @@ extension LibraryDiscoveryTests {
             try ui.capture("question", sheet)
             XCTAssertTrue(session.message.isEmpty, session.message)
             XCTAssertEqual(Set(session.result.matches.map(\.id)), [id, movieID])
-            XCTAssertEqual(session.filters?.year, 2025)
-            XCTAssertEqual(session.filters?.month, 12)
+            XCTAssertEqual(session.filters?.startDate, "2025-12-15")
+            XCTAssertEqual(session.filters?.endDate, "2026-01-02")
             XCTAssertEqual(session.filters?.place, "京都")
             XCTAssertEqual(session.filters?.tag, "片头")
             XCTAssertNil(session.grant)
         }
         if localPort == nil {
-            try await session.search(SemanticFilters.parse(Data(#"{"year":2025,"month":12,"place":"京都","tag":"片头"}"#.utf8)))
+            try await session.search(SemanticFilters.parse(Data(#"{"startDate":"2025-12-15","endDate":"2026-01-02","place":"京都","tag":"片头"}"#.utf8)))
             try await ui.settle()
         }
         XCTAssertEqual(session.result.pendingCount, 2)
@@ -522,14 +545,19 @@ extension LibraryDiscoveryTests {
         XCTAssertTrue(session.agentQuery)
         try await ui.settle()
         try ui.capture("nearby", sheet)
-        let query = ["query", "--year", "2025", "--month", "12", "--place", "京都", "--tag", "片头"]
+        XCTAssertEqual(session.result.matches.map(\.id), [id])
+        _ = try await Self.runAgent(grant: token, args: ["query", "--date", "2026-01-02", "--tag", "片头"])
+        XCTAssertEqual(session.result.matches.map(\.id), [movieID])
+        _ = try await Self.runAgent(grant: token, args: ["query", "--from", "2025-12-16", "--to", "2026-01-01"])
+        XCTAssertTrue(session.result.matches.isEmpty)
+        let query = ["query", "--from", "2025-12-15", "--to", "2026-01-02", "--place", "京都", "--tag", "片头"]
         let facts = try await Self.runAgent(grant: token, args: query)
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(facts.utf8)) as? [String: Any])
         let stops = try XCTUnwrap(payload["possibleStops"] as? [[String: Any]])
-        XCTAssertEqual(stops.count, 1)
+        XCTAssertEqual(stops.compactMap { $0["date"] as? String }, ["2025-12-15", "2026-01-02"])
         XCTAssertEqual(stops.first?["nearbyCity"] as? String, "京都（JP）")
         XCTAssertEqual(stops.first?["photo"] as? Int, 1)
-        XCTAssertEqual(stops.first?["video"] as? Int, 1)
+        XCTAssertEqual(stops.last?["video"] as? Int, 1)
         XCTAssertEqual((payload["inferredDays"] as? [Any])?.count, 0)
         XCTAssertEqual(session.result.pendingCount, 2)
         XCTAssertFalse(facts.contains("135.76"))
@@ -588,7 +616,26 @@ extension LibraryDiscoveryTests {
         XCTAssertNil(next.grant)
         XCTAssertNil(next.filters)
         XCTAssertTrue(next.result.matches.isEmpty)
-        try await ui.press("完成", in: XCTUnwrap(window.attachedSheet))
+        let manualSheet = try XCTUnwrap(window.attachedSheet)
+        try await ui.press("手动", in: manualSheet)
+        try await ui.press("指定日期", in: manualSheet)
+        func pickers(_ view: NSView) -> [NSDatePicker] {
+            if let picker = view as? NSDatePicker { return [picker] }
+            return view.subviews.flatMap { pickers($0) }
+        }
+        let dateControls = pickers(try XCTUnwrap(manualSheet.contentView))
+        XCTAssertEqual(dateControls.count, 2)
+        let style = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
+        for (picker, value) in zip(dateControls, ["2025-12-15", "2026-01-02"]) {
+            picker.dateValue = try style.parse(value)
+            XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+            try await ui.settle(150)
+        }
+        try await ui.press("本机查找", in: manualSheet)
+        try ui.capture("manual-days", manualSheet)
+        XCTAssertEqual(next.result.matches.map(\.id), [id, movieID])
+        XCTAssertNil(next.grant)
+        try await ui.press("完成", in: manualSheet)
     }
 }
 

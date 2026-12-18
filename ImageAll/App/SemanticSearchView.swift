@@ -47,7 +47,7 @@ struct SemanticModelSettings: View {
             }.disabled(busy)
             Section("试解析已保存的模型") {
                 TextField("取材需求", text: $example).disabled(busy)
-                Text("仅发送输入文字、当前日期和固定字段说明。文字中写出的地点或坐标也会发送。不会附加图库、标签列表或照片。调用可能计费。")
+                Text("仅发送文字、当前日期和固定字段说明。明确的起止日只发送起始年月。文字中写出的地点或坐标也会发送。不会附加图库、标签列表或照片。调用可能计费。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button(busy ? "解析中…" : "发送并试解析") {
                     busy = true

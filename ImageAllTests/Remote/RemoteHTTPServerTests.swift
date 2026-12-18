@@ -2190,6 +2190,13 @@ final class RemoteHTTPServerTests: XCTestCase {
             print("Agent stops \(stops.count), confirmed days \(matches - pending)")
             XCTAssertEqual(session.result.matches.map(\.id), try current().matches.map(\.id))
             XCTAssertEqual(session.result.pendingCount, pending)
+            // Keep the later trip alone, including for the grant used to deliver and recheck it.
+            _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: [
+                "query", "--from", "2026-01-31", "--to", "2026-02-03", "--country", "泰国", "--tag", "海边"
+            ])
+            XCTAssertEqual(session.result.matches.map(\.id), matches == 2 ? [env.assetID] : [])
+            XCTAssertEqual(session.result.pendingCount, pending)
+            print("January 31 through February 3: \(session.result.matches.count) matches, \(session.result.pendingCount) pending")
         }
         try await checkAgent(matches: 2, pending: 1)
         try await server.startIsolatedForTests()

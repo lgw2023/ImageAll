@@ -8,6 +8,9 @@ struct LibraryDiscoveryView: View {
     @State private var viewing: DiscoveryMatch?
     @State private var confirmDelivery = false
     @State private var manual = false
+    @State private var useDays = false
+    @State private var firstDay = Date()
+    @State private var lastDay: Date?
     @State private var fields: [String: String] = [:]
 
     private var sources: [LibrarySourceSummary] { model.sources.filter { $0.state == .active } }
@@ -30,8 +33,15 @@ struct LibraryDiscoveryView: View {
                 if manual {
                     VStack {
                         HStack {
-                            field("year", "年")
-                            field("month", "月")
+                            Toggle("指定日期", isOn: $useDays)
+                            if useDays {
+                                dayPickers
+                            } else {
+                                field("year", "年")
+                                field("month", "月")
+                            }
+                        }
+                        HStack {
                             field("country", "国家")
                             field("place", "地点")
                             field("tag", "标签")
@@ -55,8 +65,8 @@ struct LibraryDiscoveryView: View {
                     }
                 }.disabled(session.source == nil || session.busy)
             }
-            Text(manual ? "默认查今年。地点匹配已命名地点或同名人工标签。按坐标估算的国家或附近城市（20 公里内）需确认。"
-                 : "向「设置 → 语言模型」所选服务发送输入文字、日期和字段说明，可能计费。匹配仅在本机进行，默认今年。")
+            Text(manual ? "按 Mac 当地拍摄日期查找，默认今年。指定日期包含首尾两天。按坐标估算的国家或附近城市（20 公里内）需确认。"
+                 : "向「设置 → 语言模型」所选服务发送文字、当前日期和字段说明，可能计费。明确的起止日只发送起始年月。默认查今年。")
                 .font(.caption).foregroundStyle(.secondary)
             if session.busy && session.exportProgress == nil { ProgressView().controlSize(.small) }
             if let plan = session.filters {
@@ -177,13 +187,35 @@ struct LibraryDiscoveryView: View {
         }
     }
 
+    private var dayPickers: some View {
+        HStack {
+            DatePicker("从", selection: $firstDay, displayedComponents: .date)
+                .onChange(of: firstDay) { old, new in
+                    let calendar = CaptureDays.calendar(.current)
+                    if let lastDay, calendar.isDate(old, inSameDayAs: lastDay) || lastDay < calendar.startOfDay(for: new) {
+                        self.lastDay = nil
+                    }
+                }
+            DatePicker("至", selection: Binding(get: { lastDay ?? firstDay }, set: { lastDay = $0 }),
+                       displayedComponents: .date)
+        }
+        .environment(\.calendar, CaptureDays.calendar(.current))
+        .datePickerStyle(.field)
+    }
+
     private func field(_ key: String, _ title: String) -> some View {
         TextField(title, text: Binding(get: { fields[key] ?? "" }, set: { fields[key] = $0 }))
     }
 
     private func manualFilters() throws -> SemanticFilters {
         var body: [String: Any] = [:]
+        if useDays {
+            let style = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
+            body["startDate"] = style.format(firstDay)
+            body["endDate"] = style.format(lastDay ?? firstDay)
+        }
         for (key, raw) in fields {
+            if useDays && (key == "month" || key == "year") { continue }
             let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else { continue }
             switch key {
