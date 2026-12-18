@@ -358,6 +358,7 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
     }
 
     static func writeNormalizedJPEG(_ sourceData: Data, to destination: URL,
+                                    maximumPixelSize: Int = 4_096,
                                     mode: TimeStoryPresentationMode = .fullFrameWithBackground,
                                     aspect: TimeStoryPackageAspect = .landscape) throws {
         guard let source = CGImageSourceCreateWithData(sourceData as CFData, nil) else {
@@ -366,7 +367,7 @@ struct StoryRenderPackageExporter: TimeStoryPackageExporting, Sendable {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 4_096,
+            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),

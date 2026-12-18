@@ -41,6 +41,71 @@ struct PersonalizationReviewOverviewInputs: Sendable {
 struct GRDBPersonalizationReviewRepository: Sendable {
     let database: CatalogDatabase
 
+    static func pendingPairsSQL(sourceClause: String) -> String {
+        """
+        WITH pending_pairs AS (
+            SELECT p.asset_id, p.tag_id
+            FROM prediction p
+            JOIN tag_model m
+                ON m.media_kind = p.media_kind
+                AND m.tag_id = p.tag_id
+                AND m.current_revision = p.model_revision
+            JOIN tag t ON t.id = p.tag_id AND t.state = 'active'
+            JOIN asset a
+                ON a.id = p.asset_id
+                AND a.content_revision = p.content_revision
+                AND a.locator_state = 'current'
+                AND a.availability = 'available'
+            LEFT JOIN asset_tag_decision d
+                ON d.asset_id = p.asset_id AND d.tag_id = p.tag_id
+            WHERE p.media_kind = ?
+                AND a.media_kind = ?
+                AND p.state = 'pendingReview' AND d.asset_id IS NULL\(sourceClause)
+            UNION ALL
+            SELECT p.asset_id, p.tag_id
+            FROM standard_prediction p
+            JOIN ontology_pack pack
+                ON pack.standard_pack_id = p.standard_pack_id
+                AND pack.standard_pack_revision = p.standard_pack_revision
+                AND pack.state = 'active'
+            JOIN standard_tag_binding binding
+                ON binding.tag_id = p.tag_id
+                AND binding.ontology_id = pack.ontology_id
+                AND binding.ontology_revision = pack.ontology_revision
+            JOIN tag t ON t.id = p.tag_id AND t.state = 'active'
+            JOIN asset a
+                ON a.id = p.asset_id
+                AND a.content_revision = p.content_revision
+                AND a.locator_state = 'current'
+                AND a.availability = 'available'
+            LEFT JOIN asset_tag_decision d
+                ON d.asset_id = p.asset_id AND d.tag_id = p.tag_id
+            WHERE a.media_kind = ?
+                AND p.state = 'pendingReview' AND d.asset_id IS NULL\(sourceClause)
+            UNION ALL
+            SELECT p.asset_id, p.tag_id
+            FROM personal_prediction p
+            JOIN personal_suggestion_model m
+                ON m.media_kind = p.media_kind
+                AND m.method = p.method AND m.tag_id = p.tag_id
+            JOIN personal_suggestion_tag pst
+                ON pst.media_kind = p.media_kind
+                AND pst.method = p.method AND pst.tag_id = p.tag_id
+            JOIN tag t ON t.id = p.tag_id AND t.state = 'active'
+            JOIN asset a
+                ON a.id = p.asset_id
+                AND a.content_revision = p.content_revision
+                AND a.locator_state = 'current'
+                AND a.availability = 'available'
+            LEFT JOIN asset_tag_decision d
+                ON d.asset_id = p.asset_id AND d.tag_id = p.tag_id
+            WHERE p.media_kind = ?
+                AND a.media_kind = ?
+                AND p.state = 'pendingReview' AND d.asset_id IS NULL\(sourceClause)
+        )
+        """
+    }
+
     func totalPendingSuggestionCount(sourceIDs: [UUID]? = nil) throws -> Int {
         try totalPendingSuggestionCount(mediaKind: .image, sourceIDs: sourceIDs)
     }
@@ -61,66 +126,7 @@ struct GRDBPersonalizationReviewRepository: Sendable {
             try Int.fetchOne(
                 db,
                 sql: """
-                WITH pending_pairs AS (
-                    SELECT p.asset_id, p.tag_id
-                    FROM prediction p
-                    JOIN tag_model m
-                        ON m.media_kind = p.media_kind
-                        AND m.tag_id = p.tag_id
-                        AND m.current_revision = p.model_revision
-                    JOIN tag t ON t.id = p.tag_id AND t.state = 'active'
-                    JOIN asset a
-                        ON a.id = p.asset_id
-                        AND a.content_revision = p.content_revision
-                        AND a.locator_state = 'current'
-                        AND a.availability = 'available'
-                    LEFT JOIN asset_tag_decision d
-                        ON d.asset_id = p.asset_id AND d.tag_id = p.tag_id
-                    WHERE p.media_kind = ?
-                        AND a.media_kind = ?
-                        AND p.state = 'pendingReview' AND d.asset_id IS NULL\(sourceClause)
-                    UNION ALL
-                    SELECT p.asset_id, p.tag_id
-                    FROM standard_prediction p
-                    JOIN ontology_pack pack
-                        ON pack.standard_pack_id = p.standard_pack_id
-                        AND pack.standard_pack_revision = p.standard_pack_revision
-                        AND pack.state = 'active'
-                    JOIN standard_tag_binding binding
-                        ON binding.tag_id = p.tag_id
-                        AND binding.ontology_id = pack.ontology_id
-                        AND binding.ontology_revision = pack.ontology_revision
-                    JOIN tag t ON t.id = p.tag_id AND t.state = 'active'
-                    JOIN asset a
-                        ON a.id = p.asset_id
-                        AND a.content_revision = p.content_revision
-                        AND a.locator_state = 'current'
-                        AND a.availability = 'available'
-                    LEFT JOIN asset_tag_decision d
-                        ON d.asset_id = p.asset_id AND d.tag_id = p.tag_id
-                    WHERE a.media_kind = ?
-                        AND p.state = 'pendingReview' AND d.asset_id IS NULL\(sourceClause)
-                    UNION ALL
-                    SELECT p.asset_id, p.tag_id
-                    FROM personal_prediction p
-                    JOIN personal_suggestion_model m
-                        ON m.media_kind = p.media_kind
-                        AND m.method = p.method AND m.tag_id = p.tag_id
-                    JOIN personal_suggestion_tag pst
-                        ON pst.media_kind = p.media_kind
-                        AND pst.method = p.method AND pst.tag_id = p.tag_id
-                    JOIN tag t ON t.id = p.tag_id AND t.state = 'active'
-                    JOIN asset a
-                        ON a.id = p.asset_id
-                        AND a.content_revision = p.content_revision
-                        AND a.locator_state = 'current'
-                        AND a.availability = 'available'
-                    LEFT JOIN asset_tag_decision d
-                        ON d.asset_id = p.asset_id AND d.tag_id = p.tag_id
-                    WHERE p.media_kind = ?
-                        AND a.media_kind = ?
-                        AND p.state = 'pendingReview' AND d.asset_id IS NULL\(sourceClause)
-                )
+                \(Self.pendingPairsSQL(sourceClause: sourceClause))
                 SELECT COUNT(*) FROM pending_pairs
                 """,
                 arguments: StatementArguments(

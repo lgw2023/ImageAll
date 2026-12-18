@@ -25,6 +25,7 @@ struct TrainingWorkspaceView: View {
     @State private var isPresentingTrainingSetup = false
     @State private var pendingLaunchRequest: TrainingWorkspaceLaunchRequest?
     @State private var showsRunNavigator = true
+    @State private var showingFeedback = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,6 +50,7 @@ struct TrainingWorkspaceView: View {
             }
         }
         .navigationTitle("训练工程")
+        .sheet(isPresented: $showingFeedback) { TagFeedbackSheet(model: model) }
         .accessibilityLabel("训练工程工作台")
         .task {
             await model.refreshTrainingWorkspace(presentation: .automatic)
@@ -133,6 +135,9 @@ struct TrainingWorkspaceView: View {
                     "打开训练设置，选择目标标签、训练方法和\(model.selectedMediaKind.displayName)范围，再确认创建任务。"
                 )
 
+                if model.selectedMediaKind == .image {
+                    Button("比较反馈效果") { showingFeedback = true }
+                }
                 trainingSlotMenu
 
                 Button {
@@ -1949,6 +1954,64 @@ private extension TrainingRunState {
         case .succeeded: .green
         case .failed: .red
         case .cancelled: .orange
+        }
+    }
+}
+
+private struct TagFeedbackSheet: View {
+    @ObservedObject var model: LibraryWorkspaceModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var tag: UUID?
+    @State private var busy = false
+    @State private var report: FeedbackEvaluation.Report?
+    @State private var message = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("比较反馈效果 · 照片").font(.title2.bold())
+            Text("用现有人工标注回放「正反样本对比」。每类从最近 96 条中取已有特征的照片，固定留出相同数量的接受和拒绝样本。两次训练均不使用留出照片。")
+            Text("采用当前建议阈值，对比加入近期标注前后各自最新的正反样本，每类最多 12 项。不会发布模型或更改标签。")
+                .foregroundStyle(.secondary)
+            Picker("个人标签", selection: $tag) {
+                Text("请选择").tag(nil as UUID?)
+                ForEach(model.tags.filter { $0.state == .active }) { Text($0.displayName).tag(Optional($0.id)) }
+            }.disabled(busy).onChange(of: tag) { report = nil; message = "" }
+            if let report {
+                Text("留出 \(report.heldOut) 张 · 近期反馈前后对照").font(.headline)
+                Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 8) {
+                    GridRow { Text("阶段"); Text("训练样本"); Text("前 20 条内命中"); Text("总建议") }
+                    scoreRow("之前", report.initialTraining, report.before)
+                    scoreRow("之后", report.finalTraining, report.after)
+                }.monospacedDigit()
+                Text("仅代表本次留出集，建议不足 20 条时按实际条数计算。").font(.caption)
+            }
+            if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+            HStack {
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(busy ? "计算中…" : "开始比较") {
+                    guard let tag else { return }
+                    busy = true
+                    report = nil
+                    message = ""
+                    Task {
+                        defer { busy = false }
+                        do { report = try await model.compareTagFeedback(tag) }
+                        catch PersonalizedSuggestionError.insufficientSamples {
+                            message = "样本不足。需要接受和拒绝各至少 4 张有特征缓存的照片，且较早一批要能提供各 2 张训练样本。可先运行正反样本对比。"
+                        } catch { message = "读取特征或计算失败，请核对来源和特征缓存。" }
+                    }
+                }.disabled(busy || tag == nil)
+            }
+        }.padding(24).frame(width: 520).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func scoreRow(_ title: String, _ size: Int, _ score: FeedbackEvaluation.Score) -> some View {
+        GridRow {
+            Text(title)
+            Text(String(size))
+            Text(score.evaluated == 0 ? "无建议" : "\(score.hits) / \(score.evaluated)")
+            Text(String(score.suggestions))
         }
     }
 }

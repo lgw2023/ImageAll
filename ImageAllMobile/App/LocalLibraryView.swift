@@ -775,6 +775,52 @@ final class LocalLibraryModel: ObservableObject {
         )
     }
 
+    /// Explicitly requested poster frames only. Never add bytes to the durable fact snapshot.
+    func sendSharedPreviews(_ snapshot: LocalSharedSnapshot, receipt: RemoteLocalLibrarySnapshotReceipt,
+                            to remote: RemoteCompanionModel) async throws -> Int {
+        guard let store else { throw LocalFavoriteSourceError.storeUnavailable }
+        let newest = snapshot.assets.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        var sent = 0
+        for item in newest.prefix(RemoteLocalLibraryPreview.batchLimit) {
+            try Task.checkCancellation()
+            try await store.validateSharedSnapshotIdentity(snapshot)
+            guard let asset = Self.visiblePhoto(item.localIdentifier) else { continue }
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = false
+            options.resizeMode = .exact
+            let jpeg: Data? = await withCheckedContinuation { continuation in
+                PHImageManager.default().requestImage(for: asset,
+                    targetSize: CGSize(width: 640, height: 640), contentMode: .aspectFit, options: options
+                ) { @Sendable image, info in
+                    guard let image, info?[PHImageErrorKey] == nil,
+                          (info?[PHImageCancelledKey] as? Bool) != true,
+                          let data = image.jpegData(compressionQuality: 0.62),
+                          data.count <= RemoteLocalLibraryPreview.maximumBytes else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: data)
+                }
+            }
+            try await store.validateSharedSnapshotIdentity(snapshot)
+            guard let jpeg, let current = Self.visiblePhoto(item.localIdentifier),
+                  current.modificationDate == asset.modificationDate else { continue }
+            try await remote.sharePreview(.init(receipt: receipt, assetID: item.id, jpeg: jpeg))
+            sent += 1
+        }
+        return sent
+    }
+
+    private static func visiblePhoto(_ identifier: String) -> PHAsset? {
+        let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard permission == .authorized || permission == .limited else { return nil }
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = false
+        options.includeAssetSourceTypes = .typeUserLibrary
+        return PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: options).firstObject
+    }
+
     func validateSharedSnapshotScope(_ snapshot: LocalSharedSnapshot) async throws {
         guard let store else { throw LocalFavoriteSourceError.storeUnavailable }
         let visible = try await observedSharedVisibleIdentifiers()
@@ -2325,6 +2371,7 @@ private struct LocalShareScopeView: View {
     @ObservedObject var model: LocalLibraryModel
     @ObservedObject var remoteModel: RemoteCompanionModel
     @State private var isSending = false
+    @State private var sharePreviews = false
     @State private var isCheckingCollectionHistory = false
     @State private var isExporting = false
     @State private var isExportingFacts = false
@@ -2815,8 +2862,13 @@ private struct LocalShareScopeView: View {
     }
     private var syncSection: some View {
             Section {
+                Toggle("本次附带最近 24 项的本机预览", isOn: $sharePreviews).disabled(workBusy)
+                Text("仅限所选可见内容，视频分享静帧。预览保存在 Mac 内存中，下一次目录同步或退出 Mac App 时清除。不会下载 iCloud 原件。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Button(isSending ? "正在提交…" : "同步目录与整理信息到 Mac") {
                     guard !workBusy else { return }
+                    let includePreviews = sharePreviews
+                    sharePreviews = false
                     isSending = true
                     Task {
                         defer { isSending = false }
@@ -2848,6 +2900,15 @@ private struct LocalShareScopeView: View {
                                     ? "Mac 收藏目标回传 \(result.favoriteReceived) 项"
                                     : "当前 Mac 版本尚无收藏目标回传"
                                 statusMessage = "Mac 已接收 \(receipt.acceptedAssetCount) 项目录；手机标签/集合成员/收藏目标提交 \(result.applied) 项、已一致 \(result.unchanged) 项；\(pull)、\(collectionPull)、\(favoritePull)、冲突 \(result.conflicts) 项；仍待处理 \(result.remaining) 项。\(continuation)原件尚未传输。"
+                                if includePreviews {
+                                    let summary = statusMessage ?? ""
+                                    do {
+                                        let sent = try await model.sendSharedPreviews(snapshot, receipt: receipt, to: remoteModel)
+                                        statusMessage = summary + "已分享预览 \(sent) 项。"
+                                    } catch {
+                                        statusMessage = summary + "预览未全部发送，请检查连接和分享范围。"
+                                    }
+                                }
                             } catch {
                                 if case LocalLibraryError.syncRemoteTagAliasRequired(let candidate) = error {
                                     tagAliasCandidate = candidate

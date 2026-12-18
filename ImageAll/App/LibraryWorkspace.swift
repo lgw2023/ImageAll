@@ -1840,6 +1840,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     fileprivate let review: any PersonalizationReviewPort
     private let contextualTagFeed: any ContextualTagFeedPort
+    let discovery: DiscoverySession?
     private let service: any LibraryWorkspacePort
     private let trainingWorkspace: (any TrainingWorkspacePort)?
     private let librarySlimming: (any LibrarySlimmingScanPort)?
@@ -1974,6 +1975,7 @@ final class LibraryWorkspaceModel: ObservableObject {
 
     init(
         service: any LibraryWorkspacePort,
+        discovery: DiscoverySession? = nil,
         review: any PersonalizationReviewPort = EmptyPersonalizationReviewPort(),
         contextualTagFeed: any ContextualTagFeedPort = EmptyContextualTagFeedPort(),
         trainingWorkspace: (any TrainingWorkspacePort)? = nil,
@@ -2029,6 +2031,7 @@ final class LibraryWorkspaceModel: ObservableObject {
         idlePrewarmInstallEventMonitor: Bool = true
     ) {
         self.service = service
+        self.discovery = discovery
         self.review = review
         self.contextualTagFeed = contextualTagFeed
         self.trainingWorkspace = trainingWorkspace
@@ -4867,6 +4870,12 @@ final class LibraryWorkspaceModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func compareTagFeedback(_ tag: UUID) async throws -> FeedbackEvaluation.Report {
+        guard let discovery, let idleFeaturePrintCache else { throw PersonalizedSuggestionError.insufficientSamples }
+        let evaluator = FeedbackEvaluation(database: discovery.catalog.database, cache: idleFeaturePrintCache)
+        return try await Self.offMain(priority: .userInitiated) { try evaluator.evaluate(tag: tag) }
     }
 
     func refreshTrainingWorkspace(
@@ -13883,6 +13892,7 @@ struct LibraryWorkspaceView: View {
     @State private var selection: LibrarySidebarSelection? = .galleryOverview
     @State private var worldMapNavigationState = WorldMapNavigationState.empty
     @State private var worldMapGalleryScope: WorldMapGalleryScope?
+    @State private var showDiscovery = false
     @State private var searchText = ""
     @State private var newTagName = ""
     @State private var sourcePendingDisable: LibrarySourceSummary?
@@ -14234,6 +14244,15 @@ struct LibraryWorkspaceView: View {
     private var libraryKeyboardEnabledContent: some View {
         libraryContent
             .navigationTitle(model.browsingTitle)
+            .toolbar {
+                if model.discovery != nil {
+                    Button("查找与取材", systemImage: "sparkle.magnifyingglass") { showDiscovery = true }
+                        .help("自然语言查找、复核候选与 Agent 取材")
+                }
+            }
+            .sheet(isPresented: $showDiscovery, onDismiss: { model.discovery?.revoke() }) {
+                if let session = model.discovery { LibraryDiscoveryView(session: session, model: model) }
+            }
             .searchable(
                 text: $searchText,
                 placement: .toolbar,

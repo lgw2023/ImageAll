@@ -81,6 +81,10 @@
 		AA0000010000000000000001 /* ImageAllApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001010000000000000001 /* ImageAllApp.swift */; };
 		DE0000010000000000000001 /* JourneyDemo.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE0001010000000000000001 /* JourneyDemo.swift */; };
 		DF0000010000000000000001 /* SemanticSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF0001010000000000000001 /* SemanticSearch.swift */; };
+		F706A596287046939B0EDCF4 /* FeedbackEvaluation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 564B5591BE694281A5459090 /* FeedbackEvaluation.swift */; };
+		4BAA8673FAE84F22A5CD8B70 /* LibraryDiscoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B74269CA1D04F40B1607D2A /* LibraryDiscoveryView.swift */; };
+		308B35670636498FA4D34DB9 /* DiscoverySession.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB32C26D50424612826926BE /* DiscoverySession.swift */; };
+		2469414F24C34383A408F913 /* LibraryDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70E45BE578F4C8FA94EF608 /* LibraryDiscovery.swift */; };
 		DC0000010000000000000001 /* SemanticSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0001010000000000000001 /* SemanticSearchView.swift */; };
 		AA0000010000000000000002 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001010000000000000002 /* RootView.swift */; };
 		AA0000010000000000000003 /* CompositionRoot.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001010000000000000003 /* CompositionRoot.swift */; };
@@ -256,6 +260,7 @@
 		II0000010000000000000102 /* V003MigrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000102 /* V003MigrationTests.swift */; };
 		II0000010000000000000103 /* DerivedImageContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000103 /* DerivedImageContractTests.swift */; };
 		II0000010000000000000104 /* DerivedImageRenderingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000104 /* DerivedImageRenderingTests.swift */; };
+		9DB09CA596BC4E0B8800E396 /* LibraryDiscoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A451C4C0465A41158FEEB9B9 /* LibraryDiscoveryTests.swift */; };
 		II0000010000000000000105 /* DerivedImageFingerprintTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000105 /* DerivedImageFingerprintTests.swift */; };
 		II0000010000000000000106 /* DerivedImageFaultTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000106 /* DerivedImageFaultTests.swift */; };
 		II0000010000000000000107 /* DerivedImageQuotaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II0001010000000000000107 /* DerivedImageQuotaTests.swift */; };
@@ -421,6 +426,10 @@
 		AA0001010000000000000001 /* ImageAllApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAllApp.swift; sourceTree = "<group>"; };
 		DE0001010000000000000001 /* JourneyDemo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Demo/JourneyDemo.swift; sourceTree = SOURCE_ROOT; };
 		DF0001010000000000000001 /* SemanticSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/Application/SemanticSearch.swift; sourceTree = SOURCE_ROOT; };
+		564B5591BE694281A5459090 /* FeedbackEvaluation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/Infrastructure/Personalization/FeedbackEvaluation.swift; sourceTree = SOURCE_ROOT; };
+		9B74269CA1D04F40B1607D2A /* LibraryDiscoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/App/LibraryDiscoveryView.swift; sourceTree = SOURCE_ROOT; };
+		EB32C26D50424612826926BE /* DiscoverySession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/App/DiscoverySession.swift; sourceTree = SOURCE_ROOT; };
+		E70E45BE578F4C8FA94EF608 /* LibraryDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/Infrastructure/Catalog/LibraryDiscovery.swift; sourceTree = SOURCE_ROOT; };
 		DC0001010000000000000001 /* SemanticSearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAll/App/SemanticSearchView.swift; sourceTree = SOURCE_ROOT; };
 		AA0001010000000000000002 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		AA0001010000000000000003 /* CompositionRoot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompositionRoot.swift; sourceTree = "<group>"; };
@@ -597,6 +606,7 @@
 		II0001010000000000000102 /* V003MigrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V003MigrationTests.swift; sourceTree = "<group>"; };
 		II0001010000000000000103 /* DerivedImageContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageContractTests.swift; sourceTree = "<group>"; };
 		II0001010000000000000104 /* DerivedImageRenderingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageRenderingTests.swift; sourceTree = "<group>"; };
+		A451C4C0465A41158FEEB9B9 /* LibraryDiscoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryDiscoveryTests.swift; sourceTree = "<group>"; };
 		II0001010000000000000105 /* DerivedImageFingerprintTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageFingerprintTests.swift; sourceTree = "<group>"; };
 		II0001010000000000000106 /* DerivedImageFaultTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageFaultTests.swift; sourceTree = "<group>"; };
 		II0001010000000000000107 /* DerivedImageQuotaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DerivedImageQuotaTests.swift; sourceTree = "<group>"; };
@@ -898,6 +908,10 @@
 				AA0001010000000000000001 /* ImageAllApp.swift */,
 				DE0001010000000000000001 /* JourneyDemo.swift */,
 				DF0001010000000000000001 /* SemanticSearch.swift */,
+				564B5591BE694281A5459090 /* FeedbackEvaluation.swift */,
+				9B74269CA1D04F40B1607D2A /* LibraryDiscoveryView.swift */,
+				EB32C26D50424612826926BE /* DiscoverySession.swift */,
+				E70E45BE578F4C8FA94EF608 /* LibraryDiscovery.swift */,
 				DC0001010000000000000001 /* SemanticSearchView.swift */,
 				RH000101000000000000000B /* RemoteHostSettingsView.swift */,
 				CM0001010000000000000005 /* AppModelSettingsView.swift */,
@@ -1382,6 +1396,7 @@
 				II0001010000000000000102 /* V003MigrationTests.swift */,
 				II0001010000000000000103 /* DerivedImageContractTests.swift */,
 				II0001010000000000000104 /* DerivedImageRenderingTests.swift */,
+				A451C4C0465A41158FEEB9B9 /* LibraryDiscoveryTests.swift */,
 				II0001010000000000000105 /* DerivedImageFingerprintTests.swift */,
 				II0001010000000000000106 /* DerivedImageFaultTests.swift */,
 				II0001010000000000000107 /* DerivedImageQuotaTests.swift */,
@@ -1757,6 +1772,10 @@
 				AA0000010000000000000001 /* ImageAllApp.swift in Sources */,
 				DE0000010000000000000001 /* JourneyDemo.swift in Sources */,
 				DF0000010000000000000001 /* SemanticSearch.swift in Sources */,
+				F706A596287046939B0EDCF4 /* FeedbackEvaluation.swift in Sources */,
+				4BAA8673FAE84F22A5CD8B70 /* LibraryDiscoveryView.swift in Sources */,
+				308B35670636498FA4D34DB9 /* DiscoverySession.swift in Sources */,
+				2469414F24C34383A408F913 /* LibraryDiscovery.swift in Sources */,
 				DC0000010000000000000001 /* SemanticSearchView.swift in Sources */,
 				AA0000010000000000000002 /* RootView.swift in Sources */,
 				JJ0000010000000000000002 /* LibraryWorkspace.swift in Sources */,
@@ -1998,6 +2017,7 @@
 				II0000010000000000000102 /* V003MigrationTests.swift in Sources */,
 				II0000010000000000000103 /* DerivedImageContractTests.swift in Sources */,
 				II0000010000000000000104 /* DerivedImageRenderingTests.swift in Sources */,
+				9DB09CA596BC4E0B8800E396 /* LibraryDiscoveryTests.swift in Sources */,
 				II0000010000000000000105 /* DerivedImageFingerprintTests.swift in Sources */,
 				II0000010000000000000106 /* DerivedImageFaultTests.swift in Sources */,
 				II0000010000000000000107 /* DerivedImageQuotaTests.swift in Sources */,

@@ -331,3 +331,26 @@ public struct RemoteUndoReviewDecisionResponse: Codable, Sendable, Equatable {
         self.replayed = replayed
     }
 }
+
+public extension RemoteHTTPPaths {
+    // A separate route ensures older hosts never interpret this as an unconditional edit.
+    static let pendingReviewDecision = "/v1/review/decisions/pending"
+}
+
+public struct RemotePendingReview: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let hostID, deviceID, assetID, tagID: UUID
+    public let revision: Int
+    public let action: RemoteReviewDecisionAction
+
+    public init(hostID: UUID, deviceID: UUID, assetID: UUID, tagID: UUID,
+                revision: Int, action: RemoteReviewDecisionAction) {
+        id = UUID()
+        self.hostID = hostID
+        self.deviceID = deviceID
+        self.assetID = assetID
+        self.tagID = tagID
+        self.revision = revision
+        self.action = action
+    }
+}

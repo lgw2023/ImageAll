@@ -1,0 +1,240 @@
+import AppKit
+import Foundation
+import Network
+import UniformTypeIdentifiers
+
+@MainActor
+final class DiscoverySession: ObservableObject {
+    let catalog: LibraryDiscovery
+    let media: any TimeStoryMediaLoading
+    @Published private(set) var source: UUID?
+    @Published private(set) var result = DiscoveryResult()
+    @Published private(set) var filters: SemanticFilters?
+    @Published private(set) var busy = false
+    @Published var message = ""
+    @Published private(set) var grant: String?
+    @Published var selected = Set<UUID>() {
+        didSet { permission = nil; accessRevision = UUID() }
+    }
+    private var accessRevision = UUID()
+    @Published private(set) var permission: Permission?
+    enum Permission: String { case preview, delivery }
+    private var listener: NWListener?
+    private var generation = UUID()
+    private var refs: [UUID: UUID] = [:]
+    private var connections: [UUID: NWConnection] = [:]
+
+    init(catalog: LibraryDiscovery, media: any TimeStoryMediaLoading) {
+        self.catalog = catalog
+        self.media = media
+    }
+
+    func choose(_ id: UUID?) {
+        revoke()
+        source = id
+        filters = nil
+        result = DiscoveryResult()
+        message = ""
+    }
+
+    func revoke() {
+        generation = UUID()
+        grant = nil
+        selected = []
+        listener?.cancel()
+        listener = nil
+        for connection in connections.values { connection.cancel() }
+        connections.removeAll()
+        busy = false
+        message = "已撤销 Agent 访问。"
+    }
+
+    func search(_ plan: SemanticFilters? = nil, question: String = "") async throws {
+        guard let source, !busy else { throw CatalogQueryError.notFound }
+        generation = UUID()
+        let request = generation
+        busy = true
+        message = ""
+        selected = []
+        filters = nil
+        result = DiscoveryResult()
+        refs = [:]
+        defer { if generation == request { busy = false } }
+        let conditions: SemanticFilters
+        if let plan { conditions = plan }
+        else { conditions = try await SemanticSearch.interpret(question, provider: SemanticProviderStore.active()) }
+        guard generation == request else { throw CancellationError() }
+        let found = try await Task.detached(priority: .userInitiated) { [catalog] in
+            try catalog.search(conditions, source: source)
+        }.value
+        guard generation == request else { throw CancellationError() }
+        filters = conditions
+        result = found
+        for match in found.matches { refs[match.id] = UUID() }
+    }
+
+    func allow(_ access: Permission) {
+        guard grant != nil, !selected.isEmpty, !busy else { return }
+        accessRevision = UUID()
+        permission = access
+    }
+
+    func start() throws {
+        guard source != nil, listener == nil else { return }
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let server = try NWListener(using: parameters)
+        listener = server
+        server.stateUpdateHandler = { [weak self, weak server] state in
+            Task { @MainActor in
+                guard let self, let server, self.listener === server else { return }
+                switch state {
+                case .ready:
+                    if let port = server.port {
+                        self.grant = "\(port.rawValue).\(UUID().uuidString)\(UUID().uuidString)"
+                        self.message = "已开启本机查询。授权仅交给可信的本机 Agent。"
+                    }
+                case .failed:
+                    self.revoke()
+                    self.message = "本机查询启动失败。"
+                default: break
+                }
+            }
+        }
+        server.newConnectionHandler = { [weak self, weak server] connection in
+            Task { @MainActor in
+                guard let self, let server, self.listener === server, self.connections.count < 8 else {
+                    connection.cancel()
+                    return
+                }
+                let id = UUID()
+                self.connections[id] = connection
+                connection.start(queue: .global(qos: .userInitiated))
+                defer { self.connections[id] = nil; connection.cancel() }
+                let timeout = Task {
+                    try await Task.sleep(for: .seconds(8))
+                    connection.cancel()
+                }
+                var started = false
+                do {
+                    let data = try await Self.readRequest(connection)
+                    timeout.cancel()
+                    try await self.handle(data) { bytes in
+                        started = true
+                        try await Self.send(bytes, connection)
+                    }
+                } catch {
+                    timeout.cancel()
+                    guard !started else { return }
+                    try? await Self.send(Data("{\"error\":\"denied_or_unavailable\"}\n".utf8), connection)
+                }
+            }
+        }
+        server.start(queue: .global(qos: .userInitiated))
+    }
+
+    private static func readRequest(_ connection: NWConnection) async throws -> Data {
+        var data = Data()
+        while data.count < 8192 {
+            let part: Data = try await withCheckedThrowingContinuation { continuation in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { bytes, _, _, error in
+                    if let bytes, !bytes.isEmpty, error == nil { continuation.resume(returning: bytes) }
+                    else { continuation.resume(throwing: CancellationError()) }
+                }
+            }
+            data.append(part)
+            if data.last == 10, data.count <= 8192 { return data }
+        }
+        throw CancellationError()
+    }
+
+    private static func send(_ data: Data, _ connection: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
+        }
+    }
+
+    func handle(_ data: Data, send: (Data) async throws -> Void) async throws {
+        let denied = CatalogQueryError.notFound
+        guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let grant, body["grant"] as? String == grant, let source,
+              let action = body["action"] as? String else { throw denied }
+        if action == "query" {
+            guard let object = body["filters"] as? [String: Any] else { throw denied }
+            let plan = try SemanticFilters.parse(JSONSerialization.data(withJSONObject: object))
+            guard plan.latitude == nil else { throw denied }
+            try await search(plan)
+            guard self.grant == grant else { throw denied }
+            struct Entry: Encodable { let ref: UUID; let facts: DiscoveryMatch.Facts }
+            struct Response: Encodable {
+                let matches: [Entry]
+                let missing: [String: Int]
+                let truncated: Bool
+            }
+            let entries = result.matches.compactMap { match in
+                refs[match.id].map { Entry(ref: $0, facts: match.facts) }
+            }
+            try await send(JSONEncoder().encode(Response(matches: entries, missing: result.missing,
+                                                         truncated: result.truncated)) + Data([10]))
+            return
+        }
+        guard let permission, let filters else { throw denied }
+        if action == "selection" {
+            let ids = result.matches.filter { selected.contains($0.id) }.compactMap { refs[$0.id]?.uuidString }
+            try await send(JSONSerialization.data(withJSONObject: ["refs": ids, "access": permission.rawValue]) + Data([10]))
+            return
+        }
+        guard action == permission.rawValue, let raw = body["ref"] as? String, let ref = UUID(uuidString: raw),
+              let item = result.matches.first(where: { refs[$0.id] == ref }), selected.contains(item.id),
+              item.facts.availability == "available" else { throw denied }
+        let request = generation
+        let approval = accessRevision
+        func check() throws {
+            guard self.grant == grant, self.permission == permission, selected.contains(item.id),
+                  request == generation, accessRevision == approval else { throw denied }
+        }
+        func validate() async throws {
+            let current = try await catalog.currentMatch(item.id, filters: filters, source: source)
+            try check()
+            guard current == item else { throw denied }
+        }
+        try await validate()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("asset")
+        let ext: String
+        if permission == .delivery && item.facts.kind == "video" {
+            let frozen = try await media.freezeStoryVideo(assetID: item.id, expectedRevision: item.revision, destination: url)
+            ext = UTType(frozen.mediaType)?.preferredFilenameExtension ?? "mov"
+        } else {
+            // The original-aspect thumbnail path can require a cache write. Fall back
+            // to a local preview, but always enforce the outgoing preview resolution.
+            let bytes: Data
+            if permission == .preview, let thumb = try? await media.loadStoryThumbnail(assetID: item.id) {
+                bytes = thumb
+            } else {
+                try check()
+                bytes = try await media.loadStoryImage(assetID: item.id)
+            }
+            try await Task.detached {
+                try StoryRenderPackageExporter.writeNormalizedJPEG(
+                    bytes, to: url, maximumPixelSize: permission == .preview ? 640 : 4096)
+            }.value
+            ext = "jpg"
+        }
+        try await validate()
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        try file.seek(toOffset: 0)
+        try await send(JSONSerialization.data(withJSONObject: ["bytes": size, "extension": ext]) + Data([10]))
+        while let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            try check()
+            try await send(chunk)
+        }
+    }
+}

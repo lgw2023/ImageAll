@@ -683,6 +683,13 @@ public struct RemoteLibraryClient: Sendable {
         return receipt
     }
 
+    public func submitLocalLibraryPreview(_ preview: RemoteLocalLibraryPreview) async throws {
+        let accepted: UUID = try await postJSON(path: RemoteHTTPPaths.localLibraryPreview, body: encoder.encode(preview))
+        guard accepted == preview.assetID else {
+            throw RemoteAPIError(code: .conflict, message: "预览回执与当前项目不一致")
+        }
+    }
+
     public func submitLocalLibrarySnapshot(
         _ request: RemoteLocalLibrarySnapshotRequest
     ) async throws -> RemoteLocalLibrarySnapshotReceipt {
@@ -1221,6 +1228,10 @@ public struct RemoteLibraryClient: Sendable {
             items.append(URLQueryItem(name: "cursor", value: cursor))
         }
         return try await getJSON(path: RemoteHTTPPaths.reviewQueue, queryItems: items)
+    }
+
+    public func submitPendingReview(_ edit: RemotePendingReview) async throws -> RemoteBatchReviewDecisionResponse {
+        try await postJSON(path: RemoteHTTPPaths.pendingReviewDecision, body: encoder.encode(edit))
     }
 
     public func applyReviewDecision(

@@ -464,7 +464,9 @@ enum RemoteHostProcessHolder {
             let operation = Task { try await pairingStore.revoke(deviceID: deviceID) }
             deviceRevocation = operation
             defer { deviceRevocation = nil }
-            return try await operation.value
+            let receipt = try await operation.value
+            await localLibrarySyncStore?.discardPreviews(deviceID: deviceID)
+            return receipt
         }
 
         func syncStoreForUI() throws -> RemoteLocalLibrarySyncStore? {
@@ -668,6 +670,12 @@ enum RemoteHostProcessHolder {
 
     /// Reads the last committed phone projection even when the Host listener is stopped.
     /// This does not open PhotoKit or create a new Host identity.
+    static func sharedPhonePreview(deviceID: UUID, sequence: Int64, assetID: UUID) async -> Data? {
+        guard (await pairedDevices()).contains(where: { $0.deviceID == deviceID }),
+              let store = try? await state.syncStoreForUI() else { return nil }
+        return await store.preview(deviceID: deviceID, sequence: sequence, assetID: assetID)
+    }
+
     static func sharedPhoneProjections() async throws -> [RemoteLocalLibrarySyncStore.Projection] {
         guard let store = try await state.syncStoreForUI() else { return [] }
         return await store.projections()

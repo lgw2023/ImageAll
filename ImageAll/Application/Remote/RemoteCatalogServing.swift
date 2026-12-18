@@ -39,6 +39,8 @@ protocol RemoteCatalogServing: Sendable {
     func setFavorite(assetIDs: [UUID], isFavorite: Bool) throws -> FavoriteMutationSummary
     func retryPendingFavoriteSync(sourceIDs: Set<UUID>?) throws -> FavoriteMutationSummary
     func selectionAggregate(tagIDs: [UUID], assetIDs: [UUID]) throws -> [TagSelectionAggregate]
+    func decidePending(tagID: UUID, assetID: UUID, revision: Int,
+                       decision: PersistableTagDecision) throws -> TagMutationPriorStateSnapshot
     func mutateTag(
         tagID: UUID,
         assetIDs: [UUID],
@@ -75,6 +77,13 @@ protocol RemoteCatalogServing: Sendable {
         tagID: UUID,
         placeID: String
     ) throws -> WorldMapPlaceTagResolution
+}
+
+extension RemoteCatalogServing {
+    func decidePending(tagID: UUID, assetID: UUID, revision: Int,
+                       decision: PersistableTagDecision) throws -> TagMutationPriorStateSnapshot {
+        throw CatalogQueryError.tagUndoConflict
+    }
 }
 
 extension RemoteCatalogServing {

@@ -416,6 +416,10 @@ struct RemotePhoneLibraryView: View {
                             .foregroundStyle(projected.lastVisibleSnapshotSequence == currentProjection.snapshotSequence
                                 ? Color.green : Color.orange)
                     }
+                    if projected.lastVisibleSnapshotSequence == currentProjection.snapshotSequence {
+                        SharedPhonePreviewRow(device: currentProjection.deviceID,
+                                              sequence: currentProjection.snapshotSequence, asset: projected.id)
+                    }
                     if let link = sourceLinks[projected.id] {
                         if link.matches(projected.asset) {
                             HStack {
@@ -760,7 +764,7 @@ struct RemoteHostSettingsView: View {
                     DisclosureGroup("连接服务诊断") { hostOverviewCard }
                 }
                 settingsCard {
-                    DisclosureGroup("旧版分享目录") { phoneSharesCard }
+                    DisclosureGroup("iPhone 分享目录与预览") { phoneSharesCard }
                 }
             }
             .frame(maxWidth: 680)
@@ -4107,5 +4111,35 @@ private func hostJobTitle(_ phase: ImageAllMigrationHostJob.Phase) -> String {
     case .cleanup: "已可浏览，正在释放接收暂存"
     case .complete: "已可浏览，收尾完成"
     case .needsAttention: "需要在 Mac 处理"
+    }
+}
+
+private struct SharedPhonePreviewRow: View {
+    let device: UUID
+    let sequence: Int64
+    let asset: UUID
+    @State private var image: NSImage?
+    @State private var expanded = false
+
+    var body: some View {
+        HStack {
+            if let image {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Image(nsImage: image).resizable().scaledToFit().frame(height: expanded ? 370 : 100)
+                }.buttonStyle(.plain)
+                Text("手机共享预览 · 原件在 iPhone").font(.caption)
+            } else {
+                Text("未收到预览 · 原件在 iPhone").font(.caption)
+                Button("刷新预览") { Task { await refresh() } }
+            }
+        }.task(id: sequence) { await refresh() }
+    }
+
+    private func refresh() async {
+        let bytes = await RemoteHostProcessHolder.sharedPhonePreview(deviceID: device, sequence: sequence, assetID: asset)
+        guard !Task.isCancelled else { return }
+        image = bytes.flatMap(NSImage.init(data:))
     }
 }

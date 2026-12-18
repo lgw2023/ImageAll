@@ -532,8 +532,12 @@ struct CompositionRoot {
             workspace: service,
             clock: clock
         )
+        let storyMedia = TimeStoryProductionMedia(images: assetImages,
+            videos: FolderVideoAnalysisService(database: runtime.database, sourceAccess: sourceAccess,
+                clock: clock, photosSource: photosAccess))
         let workspaceModel = LibraryWorkspaceModel(
             service: service,
+            discovery: DiscoverySession(catalog: LibraryDiscovery(database: runtime.database), media: storyMedia),
             review: personalizationReview,
             contextualTagFeed: ContextualTagFeedService(database: runtime.database),
             trainingWorkspace: trainingWorkspace,
@@ -569,9 +573,6 @@ struct CompositionRoot {
                 photosLibrary: photosAccess
             ),
             timeStoryRuntime: {
-                let storyMedia = TimeStoryProductionMedia(images: assetImages,
-                    videos: FolderVideoAnalysisService(database: runtime.database, sourceAccess: sourceAccess,
-                        clock: clock, photosSource: photosAccess))
                 let packageExporter = StoryRenderPackageExporter(
                     media: storyMedia,
                     validator: TimeStoryMediaValidator(database: runtime.database)

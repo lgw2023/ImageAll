@@ -378,6 +378,16 @@ actor RemoteHTTPServer {
         listener?.service?.type
     }
 
+    #if DEBUG
+    func startIsolatedForTests() throws {
+        guard listener == nil else { return }
+        let test = try NWListener(using: Self.makeLoopbackWebListenerParameters(port: port))
+        configure(test)
+        test.start(queue: .global(qos: .utility))
+        listener = test
+    }
+    #endif
+
     func start() throws {
         guard listener == nil else { return }
         let parameters = Self.makeListenerParameters(secIdentity: secIdentity)
@@ -1313,6 +1323,13 @@ actor RemoteHTTPServer {
                 let payload = try await localLibrarySyncStore.submitCleanupSourceReport(report,
                     authenticatedDeviceID: deviceID)
                 await respondJSON(connection, status: 200, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.localLibraryPreview):
+                guard let deviceID = requestAuthentication.deviceID, let localLibrarySyncStore else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                let preview = try jsonDecoder.decode(RemoteLocalLibraryPreview.self, from: body)
+                try await localLibrarySyncStore.receivePreview(preview, authenticatedDeviceID: deviceID)
+                await respondJSON(connection, status: 200, value: preview.assetID, timeoutTask: timeoutTask)
             case ("POST", RemoteHTTPPaths.localLibrarySnapshot):
                 guard let deviceID = requestAuthentication.deviceID else {
                     throw RemoteAPIError(code: .unauthorized, message: "paired device required")
@@ -1663,6 +1680,14 @@ actor RemoteHTTPServer {
                     emittedAtMs: Int64((Date().timeIntervalSince1970 * 1_000).rounded())
                 ))
                 await respondJSON(connection, status: 202, value: payload, timeoutTask: timeoutTask)
+            case ("POST", RemoteHTTPPaths.pendingReviewDecision):
+                let edit = try jsonDecoder.decode(RemotePendingReview.self, from: body)
+                guard requestAuthentication.deviceID == edit.deviceID else {
+                    throw RemoteAPIError(code: .unauthorized, message: "paired device required")
+                }
+                let response = try await facade.submitPendingReview(edit)
+                await eventBroker.publish(.init(kind: .reviewChanged, emittedAtMs: Int64(Date().timeIntervalSince1970 * 1000)))
+                await respondJSON(connection, status: 200, value: response, timeoutTask: timeoutTask)
             case ("POST", RemoteHTTPPaths.reviewDecisionsBatch):
                 let request = try jsonDecoder.decode(RemoteBatchReviewDecisionRequest.self, from: body)
                 let payload = try await facade.applyReviewDecision(request)

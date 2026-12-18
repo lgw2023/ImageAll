@@ -261,6 +261,20 @@ final class RemoteCompanionModel: ObservableObject {
     @Published var jobs: [RemoteJobSummary] = []
     @Published var reviewOverview: RemoteReviewOverview?
     @Published var reviewItems: [RemoteReviewQueueItem] = []
+    @Published private(set) var offlineReviews: [RemotePendingReview] = []
+    @Published private(set) var sendingOfflineReviews = false
+    private var loadedReviewScope: (host: UUID, device: UUID, tag: UUID)?
+    private let reviewOutbox = RemoteReviewOutbox(directory: URL.applicationSupportDirectory
+        .appendingPathComponent("ImageAll/RemoteReview", isDirectory: true))
+    private var outboxReady = false
+
+    var canQueueReview: Bool {
+        guard let tokens = sessionTokens, let scope = loadedReviewScope else { return false }
+        return isConnected && !canSendCommands && outboxReady && !sendingOfflineReviews
+            && capabilities?.hostID == tokens.hostID && scope.host == tokens.hostID
+            && scope.device == tokens.deviceID && scope.tag == reviewTagID
+    }
+
     @Published var librarySourceID: UUID?
     @Published var reviewSourceID: UUID?
     @Published var libraryActionTagID: UUID?
@@ -711,6 +725,9 @@ final class RemoteCompanionModel: ObservableObject {
         videoPlayback.stop()
         client = nil
         sessionTokens = nil
+        offlineReviews = []
+        loadedReviewScope = nil
+        outboxReady = false
         accessToken = ""
         isConnected = false
         capabilities = nil
@@ -760,6 +777,9 @@ final class RemoteCompanionModel: ObservableObject {
         videoPlayback.stop()
         client = nil
         sessionTokens = nil
+        offlineReviews = []
+        loadedReviewScope = nil
+        outboxReady = false
         storedRefreshToken = nil
         hasStoredPairing = false
         accessToken = ""
@@ -912,6 +932,14 @@ final class RemoteCompanionModel: ObservableObject {
         } catch {
             statusMessage = error.localizedDescription
         }
+    }
+
+    func sharePreview(_ preview: RemoteLocalLibraryPreview) async throws {
+        guard isConnected, let client, let sessionTokens,
+              sessionTokens.hostID == preview.hostID,
+              sessionTokens.deviceID == preview.deviceID else { throw ImageAllUSBError.disconnected }
+        try await validateSourcePairing(sessionTokens)
+        try await client.submitLocalLibraryPreview(preview)
     }
 
     func submitLocalLibrarySnapshot(
@@ -1516,6 +1544,7 @@ final class RemoteCompanionModel: ObservableObject {
             )
             guard generation == reviewQueryGeneration else { return }
             if reset {
+                loadedReviewScope = sessionTokens.map { ($0.hostID, $0.deviceID, tagID) }
                 reviewItems = page.items
                 selectedReviewAssetIDs.formIntersection(Set(page.items.map(\.assetID)))
             } else {
@@ -1779,6 +1808,69 @@ final class RemoteCompanionModel: ObservableObject {
         }
     }
 
+    private func saveOfflineReviews(_ edits: [RemotePendingReview], tokens: RemoteSessionTokens) throws {
+        guard outboxReady, tokens.hostID == sessionTokens?.hostID, tokens.deviceID == sessionTokens?.deviceID
+        else { throw ImageAllUSBError.disconnected }
+        try reviewOutbox.save(edits, host: tokens.hostID, device: tokens.deviceID)
+        offlineReviews = edits
+    }
+
+    func discardOfflineReview(_ id: UUID) {
+        guard let tokens = sessionTokens, !sendingOfflineReviews else { return }
+        do { try saveOfflineReviews(offlineReviews.filter { $0.id != id }, tokens: tokens) }
+        catch { statusMessage = "未能移除本机待同步记录。" }
+    }
+
+    private func queueReview(_ action: RemoteReviewDecisionAction, assets: [UUID]) -> Bool {
+        guard canQueueReview, let tokens = sessionTokens, let tagID = reviewTagID, action != .clear,
+              !assets.isEmpty else {
+            statusMessage = "离线时仅可接受或拒绝已加载的建议。"
+            return false
+        }
+        var next = offlineReviews
+        for asset in Set(assets) {
+            guard let revision = reviewItems.first(where: { $0.assetID == asset })?.contentRevision,
+                  revision > 0, !next.contains(where: { $0.assetID == asset && $0.tagID == tagID }) else {
+                statusMessage = "已有待同步决定或缺少素材版本，请联网核对。"
+                return false
+            }
+            next.append(.init(hostID: tokens.hostID, deviceID: tokens.deviceID, assetID: asset,
+                              tagID: tagID, revision: revision, action: action))
+        }
+        do { try saveOfflineReviews(next, tokens: tokens) }
+        catch { statusMessage = "未能保存离线决定，请联网后重试。"; return false }
+        latestUndoID = nil
+        selectedReviewAssetIDs.subtract(assets)
+        let decided = Set(assets)
+        reviewItems.removeAll { decided.contains($0.assetID) }
+        statusMessage = "已保存在此 iPhone，待同步 \(next.count) 项。"
+        return true
+    }
+
+    func syncOfflineReviews() async {
+        guard canSendCommands, !sendingOfflineReviews, !offlineReviews.isEmpty,
+              let client, let tokens = sessionTokens, capabilities?.hostID == tokens.hostID else { return }
+        sendingOfflineReviews = true
+        defer { sendingOfflineReviews = false }
+        for edit in offlineReviews {
+            guard canSendCommands, sessionTokens?.deviceID == edit.deviceID,
+                  sessionTokens?.hostID == edit.hostID else { return }
+            let conflictKey = "review.conflict." + edit.id.uuidString
+            if defaults.bool(forKey: conflictKey) { continue }
+            do {
+                let receipt = try await client.submitPendingReview(edit)
+                guard receipt.operationID == edit.id, receipt.appliedAssetCount == 1 else { break }
+                try saveOfflineReviews(offlineReviews.filter { $0.id != edit.id }, tokens: tokens)
+            } catch let error as RemoteAPIError where error.code == .conflict {
+                defaults.set(true, forKey: conflictKey)
+            } catch { break }
+        }
+        guard sessionTokens?.deviceID == tokens.deviceID, sessionTokens?.hostID == tokens.hostID else { return }
+        statusMessage = offlineReviews.isEmpty ? "离线审核已同步到 Mac。" : "仍有 \(offlineReviews.count) 项未同步，请核对。"
+    }
+
+    func hasReviewConflict(_ id: UUID) -> Bool { defaults.bool(forKey: "review.conflict." + id.uuidString) }
+
     @discardableResult
     func applyReviewDecision(_ action: RemoteReviewDecisionAction) async -> Bool {
         await applyReviewDecision(action, assetIDs: Array(selectedReviewAssetIDs))
@@ -1790,8 +1882,7 @@ final class RemoteCompanionModel: ObservableObject {
         assetIDs: [UUID]
     ) async -> Bool {
         guard canSendCommands else {
-            statusMessage = "Host 未实时连接，已暂停审核写入；恢复连接后再试。"
-            return false
+            return queueReview(action, assets: assetIDs)
         }
         guard let client,
               capabilities?.capabilities.contains(.reviewDecisions) == true,
@@ -2363,6 +2454,15 @@ final class RemoteCompanionModel: ObservableObject {
             throw CancellationError()
         }
         client = nextClient
+        loadedReviewScope = nil
+        offlineReviews = []
+        outboxReady = false
+        if let tokens = sessionTokens, caps.hostID == tokens.hostID {
+            do {
+                offlineReviews = try reviewOutbox.load(host: tokens.hostID, device: tokens.deviceID)
+                outboxReady = true
+            } catch { statusMessage = "无法读取离线审核记录，已暂停离线操作。" }
+        }
         capabilities = caps
         sources = nextSources
         lastHostStatusRefreshAt = Date()
@@ -2737,6 +2837,8 @@ final class RemoteCompanionModel: ObservableObject {
     }
 
     private func reloadAfterEventRecovery(generation: UInt64) async {
+        guard recoveryMachine.isCurrent(generation) else { return }
+        await syncOfflineReviews()
         guard recoveryMachine.isCurrent(generation) else { return }
         await reloadAssets(reset: true, preservingLoadedWindow: true)
         guard recoveryMachine.isCurrent(generation) else { return }

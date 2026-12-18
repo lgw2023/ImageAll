@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Query the running ImageAll Mac workspace using its short-lived local grant."""
+import argparse
+import collections
+import json
+import os
+import pathlib
+import re
+import socket
+import sys
+import tempfile
+
+
+def request(action, *, directory=None, **fields):
+    grant = os.environ.get("IMAGEALL_GRANT", "")
+    if not re.fullmatch(r"[0-9]{1,5}\.[0-9A-F-]{72}", grant):
+        raise ValueError("请在 ImageAll 的查找与取材中复制本次查询授权")
+    with socket.create_connection(("127.0.0.1", int(grant.split(".")[0])), timeout=90) as sock:
+        sock.sendall(json.dumps(dict(action=action, grant=grant, **fields)).encode() + b"\n")
+        with sock.makefile("rb") as stream:
+            response = json.loads(stream.readline())
+            if "error" in response:
+                raise ValueError("未授权、查询条件无效、素材变化或本机不可用，请回到 ImageAll 核对")
+            if directory is None:
+                return response
+            ext = response["extension"]
+            if not re.fullmatch("[A-Za-z0-9]{1,12}", ext):
+                raise ValueError("无效格式")
+            remaining = response["bytes"]
+            with tempfile.NamedTemporaryFile(dir=directory, suffix="." + ext, delete=False) as out:
+                try:
+                    while remaining > 0:
+                        chunk = stream.read(min(remaining, 256 * 1024))
+                        if not chunk:
+                            raise ValueError("传输中断或授权已撤销")
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                except BaseException:
+                    pathlib.Path(out.name).unlink(missing_ok=True)
+                    raise
+                return out.name
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    query = sub.add_parser("query", help="按拍摄日期和指定条件求交，缺省年份为当地今年")
+    for key in ("year", "month", "tag", "place", "country", "format", "kind", "minSeconds", "maxSeconds", "scene"):
+        query.add_argument("--" + key, type=int if key in ("year", "month") else float if key.endswith("Seconds") else str)
+    sub.add_parser("selection")
+    for name in ("preview", "delivery"):
+        sub.add_parser(name).add_argument("directory", type=pathlib.Path, help="已有的输出目录")
+    args = vars(parser.parse_args())
+    action = args.pop("action")
+    if action == "query":
+        result = request(action, filters={k: v for k, v in args.items() if v is not None})
+        days = collections.defaultdict(collections.Counter)
+        for item in result["matches"]:
+            facts = item["facts"]
+            if not facts["pending"]:
+                days[(facts["capturedAt"][:10], facts.get("place"))][facts["kind"]] += 1
+        result["inferredDays"] = [dict(date=day, place=place, **counts) for (day, place), counts in days.items()]
+    else:
+        result = request("selection")
+        if action != "selection":
+            if result["access"] != action:
+                raise ValueError("请在 ImageAll 中单独允许该操作")
+            result = [dict(ref=ref, path=request(action, ref=ref, **args)) for ref in result["refs"]]
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit(str(error))

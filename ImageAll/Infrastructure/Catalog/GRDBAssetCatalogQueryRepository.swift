@@ -608,7 +608,7 @@ struct GRDBAssetCatalogQueryRepository: AssetCatalogQueryPort, Sendable {
         return tags
     }
 
-    private static let inspectorVisibilitySQL = """
+    static let inspectorVisibilitySQL = """
         asset.locator_state = 'current'
         AND \(Self.missingPhotosBrowseExclusionSQL)
         AND \(Self.nonBrowseableRecycleEntryExclusionSQL)

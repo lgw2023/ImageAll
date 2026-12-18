@@ -2275,6 +2275,25 @@ actor RemoteCatalogFacade {
         }
     }
 
+    func submitPendingReview(_ edit: RemotePendingReview) async throws -> RemoteBatchReviewDecisionResponse {
+        guard edit.hostID == hostID, edit.action != .clear, edit.revision > 0 else {
+            throw RemoteAPIError(code: .badRequest, message: "invalid pending decision")
+        }
+        let catalog = self.catalog
+        do {
+            let (count, replayed, undo) = try await applyDecision(
+                operationID: edit.id, kind: "pendingReview", undoChannel: .review, tagID: edit.tagID,
+                assetIDs: [edit.assetID], actionRawValue: "\(edit.deviceID):\(edit.revision):\(edit.action.rawValue)"
+            ) {
+                try catalog.decidePending(tagID: edit.tagID, assetID: edit.assetID, revision: edit.revision,
+                                          decision: edit.action == .accept ? .accepted : .rejected)
+            }
+            return .init(operationID: edit.id, appliedAssetCount: count, replayed: replayed, undoID: undo)
+        } catch CatalogQueryError.tagUndoConflict {
+            throw RemoteAPIError(code: .conflict, message: "素材或审核状态已变化，请重新核对")
+        }
+    }
+
     func applyReviewDecision(
         _ request: RemoteBatchReviewDecisionRequest
     ) async throws -> RemoteBatchReviewDecisionResponse {

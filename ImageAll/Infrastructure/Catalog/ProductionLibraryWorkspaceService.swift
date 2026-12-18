@@ -3528,6 +3528,11 @@ struct ProductionLibraryWorkspaceService:
         try tags.selectionAggregate(tagIDs: tagIDs, assetIDs: assetIDs)
     }
 
+    func decidePending(tagID: UUID, assetID: UUID, revision: Int,
+                       decision: PersistableTagDecision) throws -> TagMutationPriorStateSnapshot {
+        try tags.decidePending(tagID: tagID, assetID: assetID, revision: revision, decision: decision, now: clock.nowMs)
+    }
+
     func mutateTag(
         tagID: UUID,
         assetIDs: [UUID],

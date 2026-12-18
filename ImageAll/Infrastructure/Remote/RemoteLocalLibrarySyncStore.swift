@@ -1,9 +1,11 @@
 import CryptoKit
+import ImageIO
+import UniformTypeIdentifiers
 import Foundation
 import ImageAllRemoteProtocol
 
 /// Mac-owned projection of explicitly shared iPhone directory and human facts.
-/// It never receives media bytes and never treats temporary PhotoKit invisibility as deletion.
+/// Durable facts never contain media. Optional previews live only in memory until the next snapshot.
 actor RemoteLocalLibrarySyncStore {
     struct SharedTagFact: Codable, Sendable, Equatable {
         let assetID: UUID
@@ -126,6 +128,33 @@ actor RemoteLocalLibrarySyncStore {
     }
 
     nonisolated let hostID: UUID
+    private var previews: [UUID: [UUID: Data]] = [:]
+
+    func discardPreviews(deviceID: UUID) { previews[deviceID] = nil }
+
+    func preview(deviceID: UUID, sequence: Int64, assetID: UUID) -> Data? {
+        guard records[deviceID]?.request.snapshotSequence == sequence else { return nil }
+        return previews[deviceID]?[assetID]
+    }
+
+    func receivePreview(_ input: RemoteLocalLibraryPreview, authenticatedDeviceID device: UUID) throws {
+        guard device == input.deviceID, hostID == input.hostID,
+              let snapshot = records[device]?.request, snapshot.sourceEpoch == input.sourceEpoch,
+              snapshot.snapshotSequence == input.snapshotSequence,
+              snapshot.assets.contains(where: { $0.id == input.assetID }),
+              previews[device]?[input.assetID] != nil || (previews[device]?.count ?? 0) < RemoteLocalLibraryPreview.batchLimit
+        else { throw RemoteAPIError(code: .conflict, message: "分享目录已变化，请重新同步") }
+        guard input.jpeg.count <= RemoteLocalLibraryPreview.maximumBytes,
+              let image = CGImageSourceCreateWithData(input.jpeg as CFData, nil),
+              CGImageSourceGetType(image) as String? == UTType.jpeg.identifier,
+              let props = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              (1...768).contains(width), (1...768).contains(height),
+              CGImageSourceCreateImageAtIndex(image, 0, nil) != nil
+        else { throw RemoteAPIError(code: .badRequest, message: "无效的分享预览") }
+        previews[device, default: [:]][input.assetID] = input.jpeg
+    }
 
     /// No suspension while capturing: all writes to this actor's ledger wait.
     func createInformationBackup(database: CatalogDatabase, parent: URL,
@@ -630,6 +659,7 @@ actor RemoteLocalLibrarySyncStore {
         var updated = records
         updated[authenticatedDeviceID] = record
         try persist(updated)
+        discardPreviews(deviceID: authenticatedDeviceID)
         return receipt(for: record, replayed: false)
     }
 

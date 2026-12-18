@@ -356,6 +356,7 @@ private enum DeviceLocalLibraryProbe {
         let snapshot: LocalSharedSnapshot
         let operationIDs: [UUID]
         let backupSHA256: String
+        var review: RemotePendingReview? = nil
     }
     struct Report: Codable {
         let runID: UUID
@@ -454,10 +455,20 @@ private enum DeviceLocalLibraryProbe {
                 checks["only_explicit_selection_shared"] = snapshot.assets.count == 1 && snapshot.selectedAssetIDs == [asset.id]
                 checks["offline_operations_queued"] = ids.count == 3
                 checks["backup_verified"] = try LocalLibraryBackup.verify(at: backupURL).sha256 == backup.sha256
-                try encoder.encode(Expected(snapshot: snapshot, operationIDs: ids, backupSHA256: backup.sha256))
+                let review = RemotePendingReview(hostID: UUID(), deviceID: UUID(), assetID: UUID(), tagID: tag,
+                                                   revision: 3, action: .reject)
+                let outbox = RemoteReviewOutbox(directory: directory.appendingPathComponent("review"))
+                try outbox.save([review], host: review.hostID, device: review.deviceID)
+                checks["review_isolated_from_other_pairings"] = try outbox.load(host: review.hostID, device: UUID()).isEmpty
+                try encoder.encode(Expected(snapshot: snapshot, operationIDs: ids, backupSHA256: backup.sha256, review: review))
                     .write(to: expectedURL, options: .atomic)
             } else if run.phase == "verify" {
                 let expected = try JSONDecoder().decode(Expected.self, from: Data(contentsOf: expectedURL))
+                if let review = expected.review {
+                    let outbox = RemoteReviewOutbox(directory: directory.appendingPathComponent("review"))
+                    checks["pending_review_after_process_restart"] = try outbox.load(
+                        host: review.hostID, device: review.deviceID) == [review]
+                }
                 // No observe/seed call here: all identities and facts must have
                 // survived termination of the previous application process.
                 let store = try LocalLibraryStore(url: databaseURL)

@@ -733,3 +733,25 @@ public struct RemotePhoneSourceRetirementReceipt: Codable, Sendable, Equatable {
         self.report = report; self.receivedAtMs = receivedAtMs
     }
 }
+
+public extension RemoteHTTPPaths {
+    static let localLibraryPreview = "/v1/sync/local-library/preview"
+}
+
+/// Separate from the durable snapshot and its idempotent digest.
+public struct RemoteLocalLibraryPreview: Codable, Sendable {
+    public static let maximumBytes = 120 * 1024
+    public static let batchLimit = 24
+    public let hostID, deviceID, sourceEpoch, assetID: UUID
+    public let snapshotSequence: Int64
+    public let jpeg: Data
+
+    public init(receipt: RemoteLocalLibrarySnapshotReceipt, assetID: UUID, jpeg: Data) {
+        hostID = receipt.hostID
+        deviceID = receipt.deviceID
+        sourceEpoch = receipt.sourceEpoch
+        snapshotSequence = receipt.snapshotSequence
+        self.assetID = assetID
+        self.jpeg = jpeg
+    }
+}

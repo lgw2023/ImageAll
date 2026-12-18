@@ -560,12 +560,32 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(receipt.importedAssetIDs, [visibleID])
         XCTAssertFalse(receipt.replayed)
 
+        let jpeg = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures.metadataSentinelJPEGData()
+        let preview = RemoteLocalLibraryPreview(receipt: receipt, assetID: visibleID, jpeg: jpeg)
+        try await store.receivePreview(preview, authenticatedDeviceID: deviceID)
+        let displayed = await store.preview(deviceID: deviceID, sequence: 1, assetID: visibleID)
+        XCTAssertEqual(displayed, jpeg)
+        let cold = try RemoteLocalLibrarySyncStore(hostID: hostID, storageURL: url)
+        let persisted = await cold.preview(deviceID: deviceID, sequence: 1, assetID: visibleID)
+        XCTAssertNil(persisted)
+        do {
+            try await store.receivePreview(.init(receipt: receipt, assetID: hiddenID, jpeg: jpeg),
+                                           authenticatedDeviceID: deviceID)
+            XCTFail("invisible asset received preview")
+        } catch let error as RemoteAPIError { XCTAssertEqual(error.code, .conflict) }
+
         let permissionContracted = RemoteLocalLibrarySnapshotRequest(
             hostID: hostID, installID: installID, sourceEpoch: epoch,
             scopeRevision: 1, snapshotSequence: 2,
             selectedAssetIDs: [visibleID, hiddenID], assets: []
         )
         _ = try await store.submit(permissionContracted, authenticatedDeviceID: deviceID)
+        let expired = await store.preview(deviceID: deviceID, sequence: 1, assetID: visibleID)
+        XCTAssertNil(expired)
+        do {
+            try await store.receivePreview(preview, authenticatedDeviceID: deviceID)
+            XCTFail("accepted a preview for an obsolete snapshot")
+        } catch let error as RemoteAPIError { XCTAssertEqual(error.code, .conflict) }
         let hiddenProjection = await store.projection(deviceID: deviceID)
         XCTAssertEqual(hiddenProjection?.assets.map(\.asset.id), [visibleID])
         XCTAssertEqual(hiddenProjection?.assets.first?.lastVisibleSnapshotSequence, 1)
@@ -1850,6 +1870,48 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(projection?.sharedCollectionFacts.first?.included, true)
     }
 
+    private func exerciseOfflineReview(env: DerivedImageTestSupport.TempEnvironment, tags: GRDBTagCatalogRepository,
+                                       tokens: RemoteSessionTokens, client: RemoteLibraryClient) async throws {
+        let tag = try tags.createTag(rawName: "海边", timestampMs: 1)
+        let tagKey = tag.id.uuidString.lowercased()
+        let assetKey = env.assetID.uuidString.lowercased()
+        try await env.database.pool.write { db in
+            try db.execute(sql: """
+                UPDATE asset SET media_created_at_ms = 1770000000000;
+                INSERT INTO tag_model_revision (tag_id, revision, provider, request_revision, preprocessing_revision,
+                    threshold, positive_count, negative_count, neighbor_count, sample_budget_per_role, created_at_ms)
+                VALUES (?, 1, 'vision-feature-print', 1, 1, 0, 2, 2, 2, 12, 2);
+                INSERT INTO tag_model (tag_id, current_revision, updated_at_ms) VALUES (?, 1, 2);
+                INSERT INTO prediction (asset_id, tag_id, content_revision, model_revision, score, state, created_at_ms)
+                    VALUES (?, ?, 1, 1, 0.9, 'pendingReview', 2);
+                """, arguments: [tagKey, tagKey, assetKey, tagKey])
+        }
+        let query = LibraryDiscovery(database: env.database)
+        let plan = try SemanticFilters.parse(Data(#"{"year":2026,"tag":"海边"}"#.utf8))
+        XCTAssertEqual(try query.search(plan, source: env.sourceID).pendingCount, 1)
+        let edit = RemotePendingReview(hostID: tokens.hostID, deviceID: tokens.deviceID,
+                                       assetID: env.assetID, tagID: tag.id, revision: 1, action: .accept)
+        let directory = env.root.appendingPathComponent("outbox")
+        try RemoteReviewOutbox(directory: directory).save([edit], host: tokens.hostID, device: tokens.deviceID)
+        let restored = RemoteReviewOutbox(directory: directory)
+        XCTAssertTrue(try restored.load(host: UUID(), device: tokens.deviceID).isEmpty)
+        let pending = try XCTUnwrap(restored.load(host: tokens.hostID, device: tokens.deviceID).first)
+        let receipt = try await client.submitPendingReview(pending)
+        XCTAssertEqual(receipt.operationID, edit.id)
+        let accepted = try query.search(plan, source: env.sourceID)
+        XCTAssertEqual(accepted.matches.map(\.id), [env.assetID])
+        XCTAssertEqual(accepted.pendingCount, 0)
+        _ = try tags.batchReject(tagID: tag.id, assetIDs: [env.assetID], timestampMs: 100)
+        let replay = try await client.submitPendingReview(pending)
+        XCTAssertTrue(replay.replayed)
+        do {
+            _ = try await client.submitPendingReview(.init(hostID: tokens.hostID, deviceID: tokens.deviceID,
+                assetID: env.assetID, tagID: tag.id, revision: 1, action: .accept))
+            XCTFail("must not overwrite a newer Mac decision")
+        } catch let error as RemoteAPIError { XCTAssertEqual(error.code, .conflict) }
+        XCTAssertTrue(try query.search(plan, source: env.sourceID).matches.isEmpty)
+    }
+
     func testLocalLibrarySnapshotRouteRequiresPairedDeviceAndAcceptsNativeBearer() async throws {
         let port = UInt16.random(in: 19_000...29_000)
         let hostID = UUID()
@@ -1857,13 +1919,18 @@ final class RemoteHTTPServerTests: XCTestCase {
         let syncStore = try RemoteLocalLibrarySyncStore(
             hostID: hostID, storageURL: tempStorageURL(name: "local-sync.json")
         )
+        let env = try DerivedImageTestSupport.TempEnvironment(label: "remote-review")
+        defer { env.cleanup() }
+        try env.seedAvailableAsset()
+        let tags = GRDBTagCatalogRepository(database: env.database)
+        let catalog = RemoteHTTPServerTestCatalog(pendingTags: tags)
         let (server, _) = makeServer(
-            port: port, pairingStore: pairing, localLibrarySyncStore: syncStore,
+            port: port, catalog: catalog, pairingStore: pairing, localLibrarySyncStore: syncStore,
             phoneCopyAuditor: { report in
                 guard report.isValid else { throw RemoteAPIError(code: .badRequest, message: "invalid fixture") }
-            }
+            }, hostID: hostID
         )
-        try await server.start()
+        try await server.startIsolatedForTests()
         try await Task.sleep(nanoseconds: 150_000_000)
         defer { Task { await server.stop() } }
 
@@ -1907,6 +1974,11 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(receipt.acceptedAssetCount, 1)
         let nativeClient = RemoteLibraryClient(endpoint: try RemoteHostEndpoint(host: "127.0.0.1",
             port: Int(port), accessToken: tokens.accessToken))
+        let jpeg = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures.metadataSentinelJPEGData()
+        try await nativeClient.submitLocalLibraryPreview(.init(receipt: receipt, assetID: assetID, jpeg: jpeg))
+        let shared = await syncStore.preview(deviceID: tokens.deviceID, sequence: 1, assetID: assetID)
+        XCTAssertEqual(shared, jpeg)
+        try await exerciseOfflineReview(env: env, tags: tags, tokens: tokens, client: nativeClient)
         let inbox = try await nativeClient.fetchPhoneCleanupRecheck()
         XCTAssertEqual(inbox.hostID, hostID)
         XCTAssertEqual(inbox.deviceID, tokens.deviceID)
@@ -8959,6 +9031,15 @@ private final class RemoteOriginalAssetOpenerSpy: LibraryOriginalAssetOpening {
 }
 
 private final class RemoteHTTPServerTestCatalog: RemoteCatalogServing, @unchecked Sendable {
+    private let pendingTags: GRDBTagCatalogRepository?
+
+    func decidePending(tagID: UUID, assetID: UUID, revision: Int,
+                       decision: PersistableTagDecision) throws -> TagMutationPriorStateSnapshot {
+        guard let pendingTags else { throw CatalogQueryError.tagUndoConflict }
+        return try pendingTags.decidePending(tagID: tagID, assetID: assetID, revision: revision,
+                                             decision: decision, now: 50)
+    }
+
     private let lock = NSLock()
     private var storedLastRequestedFilter: AssetPageFilter?
     private var storedLastRequestedSort: AssetPageSort?
@@ -8990,6 +9071,7 @@ private final class RemoteHTTPServerTestCatalog: RemoteCatalogServing, @unchecke
     private var storedFavoriteStates: [UUID: MediaFavoriteState] = [:]
 
     init(
+        pendingTags: GRDBTagCatalogRepository? = nil,
         thumbnailData: Data = Data(),
         originalAspectThumbnailData: Data? = nil,
         previewData: Data = Data(),
@@ -9004,6 +9086,7 @@ private final class RemoteHTTPServerTestCatalog: RemoteCatalogServing, @unchecke
         worldMapPlaceSearchResult: WorldMapPlaceTagResolution? = nil,
         worldMapPlaceConfirmResult: WorldMapPlaceTagResolution? = nil
     ) {
+        self.pendingTags = pendingTags
         self.thumbnailData = thumbnailData
         self.originalAspectThumbnailData = originalAspectThumbnailData
         self.previewData = previewData

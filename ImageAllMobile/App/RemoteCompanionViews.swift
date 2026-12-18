@@ -1814,6 +1814,24 @@ private struct RemoteReviewQueueView: View {
                 showsTagPicker: !model.isReviewOverviewPresented
             )
 
+            if !model.offlineReviews.isEmpty {
+                Menu("离线审核 · 待同步 \(model.offlineReviews.count) 项") {
+                    Button("重新同步") {
+                        Task {
+                            await model.syncOfflineReviews()
+                            await model.reloadReviewQueue(reset: true)
+                            await model.reloadReviewOverview()
+                        }
+                    }.disabled(!model.canSendCommands)
+                    ForEach(model.offlineReviews) { edit in
+                        let tag = model.tags.first { $0.id == edit.tagID }?.displayName ?? "已失效标签"
+                        let state = model.hasReviewConflict(edit.id) ? "冲突，已停止重试" : "待同步"
+                        Menu("\(state) · \(tag) · \(edit.action == .accept ? "接受" : "拒绝") · \(edit.assetID.uuidString.prefix(6))") {
+                            Button("放弃本机待同步决定", role: .destructive) { model.discardOfflineReview(edit.id) }
+                        }
+                    }
+                }.disabled(model.sendingOfflineReviews)
+            }
             if model.capabilities?.capabilities.contains(.reviewQueue) != true {
                 Spacer()
                 ContentUnavailableView(
@@ -1836,8 +1854,9 @@ private struct RemoteReviewQueueView: View {
             )
             if !model.isReviewOverviewPresented {
                 RemoteDecisionBar(
-                    isDisabled: !model.canSendCommands
+                    isDisabled: (!model.canSendCommands && !model.canQueueReview)
                         || model.selectedReviewAssetIDs.isEmpty,
+                    clearDisabled: !model.canSendCommands,
                     accept: { Task { await model.applyReviewDecision(.accept) } },
                     reject: { Task { await model.applyReviewDecision(.reject) } },
                     clear: { Task { await model.applyReviewDecision(.clear) } }
@@ -3427,7 +3446,7 @@ private struct RemoteAssetPreviewView: View {
                 } label: {
                     Label("清除当前决定", systemImage: "eraser")
                 }
-                .disabled(reviewControlsDisabled)
+                .disabled(reviewControlsDisabled || !model.canSendCommands)
 
                 Spacer()
 
@@ -3454,7 +3473,7 @@ private struct RemoteAssetPreviewView: View {
             || isPreviewZoomed
             || isReviewActionInFlight
             || model.isBusy
-            || !model.canSendCommands
+            || (!model.canSendCommands && !model.canQueueReview)
     }
 
     private var reviewAssetIDs: [UUID] {
@@ -3924,6 +3943,7 @@ private struct RemoteZoomableImageView: UIViewRepresentable {
 
 private struct RemoteDecisionBar: View {
     let isDisabled: Bool
+    var clearDisabled = false
     let accept: () -> Void
     let reject: () -> Void
     let clear: () -> Void
@@ -3948,6 +3968,7 @@ private struct RemoteDecisionBar: View {
                 Label("清除", systemImage: "arrow.uturn.backward")
                     .frame(maxWidth: .infinity)
             }
+            .disabled(clearDisabled)
             .buttonStyle(.bordered)
         }
         .padding(.horizontal)

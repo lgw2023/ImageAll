@@ -920,6 +920,27 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
         )
     }
 
+    func decidePending(tagID: UUID, assetID: UUID, revision: Int, decision: PersistableTagDecision,
+                       now: Int64) throws -> TagMutationPriorStateSnapshot {
+        try database.pool.write { db in
+            let key = assetID.uuidString.lowercased()
+            guard let kind = try String.fetchOne(db, sql: """
+                SELECT asset.media_kind FROM asset JOIN source ON source.id = asset.source_id
+                WHERE asset.id = ? AND asset.content_revision = ? AND source.state = 'active'
+                  AND \(GRDBAssetCatalogQueryRepository.inspectorVisibilitySQL)
+                """, arguments: [key, revision]) else { throw CatalogQueryError.tagUndoConflict }
+            let pending = GRDBPersonalizationReviewRepository.pendingPairsSQL(sourceClause: " AND a.id = ?")
+            guard try Int.fetchOne(db, sql: """
+                \(pending)
+                SELECT 1 FROM pending_pairs WHERE tag_id = ? LIMIT 1
+                """, arguments: [kind, kind, key, kind, key, kind, kind, key, tagID.uuidString.lowercased()]) != nil
+            else { throw CatalogQueryError.tagUndoConflict }
+            let result = try applyBatchDecision(in: db, tagID: tagID, assetIDs: [assetID],
+                                                decision: decision, timestampMs: now)
+            return TagMutationPriorStateSnapshot(tagID: tagID, priorStates: result.priorStates)
+        }
+    }
+
     private func applyBatchDecision(
         tagID: UUID,
         assetIDs: [UUID],
