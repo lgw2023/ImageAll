@@ -9,6 +9,15 @@ struct DiscoveryMatch: Identifiable, Sendable, Equatable {
     let revision: Int
     let fileName: String?
     let facts: Facts
+    let suggestions: [Suggestion]
+
+    // Keep actionable identities local. Location estimates have no backing tag decision.
+    struct Suggestion: Identifiable, Equatable, Sendable {
+        let id: UUID
+        let sourceID: UUID
+        let name: String
+        let label: String
+    }
 
     // Only this projection crosses the Agent boundary.
     struct Facts: Codable, Sendable, Equatable {
@@ -43,6 +52,16 @@ struct DiscoveryResult: Sendable {
 struct LibraryDiscovery: Sendable {
     let database: CatalogDatabase
     var geography: @Sendable () -> DiscoveryGeography = { .bundled }
+
+    func review(_ suggestion: DiscoveryMatch.Suggestion, on item: DiscoveryMatch,
+                decision: PersistableTagDecision, now: Int64) async throws -> TagMutationPriorStateSnapshot {
+        guard item.suggestions.contains(suggestion) else { throw CatalogQueryError.tagUndoConflict }
+        return try await CatalogBlockingExecutor.shared.run(priority: .userInitiated) {
+            try GRDBTagCatalogRepository(database: database).decidePending(
+                tagID: suggestion.id, assetID: item.id, revision: item.revision, decision: decision, now: now,
+                expected: (suggestion.sourceID, suggestion.name))
+        }
+    }
 
     // Observe commits from both the Mac and paired clients. Never search on GRDB's writer.
     func tagCommits() async throws -> (AsyncThrowingStream<Void, Error>, AnyDatabaseCancellable) {
@@ -143,6 +162,7 @@ struct LibraryDiscovery: Sendable {
         let sourceKey = source.uuidString.lowercased()
         let scope = only == nil ? "" : " AND asset.id = ?"
         let required = [filters.tag.map(TagKey.personal), filters.scene.map(TagKey.scene)].compactMap { $0 }
+        let reviewKeys = Set(required.map(\.normalized))
         let locations = [filters.country, filters.place].compactMap { $0 }
         let map = geography()
         let countryShape = filters.country.flatMap { country in
@@ -155,7 +175,7 @@ struct LibraryDiscovery: Sendable {
             var result = DiscoveryResult()
             var accepted = [String: [TagKey]]()
             var rejected = [String: Set<TagKey>]()
-            var pending = [String: Set<TagKey>]()
+            var pending = [String: [TagKey: DiscoveryMatch.Suggestion]]()
             var args: [DatabaseValueConvertible] = [sourceKey]
             if let only { args.append(only.uuidString.lowercased()) }
             let decisions = try Row.fetchCursor(db, sql: """
@@ -182,13 +202,16 @@ struct LibraryDiscovery: Sendable {
                     let key = only?.uuidString.lowercased() ?? sourceKey
                     let rows = try Row.fetchCursor(db, sql: """
                         \(pairs)
-                        SELECT p.asset_id, t.name, b.ontology_id, b.concept_id
+                        SELECT p.asset_id, p.tag_id, t.name, b.ontology_id, b.concept_id
                         FROM pending_pairs p JOIN tag t ON t.id = p.tag_id
                         LEFT JOIN standard_tag_binding b ON b.tag_id = t.id
                         """, arguments: [k, k, key, k, key, k, k, key])
                     while let row = try rows.next() {
-                        guard let tag = TagKey.read(row) else { continue }
-                        pending[row["asset_id"], default: []].insert(tag.normalized)
+                        guard let tag = TagKey.read(row), reviewKeys.contains(tag.normalized),
+                              let id = UUID(uuidString: row["tag_id"]) else { continue }
+                        let label = tag.personalName.map { "个人标签 · " + $0 } ?? tag.label
+                        pending[row["asset_id"], default: [:]][tag.normalized] = .init(
+                            id: id, sourceID: source, name: row["name"], label: label)
                     }
                 }
             }
@@ -235,9 +258,12 @@ struct LibraryDiscovery: Sendable {
                 guard !locations.contains(where: { denied.contains(.personal(Self.normalize($0))) }),
                       !required.contains(where: { denied.contains($0.normalized) }) else { continue }
                 var guesses = [String]()
+                var suggestions = [DiscoveryMatch.Suggestion]()
                 for tag in required where !names.contains(tag.normalized) {
-                    if pending[key]?.contains(tag.normalized) == true { guesses.append(tag.label) }
-                    else if case .scene = tag { unknown.append("场景") }
+                    if let suggestion = pending[key]?[tag.normalized] {
+                        guesses.append(tag.label)
+                        suggestions.append(suggestion)
+                    } else if case .scene = tag { unknown.append("场景") }
                     else { unknown.append("标签") }
                 }
                 let locationKind: String? = row["location_kind"]
@@ -293,7 +319,8 @@ struct LibraryDiscovery: Sendable {
                     scenes: tags.compactMap(\.sceneCode).sorted(), pending: guesses, kind: kind, format: format,
                     seconds: seconds, width: row["width"], height: row["height"],
                     availability: origin == .applePhotos && catalogState == "available" ? "localCheckRequired" : catalogState)
-                result.matches.append(DiscoveryMatch(id: id, revision: row["content_revision"], fileName: file, facts: facts))
+                result.matches.append(DiscoveryMatch(id: id, revision: row["content_revision"], fileName: file,
+                                                     facts: facts, suggestions: suggestions))
             }
             return result
         }

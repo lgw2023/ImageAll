@@ -674,6 +674,8 @@ extension LibraryDiscoveryTests {
             try await ui.settle()
         }
         XCTAssertEqual(session.result.pendingCount, 2)
+        XCTAssertTrue(session.result.matches.allSatisfy { $0.suggestions.isEmpty })
+        let videoRevision = try XCTUnwrap(session.result.matches.first { $0.id == movieID }?.revision)
         let revision = try XCTUnwrap(session.result.matches.first { $0.id == id }?.revision)
         XCTAssertEqual(session.result.matches.map(\.facts.nearbyCity), ["京都（JP）", "京都（JP）"])
         XCTAssertFalse(session.agentQuery)
@@ -821,7 +823,6 @@ extension LibraryDiscoveryTests {
         _ = try tags.batchAccept(tagID: personal, assetIDs: [movieID], timestampMs: 7)
         _ = try tags.batchReject(tagID: personal, assetIDs: [id], timestampMs: 8)
         _ = try tags.batchAccept(tagID: legacy, assetIDs: [movieID], timestampMs: 9)
-        _ = try tags.batchReject(tagID: scene, assetIDs: [movieID], timestampMs: 10)
         let review = GRDBPersonalizationReviewRepository(database: fixture.database)
         let packageURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Resources/TinyCLIPScenes")
@@ -832,6 +833,22 @@ extension LibraryDiscoveryTests {
         let inserted = try review.replaceStandardSuggestions(assetID: id, contentRevision: revision,
             suggestions: suggestions, expectedTarget: standard.capability.target, createdAtMs: 11)
         XCTAssertGreaterThan(inserted, 0)
+        // Seed an existing suggestion for the movie. This exercises review, not video classification.
+        _ = try review.replaceStandardSuggestions(assetID: movieID, contentRevision: videoRevision,
+            suggestions: suggestions, expectedTarget: standard.capability.target, createdAtMs: 11)
+        try await next.search(SemanticFilters.parse(Data(#"{"year":2026,"scene":"scene.water","kind":"video"}"#.utf8)))
+        XCTAssertEqual(next.result.matches.first?.suggestions.map(\.id), [scene])
+        try await ui.settle()
+        try await ui.press("播放", in: manualSheet)
+        let clipViewer = try XCTUnwrap(manualSheet.attachedSheet)
+        for _ in 0..<40 where workspace.videoViewingSession.state != .ready { try await ui.settle(100) }
+        XCTAssertEqual(workspace.videoViewingSession.identity?.assetID, movieID)
+        XCTAssertEqual(workspace.videoViewingSession.state, .ready)
+        try ui.capture("review-clip", clipViewer)
+        try await ui.press("拒绝建议「标准场景 · 水域」", in: clipViewer)
+        for _ in 0..<50 where !next.result.matches.isEmpty { try await ui.settle(100) }
+        XCTAssertTrue(next.result.matches.isEmpty)
+        try await ui.press("返回候选", in: clipViewer)
         let sceneFilter = try SemanticFilters.parse(Data(#"{"year":2025,"scene":"scene.water"}"#.utf8))
         if localPort != nil {
             try await next.search(question: "找2025年标准场景为水域的照片")
@@ -846,7 +863,26 @@ extension LibraryDiscoveryTests {
         try ui.capture("scene-pending", manualSheet)
         XCTAssertEqual(next.result.matches.map(\.id), [id])
         XCTAssertEqual(next.result.matches.first?.facts.pending, ["标准场景 · 水域"])
-        _ = try tags.batchAccept(tagID: scene, assetIDs: [id], timestampMs: 12)
+        let candidate = try XCTUnwrap(next.result.matches.first)
+        XCTAssertEqual(candidate.suggestions.map(\.id), [scene])
+        let suggestion = try XCTUnwrap(candidate.suggestions.first)
+        // A stale preview must not apply the decision to a renamed tag or a different source.
+        for expected in [(fixture.sourceID, "旧名"), (UUID(), suggestion.name)] {
+            XCTAssertThrowsError(try tags.decidePending(tagID: scene, assetID: id, revision: revision,
+                decision: .rejected, now: 12, expected: expected)) {
+                XCTAssertEqual($0 as? CatalogQueryError, .tagUndoConflict)
+            }
+        }
+        try await ui.press("查看", in: manualSheet)
+        let preview = try XCTUnwrap(manualSheet.attachedSheet)
+        try await ui.settle()
+        try ui.capture("review-water", preview)
+        try await ui.press("接受建议「标准场景 · 水域」", in: preview)
+        for _ in 0..<50 where next.result.pendingCount != 0 { try await ui.settle(100) }
+        XCTAssertEqual(next.result.matches.first?.facts.scenes, ["scene.water"])
+        XCTAssertEqual(next.result.matches.first?.suggestions, [])
+        try ui.capture("review-accepted", preview)
+        try await ui.press("返回候选", in: preview)
 
         try await ui.press("已用标签", in: manualSheet)
         let picker = try XCTUnwrap(manualSheet.attachedSheet)

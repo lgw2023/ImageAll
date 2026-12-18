@@ -205,7 +205,7 @@ struct LibraryDiscoveryView: View {
             }
         }
         .sheet(item: viewerPresentation) { item in
-            DiscoveryViewer(item: item, model: model, onReturn: closeViewer)
+            DiscoveryViewer(item: item, model: model, session: session, onReturn: closeViewer)
         }
     }
 
@@ -365,6 +365,7 @@ private struct DiscoveryThumbnail: View {
 private struct DiscoveryViewer: View {
     let item: DiscoveryMatch
     let model: LibraryWorkspaceModel
+    let session: DiscoverySession
     let onReturn: () -> Void
     @State private var image: NSImage?
     @State private var loading = true
@@ -388,6 +389,10 @@ private struct DiscoveryViewer: View {
                     description: Text("需要从 iCloud 获取。查找与取材不会自动下载照片。"))
                     .accessibilityIdentifier("discovery.cloudOnly")
             } else { Text("预览不可用，请检查来源或原件状态。") }
+            if !item.suggestions.isEmpty {
+                DiscoveryReview(item: item, model: model, session: session,
+                                playback: model.videoViewingSession, photoReady: image != nil)
+            }
         }.padding().frame(width: 780, height: 550)
             .task {
                 guard item.facts.kind == "photo" else { return }
@@ -399,5 +404,67 @@ private struct DiscoveryViewer: View {
                     cloudOnly = true
                 } catch { image = nil }
             }
+    }
+}
+
+private struct DiscoveryReview: View {
+    let item: DiscoveryMatch
+    let model: LibraryWorkspaceModel
+    @ObservedObject var session: DiscoverySession
+    @ObservedObject var playback: LibraryVideoViewingSession
+    let photoReady: Bool
+    @State private var saving = false
+    @State private var feedback = ""
+
+    private var mediaReady: Bool {
+        if item.facts.kind == "photo" { return photoReady }
+        return playback.identity == .init(assetID: item.id, revision: item.revision) && playback.state == .ready
+    }
+
+    private var pending: [DiscoveryMatch.Suggestion] {
+        guard let current = session.result.matches.first(where: { $0.id == item.id }),
+              current.revision == item.revision else { return [] }
+        return item.suggestions.filter { $0.sourceID == session.source && current.suggestions.contains($0) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            if saving {
+                Text("正在保存标签决定…")
+            } else if !feedback.isEmpty {
+                Text(feedback)
+            } else if pending.isEmpty {
+                Text("候选已更新，请返回核对。")
+            }
+            ForEach(pending) { suggestion in
+                HStack {
+                    Text("模型建议").foregroundStyle(.secondary)
+                    Text(suggestion.label).lineLimit(2).help(suggestion.label)
+                    Spacer()
+                    Button("接受") { decide(.accepted, suggestion) }
+                        .accessibilityLabel("接受建议「\(suggestion.label)」")
+                    Button("拒绝") { decide(.rejected, suggestion) }
+                        .accessibilityLabel("拒绝建议「\(suggestion.label)」")
+                }
+            }
+        }
+        .disabled(!mediaReady || saving || session.busy)
+    }
+
+    private func decide(_ decision: PersistableTagDecision, _ suggestion: DiscoveryMatch.Suggestion) {
+        guard mediaReady, !saving, !session.busy, pending.contains(suggestion) else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await model.reviewDiscoverySuggestion(suggestion, on: item, decision: decision)
+                feedback = (decision == .accepted ? "已接受" : "已拒绝") + "「\(suggestion.label)」。"
+            } catch CatalogQueryError.tagUndoConflict {
+                feedback = "素材或标签已变化，未保存。请返回候选重新核对。"
+            } catch {
+                feedback = "标签决定未保存，请稍后重试。"
+            }
+        }
     }
 }

@@ -2289,6 +2289,7 @@ final class RemoteHTTPServerTests: XCTestCase {
                 XCTAssertEqual(stops.last?["photo"] as? Int, 1)
                 XCTAssertEqual(stops.last?["pendingMatches"] as? Int, pending)
             }
+            XCTAssertFalse(answer.lowercased().contains(tag.uuidString.lowercased()))
             XCTAssertFalse(answer.contains("98.29"))
             XCTAssertFalse(answer.contains("7.89"))
             print("Agent stops \(stops.count), confirmed days \(matches - pending)")
@@ -2314,7 +2315,28 @@ final class RemoteHTTPServerTests: XCTestCase {
         try await checkAgent(matches: 2, pending: 1)
         try await ui.settle()
         try ui.capture("agent-pending", sheet)
-        if macOnly { return }
+        let pendingMatch = try XCTUnwrap(session.result.matches.first)
+        let suggestion = try XCTUnwrap(pendingMatch.suggestions.first)
+        XCTAssertEqual(suggestion.id, tag)
+        if macOnly {
+            try await ui.press("选择 000-candidate.jpg", in: sheet)
+            try await ui.press("仅允许预览", in: sheet)
+            XCTAssertEqual(session.permission, .preview)
+            try await ui.press("查看", in: sheet)
+            let preview = try XCTUnwrap(sheet.attachedSheet)
+            try await ui.settle()
+            try ui.capture("review-beach", preview)
+            try await ui.press("拒绝建议「个人标签 · 海边」", in: preview)
+            for _ in 0..<50 where !session.result.matches.isEmpty { try await ui.settle(100) }
+            XCTAssertTrue(session.result.matches.isEmpty)
+            XCTAssertTrue(session.selected.isEmpty)
+            XCTAssertNil(session.permission)
+            XCTAssertEqual(workspace.inspectorTags.first { $0.id == tag }?.decision, .rejected)
+            try ui.capture("review-rejected", preview)
+            try await ui.press("返回候选", in: preview)
+            try await checkAgent(matches: 1, pending: 0)
+            return
+        }
         try await server.startIsolatedForTests()
         defer { Task { await server.stop() } }
         if secure {
@@ -2341,6 +2363,10 @@ final class RemoteHTTPServerTests: XCTestCase {
             return
         }
         try await waitFor("applied")
+        do {
+            try await workspace.reviewDiscoverySuggestion(suggestion, on: pendingMatch, decision: .rejected)
+            XCTFail("The old preview must not supersede the phone's decision")
+        } catch CatalogQueryError.tagUndoConflict {}
         for _ in 0..<50 where session.result.pendingCount != 0 { try await ui.settle(100) }
         XCTAssertEqual(session.result.matches.map(\.id), [env.assetID])
         XCTAssertEqual(session.result.pendingCount, 0)

@@ -9638,29 +9638,44 @@ final class LibraryWorkspaceModel: ObservableObject {
             let snapshot = try await Self.offMain {
                 try service.mutateTag(tagID: tagID, assetIDs: assetIDs, action: action)
             }
-            lastTagMutation = LibraryTagUndoRecord(snapshot: snapshot, appliedDecision: action.decision)
-            applyGridDecision(snapshot: snapshot, newDecision: action.decision)
-            if action == .accept {
-                await generateContextualTagFeeds(tagID: tagID, anchorAssetIDs: assetIDs)
-            }
-            await enqueueAutomaticPersonalModelRebuildIfReady()
-            if mutationAffectsCurrentFilter(tagID: tagID) {
-                // Keep the already-loaded window mounted. Replacing it with page one
-                // remounts a deeply paged LazyVGrid and moves the user's viewport.
-                await reloadLoadedAssetWindow()
-            }
-            await refreshInspector()
-            await refreshReviewState()
-            publishTagMutationNotice(
-                count: assetIDs.count,
-                tagDisplayName: tagDisplayName(for: tagID),
-                action: Self.tagMutationFeedbackKind(for: action)
-            )
+            await didApplyTagDecision(snapshot, action: action, assetIDs: assetIDs)
             return true
         } catch {
             notice = tagNotice(for: error)
             return false
         }
+    }
+
+    func reviewDiscoverySuggestion(
+        _ suggestion: DiscoveryMatch.Suggestion, on item: DiscoveryMatch, decision: PersistableTagDecision
+    ) async throws {
+        guard let discovery else { throw CatalogQueryError.tagUndoConflict }
+        let snapshot = try await discovery.catalog.review(suggestion, on: item, decision: decision, now: clock.nowMs)
+        await didApplyTagDecision(snapshot, action: decision == .accepted ? .accept : .reject, assetIDs: [item.id])
+    }
+
+    private func didApplyTagDecision(
+        _ snapshot: TagMutationPriorStateSnapshot, action: LibraryTagDecisionAction, assetIDs: [UUID]
+    ) async {
+        let tagID = snapshot.tagID
+        lastTagMutation = LibraryTagUndoRecord(snapshot: snapshot, appliedDecision: action.decision)
+        applyGridDecision(snapshot: snapshot, newDecision: action.decision)
+        if action == .accept {
+            await generateContextualTagFeeds(tagID: tagID, anchorAssetIDs: assetIDs)
+        }
+        await enqueueAutomaticPersonalModelRebuildIfReady()
+        if mutationAffectsCurrentFilter(tagID: tagID) {
+            // Keep the already-loaded window mounted. Replacing it with page one
+            // remounts a deeply paged LazyVGrid and moves the user's viewport.
+            await reloadLoadedAssetWindow()
+        }
+        await refreshInspector()
+        await refreshReviewState()
+        publishTagMutationNotice(
+            count: assetIDs.count,
+            tagDisplayName: tagDisplayName(for: tagID),
+            action: Self.tagMutationFeedbackKind(for: action)
+        )
     }
 
     func requestTagDecision(tagID: UUID, action: LibraryTagDecisionAction) async {

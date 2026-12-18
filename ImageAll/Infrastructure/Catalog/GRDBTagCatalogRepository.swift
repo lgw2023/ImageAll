@@ -921,9 +921,17 @@ struct GRDBTagCatalogRepository: TagCatalogQueryPort, TagDecisionCommandPort, St
     }
 
     func decidePending(tagID: UUID, assetID: UUID, revision: Int, decision: PersistableTagDecision,
-                       now: Int64) throws -> TagMutationPriorStateSnapshot {
+                       now: Int64, expected: (sourceID: UUID, tagName: String)? = nil) throws -> TagMutationPriorStateSnapshot {
         try database.pool.write { db in
             let key = assetID.uuidString.lowercased()
+            if let expected {
+                guard try Int.fetchOne(db, sql: """
+                    SELECT 1 FROM asset, tag
+                    WHERE asset.id = ? AND asset.source_id = ? AND tag.id = ? AND tag.name = ?
+                    """, arguments: [key, expected.sourceID.uuidString.lowercased(),
+                                      tagID.uuidString.lowercased(), expected.tagName]) != nil
+                else { throw CatalogQueryError.tagUndoConflict }
+            }
             guard let kind = try String.fetchOne(db, sql: """
                 SELECT asset.media_kind FROM asset JOIN source ON source.id = asset.source_id
                 WHERE asset.id = ? AND asset.content_revision = ? AND source.state = 'active'
