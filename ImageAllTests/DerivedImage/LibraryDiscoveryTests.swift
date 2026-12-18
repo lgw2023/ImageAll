@@ -116,7 +116,10 @@ extension LibraryDiscoveryTests {
         let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
         XCTAssertEqual(Set(result.keys), ["period", "tags"])
         let rows = try XCTUnwrap(result["tags"] as? [[String: Any]])
-        for row in rows { XCTAssertEqual(Set(row.keys), ["name", "photo", "video"]) }
+        for row in rows {
+            let keys: Set<String> = ["name", "photo", "video"]
+            XCTAssertEqual(Set(row.keys), row["scene"] == nil ? keys : keys.union(["scene"]))
+        }
         return try JSONDecoder().decode([LibraryDiscovery.TagUsage].self, from: JSONSerialization.data(withJSONObject: rows))
     }
 
@@ -348,6 +351,18 @@ extension LibraryDiscoveryTests {
         XCTAssertThrowsError(try only.resolving(nil))
     }
 
+    func testModelMustPreserveExplicitSceneAndPersonalTag() throws {
+        let scene = try SemanticFilters.parse(Data(#"{"scene":"scene.water"}"#.utf8))
+        let personal = try SemanticFilters.parse(Data(#"{"tag":"水域"}"#.utf8))
+        let dropped = try SemanticFilters.parse(Data(#"{"year":2025,"kind":"photo"}"#.utf8))
+        let question = "找2025年标准场景为水域的照片"
+        XCTAssertNoThrow(try scene.validateScene(in: question))
+        XCTAssertThrowsError(try personal.validateScene(in: question))
+        XCTAssertThrowsError(try dropped.validateScene(in: question))
+        XCTAssertThrowsError(try scene.validateScene(in: "找标签为「水域」的照片"))
+        XCTAssertNoThrow(try personal.validateScene(in: "找标签为「水域」的照片"))
+    }
+
     func testModelCannotDropAnExplicitMonthOrInventOneForASeason() throws {
         let now = Date(timeIntervalSince1970: 1_770_000_000)
         let plan = try SemanticFilters.parse(Data(#"{"year":2025,"tag":"夏天"}"#.utf8))
@@ -420,6 +435,27 @@ extension LibraryDiscoveryTests {
 }
 
 extension LibraryDiscoveryTests {
+    // Deterministic sky and water gradients exercise the bundled Core ML path.
+    private static func syntheticWater() throws -> CGImage {
+        var pixels = [UInt8]()
+        for y in 0..<224 {
+            for x in 0..<224 {
+                let t = Double(y) / 100
+                let v = Double(y - 100) / 124
+                let wave = 0.06 * sin(Double(y) * 1.4 + sin(Double(x) / 9)) + 0.04 * cos(Double(y) * 3.7 + Double(x) / 25)
+                let rgb = y < 100 ? [0.24 + 0.6*t, 0.62 + 0.3*t, 0.95 + 0.05*t]
+                                  : [0.03 + v*0.15 + wave, 0.29 + v*0.56 + wave, 0.49 + v*0.37 + wave]
+                pixels.append(contentsOf: rgb.map { UInt8(clamping: Int($0 * 255)) })
+                pixels.append(255)
+            }
+        }
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        return try XCTUnwrap(CGImage(width: 224, height: 224, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: 896, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+    }
+
     /// Keep automation inside this XCTest window. Never send clicks to the frontmost app.
     @MainActor
     func testOverviewFindViewAndRevokeInWindow() async throws {
@@ -434,7 +470,7 @@ extension LibraryDiscoveryTests {
                                      kCGImagePropertyExifOffsetTimeOriginal: "+09:00"]
         let location: [CFString: Any] = [kCGImagePropertyGPSLatitude: 35.01, kCGImagePropertyGPSLatitudeRef: "N",
                                          kCGImagePropertyGPSLongitude: 135.76, kCGImagePropertyGPSLongitudeRef: "E"]
-        let jpeg = try Images.encodeImage(Images.makeQuadrantImage(width: 640, height: 480),
+        let jpeg = try Images.encodeImage(Self.syntheticWater(),
             uti: UTType.jpeg.identifier, properties: [kCGImagePropertyExifDictionary: exif,
                                                      kCGImagePropertyGPSDictionary: location] as CFDictionary)
         try jpeg.write(to: photo)
@@ -561,6 +597,7 @@ extension LibraryDiscoveryTests {
             try await ui.settle()
         }
         XCTAssertEqual(session.result.pendingCount, 2)
+        let revision = try XCTUnwrap(session.result.matches.first { $0.id == id }?.revision)
         XCTAssertEqual(session.result.matches.map(\.facts.nearbyCity), ["京都（JP）", "京都（JP）"])
         XCTAssertFalse(session.agentQuery)
         try await ui.press("选择 river.jpg", in: sheet)
@@ -683,16 +720,86 @@ extension LibraryDiscoveryTests {
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             try await ui.settle(150)
         }
+        let standard = StandardOntologyCatalog.tinyCLIPScenes
+        func water(_ pack: StandardOntologyPackageInput) throws -> UUID {
+            let installed = try tags.installStandardOntologyPackage(pack, timestampMs: 5)
+            return try XCTUnwrap(installed.installedTags.first { $0.displayName == "水域" }).id
+        }
+        let personal = try tags.createTag(rawName: "水域", timestampMs: 6).id
+        let scene = try water(standard)
+        let legacy = try water(StandardOntologyCatalog.bundledSceneFixture)
+        _ = try tags.batchAccept(tagID: personal, assetIDs: [movieID], timestampMs: 7)
+        _ = try tags.batchReject(tagID: personal, assetIDs: [id], timestampMs: 8)
+        _ = try tags.batchAccept(tagID: legacy, assetIDs: [movieID], timestampMs: 9)
+        _ = try tags.batchReject(tagID: scene, assetIDs: [movieID], timestampMs: 10)
+        let review = GRDBPersonalizationReviewRepository(database: fixture.database)
+        let packageURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/TinyCLIPScenes")
+        let client = AppSceneSuggestionClient(directory: packageURL, isEnabled: { true })
+        let suggestions = try await client.suggestions(imageData: jpeg, requestID: UUID().uuidString,
+            target: .standard(standard.capability.target))
+        XCTAssertTrue(suggestions.contains { $0.conceptID == "scene.water" && $0.recommendedState == .suggested })
+        let inserted = try review.replaceStandardSuggestions(assetID: id, contentRevision: revision,
+            suggestions: suggestions, expectedTarget: standard.capability.target, createdAtMs: 11)
+        XCTAssertGreaterThan(inserted, 0)
+        let sceneFilter = try SemanticFilters.parse(Data(#"{"year":2025,"scene":"scene.water"}"#.utf8))
+        if localPort != nil {
+            try await next.search(question: "找2025年标准场景为水域的照片")
+            XCTAssertEqual(next.filters?.kind, "photo")
+            XCTAssertNil(next.filters?.tag)
+        } else {
+            try await next.search(sceneFilter)
+        }
+        XCTAssertEqual(next.filters?.year, 2025)
+        XCTAssertEqual(next.filters?.scene, "scene.water")
+        try await ui.settle()
+        try ui.capture("scene-pending", manualSheet)
+        XCTAssertEqual(next.result.matches.map(\.id), [id])
+        XCTAssertEqual(next.result.matches.first?.facts.pending, ["标准场景 · 水域"])
+        _ = try tags.batchAccept(tagID: scene, assetIDs: [id], timestampMs: 12)
+
         try await ui.press("已用标签", in: manualSheet)
         let picker = try XCTUnwrap(manualSheet.attachedSheet)
         try ui.capture("used-tags", picker)
         try await ui.press("填入标签「片头」", in: picker)
-        XCTAssertNil(next.filters)
+        XCTAssertEqual(next.filters?.scene, "scene.water")
         try await ui.press("本机查找", in: manualSheet)
         XCTAssertEqual(next.filters?.tag, "片头")
         try ui.capture("manual-days", manualSheet)
         XCTAssertEqual(next.result.matches.map(\.id), [id, movieID])
         XCTAssertNil(next.grant)
+        try await ui.press("已用标签", in: manualSheet)
+        try await ui.press("填入标签「标准场景 · 水域」", in: XCTUnwrap(manualSheet.attachedSheet))
+        try await ui.press("本机查找", in: manualSheet)
+        XCTAssertEqual(next.filters?.tag, "片头")
+        XCTAssertEqual(next.filters?.scene, "scene.water")
+        XCTAssertEqual(next.result.matches.map(\.id), [id])
+        XCTAssertEqual(next.result.matches.first?.facts.scenes, ["scene.water"])
+        XCTAssertEqual(next.result.pendingCount, 0)
+        try ui.capture("scene-result", manualSheet)
+        try await ui.press("允许本机 Agent 查询所选来源", in: manualSheet)
+        let scoped = try XCTUnwrap(next.grant)
+        let days = ["--from", "2025-12-15", "--to", "2026-01-02"]
+        let usage = try await Self.agentTags(grant: scoped, dates: days).filter { $0.name == "水域" }
+        XCTAssertEqual(usage.count, 3)
+        XCTAssertTrue(usage.contains(.init(name: "水域", photo: 1, video: 0, scene: "scene.water")))
+        XCTAssertTrue(usage.contains(.init(name: "水域", photo: 0, video: 1, scene: "legacy.scene.water")))
+        XCTAssertTrue(usage.contains(.init(name: "水域", photo: 0, video: 1)))
+        let request = ["query"] + days
+        _ = try await Self.runAgent(grant: scoped, args: request + ["--tag", "水域"])
+        XCTAssertEqual(next.result.matches.map(\.id), [movieID])
+        _ = try await Self.runAgent(grant: scoped, args: request + ["--scene", "legacy.scene.water"])
+        XCTAssertEqual(next.result.matches.map(\.id), [movieID])
+        let byScene = request + ["--scene", "scene.water"]
+        _ = try await Self.runAgent(grant: scoped, args: byScene + ["--tag", "水域"])
+        XCTAssertTrue(next.result.matches.isEmpty)
+        _ = try await Self.runAgent(grant: scoped, args: byScene + ["--tag", "片头"])
+        XCTAssertEqual(next.result.matches.map(\.id), [id])
+        try await ui.settle()
+        try await ui.press("选择 river.jpg", in: manualSheet)
+        try await ui.press("仅允许预览", in: manualSheet)
+        _ = try tags.batchReject(tagID: scene, assetIDs: [id], timestampMs: 13)
+        _ = try await Self.runAgent(grant: scoped, args: ["preview", root.path], valid: false)
         try await ui.press("完成", in: manualSheet)
     }
 }

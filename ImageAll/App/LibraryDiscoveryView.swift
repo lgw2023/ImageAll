@@ -46,11 +46,17 @@ struct LibraryDiscoveryView: View {
                                 field("year", "年")
                                 field("month", "月")
                             }
+                            Picker("场景", selection: $fields["scene"]) {
+                                Text("不限场景").tag(nil as String?)
+                                ForEach(DiscoveryScene.all.filter { !$0.legacy || $0.id == fields["scene"] }) { scene in
+                                    Text(scene.title).tag(Optional(scene.id))
+                                }
+                            }.labelsHidden().frame(width: 158)
                         }
                         HStack {
                             field("country", "国家")
                             field("place", "地点")
-                            field("tag", "标签")
+                            field("tag", "个人标签")
                             Button("已用标签") {
                                 guard let source = session.source else { return }
                                 do {
@@ -121,7 +127,8 @@ struct LibraryDiscoveryView: View {
                         }
                         Text([item.facts.capturedAt, item.facts.place, item.facts.format,
                               item.facts.seconds.map { "\($0) 秒" }].compactMap { $0 }.joined(separator: " · "))
-                        Text(item.facts.tags.isEmpty ? "尚无已确认标签" : "已确认 · " + item.facts.tags.joined(separator: "、"))
+                        let confirmed = item.facts.tags + item.facts.scenes.compactMap { DiscoveryScene.lookup($0)?.title }
+                        Text(confirmed.isEmpty ? "尚无已确认标签" : "已确认 · " + confirmed.joined(separator: "、"))
                             .foregroundStyle(.secondary)
                         if !item.facts.pending.isEmpty {
                             Text("待确认 · " + item.facts.pending.joined(separator: "、")).foregroundStyle(.orange)
@@ -167,8 +174,11 @@ struct LibraryDiscoveryView: View {
         }
         .onChange(of: session.source) { tagScope = nil }
         .sheet(item: $tagScope) { scope in
-            DiscoveryTagPicker(catalog: session.catalog, source: scope.id, period: scope.period) { name in
-                if session.source == scope.id { fields["tag"] = name }
+            DiscoveryTagPicker(catalog: session.catalog, source: scope.id, period: scope.period) { row in
+                if session.source == scope.id {
+                    if let scene = row.scene { fields["scene"] = scene }
+                    else { fields["tag"] = row.name }
+                }
                 tagScope = nil
             }
         }
@@ -265,7 +275,7 @@ private struct DiscoveryTagPicker: View {
     let catalog: LibraryDiscovery
     let source: UUID
     let period: SemanticFilters
-    let select: (String) -> Void
+    let select: (LibraryDiscovery.TagUsage) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [LibraryDiscovery.TagUsage]?
     @State private var failed = false
@@ -283,17 +293,17 @@ private struct DiscoveryTagPicker: View {
             if let rows {
                 let filtered = rows.filter { search.isEmpty || $0.name.localizedStandardContains(search) }
                 TextField("搜索标签", text: $search)
-                List(filtered, id: \.name) { row in
+                List(filtered) { row in
                     Button {
-                        select(row.name)
+                        select(row)
                     } label: {
                         HStack {
-                            Text(row.name).lineLimit(2)
+                            Text(row.id.label).lineLimit(2)
                             Spacer()
                             Text("照片 \(row.photo) · 视频 \(row.video)").foregroundStyle(.secondary)
                                 .monospacedDigit().fixedSize()
                         }.padding(.vertical, 4).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("填入标签「\(row.name)」")
+                    }.buttonStyle(.plain).accessibilityLabel("填入标签「\(row.id.label)」")
                         .accessibilityValue("照片 \(row.photo)，视频 \(row.video)")
                 }.overlay {
                     if filtered.isEmpty {

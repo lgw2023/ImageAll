@@ -19,7 +19,7 @@ struct DiscoveryMatch: Identifiable, Sendable, Equatable {
         let capturedAt: String
         let place: String?
         let nearbyCity: String?
-        let tags: [String]
+        let tags, scenes: [String]
         let pending: [String]
         let kind: String
         let format: String
@@ -44,9 +44,45 @@ struct LibraryDiscovery: Sendable {
     let database: CatalogDatabase
     var geography: @Sendable () -> DiscoveryGeography = { .bundled }
 
-    struct TagUsage: Codable, Equatable, Sendable {
+    enum TagKey: Hashable, Sendable {
+        case personal(String)
+        case scene(String)
+
+        static func read(_ row: Row) -> Self? {
+            guard let ontology: String = row["ontology_id"] else { return .personal(row["name"]) }
+            let concept: String = row["concept_id"]
+            return DiscoveryScene.all.first { $0.ontology == ontology && $0.concept == concept }
+                .map { .scene($0.id) }
+        }
+
+        var personalName: String? {
+            if case .personal(let name) = self { return name }
+            return nil
+        }
+
+        var sceneCode: String? {
+            if case .scene(let code) = self { return code }
+            return nil
+        }
+
+        var normalized: Self {
+            if case .personal(let name) = self { return .personal(LibraryDiscovery.normalize(name)) }
+            return self
+        }
+
+        var label: String {
+            switch self {
+            case .personal(let name): name
+            case .scene(let id): DiscoveryScene.lookup(id)?.title ?? id
+            }
+        }
+    }
+
+    struct TagUsage: Codable, Equatable, Sendable, Identifiable {
         let name: String
         let photo, video: Int
+        var scene: String? = nil
+        var id: TagKey { scene.map(TagKey.scene) ?? .personal(name) }
     }
 
     // The global tag list includes unrelated sources and unused names.
@@ -55,12 +91,13 @@ struct LibraryDiscovery: Sendable {
         return try await CatalogBlockingExecutor.shared.run {
             try database.pool.read { db in
                 try Row.fetchAll(db, sql: """
-                    SELECT t.name,
+                    SELECT t.name, b.ontology_id, b.concept_id,
                            SUM(asset.media_kind = 'image') AS photos,
                            SUM(asset.media_kind = 'video') AS videos
                     FROM asset JOIN source ON source.id = asset.source_id
                     JOIN asset_tag_decision d ON d.asset_id = asset.id AND d.decision = 'accepted'
                     JOIN tag t ON t.id = d.tag_id AND t.state = 'active'
+                    LEFT JOIN standard_tag_binding b ON b.tag_id = t.id
                     WHERE source.state = 'active' AND asset.source_id = ?
                       AND \(GRDBAssetCatalogQueryRepository.inspectorVisibilitySQL)
                       AND asset.media_created_at_ms >= ? AND asset.media_created_at_ms < ?
@@ -69,7 +106,11 @@ struct LibraryDiscovery: Sendable {
                     """, arguments: [source.uuidString.lowercased(),
                                      Int64(interval.start.timeIntervalSince1970 * 1000),
                                      Int64(interval.end.timeIntervalSince1970 * 1000)])
-                    .map { TagUsage(name: $0["name"], photo: $0["photos"], video: $0["videos"]) }
+                    .compactMap { row in
+                        guard let key = TagKey.read(row) else { return nil }
+                        return TagUsage(name: row["name"], photo: row["photos"], video: row["videos"],
+                                        scene: key.sceneCode)
+                    }
             }
         }
     }
@@ -87,7 +128,7 @@ struct LibraryDiscovery: Sendable {
         iso.timeZone = zone
         let sourceKey = source.uuidString.lowercased()
         let scope = only == nil ? "" : " AND asset.id = ?"
-        let required = [filters.tag, filters.scene.map { $0 == "scene.water" ? "水域" : "户外" }].compactMap { $0 }
+        let required = [filters.tag.map(TagKey.personal), filters.scene.map(TagKey.scene)].compactMap { $0 }
         let locations = [filters.country, filters.place].compactMap { $0 }
         let map = geography()
         let countryShape = filters.country.flatMap { country in
@@ -98,24 +139,25 @@ struct LibraryDiscovery: Sendable {
         let fileType = wantedFormat.flatMap { UTType(filenameExtension: $0) }
         return try database.pool.read { db in
             var result = DiscoveryResult()
-            var accepted = [String: [String]]()
-            var rejected = [String: Set<String>]()
-            var pending = [String: Set<String>]()
+            var accepted = [String: [TagKey]]()
+            var rejected = [String: Set<TagKey>]()
+            var pending = [String: Set<TagKey>]()
             var args: [DatabaseValueConvertible] = [sourceKey]
             if let only { args.append(only.uuidString.lowercased()) }
             let decisions = try Row.fetchCursor(db, sql: """
-                SELECT d.asset_id, d.decision, t.name FROM asset_tag_decision d
+                SELECT d.asset_id, d.decision, t.name, b.ontology_id, b.concept_id FROM asset_tag_decision d
                 JOIN asset ON asset.id = d.asset_id
                 JOIN tag t ON t.id = d.tag_id AND t.state = 'active'
+                LEFT JOIN standard_tag_binding b ON b.tag_id = t.id
                 WHERE asset.source_id = ? \(scope) ORDER BY t.name
                 """, arguments: StatementArguments(args))
             while let row = try decisions.next() {
                 let key: String = row["asset_id"]
-                let name: String = row["name"]
+                guard let tag = TagKey.read(row) else { continue }
                 if row["decision"] as String == "accepted" {
-                    accepted[key, default: []].append(name)
+                    accepted[key, default: []].append(tag)
                 } else {
-                    rejected[key, default: []].insert(Self.normalize(name))
+                    rejected[key, default: []].insert(tag.normalized)
                 }
             }
             if !required.isEmpty {
@@ -126,10 +168,13 @@ struct LibraryDiscovery: Sendable {
                     let key = only?.uuidString.lowercased() ?? sourceKey
                     let rows = try Row.fetchCursor(db, sql: """
                         \(pairs)
-                        SELECT p.asset_id, t.name FROM pending_pairs p JOIN tag t ON t.id = p.tag_id
+                        SELECT p.asset_id, t.name, b.ontology_id, b.concept_id
+                        FROM pending_pairs p JOIN tag t ON t.id = p.tag_id
+                        LEFT JOIN standard_tag_binding b ON b.tag_id = t.id
                         """, arguments: [k, k, key, k, key, k, k, key])
                     while let row = try rows.next() {
-                        pending[row["asset_id"], default: []].insert(Self.normalize(row["name"]))
+                        guard let tag = TagKey.read(row) else { continue }
+                        pending[row["asset_id"], default: []].insert(tag.normalized)
                     }
                 }
             }
@@ -170,14 +215,15 @@ struct LibraryDiscovery: Sendable {
                     } else { unknown.append("时长") }
                 }
                 let tags = accepted[key] ?? []
-                let names = Set(tags.map(Self.normalize))
+                let names = Set(tags.map(\.normalized))
                 let place: String? = row["canonical_name"]
                 let denied = rejected[key] ?? []
-                guard !locations.contains(where: { denied.contains(Self.normalize($0)) }),
-                      !required.contains(where: { denied.contains(Self.normalize($0)) }) else { continue }
+                guard !locations.contains(where: { denied.contains(.personal(Self.normalize($0))) }),
+                      !required.contains(where: { denied.contains($0.normalized) }) else { continue }
                 var guesses = [String]()
-                for tag in required where !names.contains(Self.normalize(tag)) {
-                    if pending[key]?.contains(Self.normalize(tag)) == true { guesses.append(tag) }
+                for tag in required where !names.contains(tag.normalized) {
+                    if pending[key]?.contains(tag.normalized) == true { guesses.append(tag.label) }
+                    else if case .scene = tag { unknown.append("场景") }
                     else { unknown.append("标签") }
                 }
                 let locationKind: String? = row["location_kind"]
@@ -185,7 +231,7 @@ struct LibraryDiscovery: Sendable {
                 let lat: Double? = row["latitude"]
                 let lon: Double? = row["longitude"]
                 func confirmed(_ name: String) -> Bool {
-                    names.contains(Self.normalize(name)) || place.map(Self.normalize) == Self.normalize(name)
+                    names.contains(.personal(Self.normalize(name))) || place.map(Self.normalize) == Self.normalize(name)
                 }
                 var confirmedPlace = place
                 if let name = filters.country {
@@ -200,7 +246,7 @@ struct LibraryDiscovery: Sendable {
                 if let name = filters.place, confirmed(name) {
                     confirmedPlace = place ?? name
                 } else if gps, let lat, let lon, (filters.place != nil || unknown.isEmpty),
-                          let city = map.nearest(latitude: lat, longitude: lon, rejected: denied) {
+                          let city = map.nearest(latitude: lat, longitude: lon, rejected: Set(denied.compactMap(\.personalName))) {
                     if let name = filters.place {
                         if city.aliases.contains(DiscoveryGeography.City.key(name)) {
                             nearbyCity = city.name
@@ -229,7 +275,8 @@ struct LibraryDiscovery: Sendable {
                 let facts = DiscoveryMatch.Facts(
                     origin: origin,
                     capturedAt: iso.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)),
-                    place: confirmedPlace, nearbyCity: nearbyCity, tags: tags, pending: guesses, kind: kind, format: format,
+                    place: confirmedPlace, nearbyCity: nearbyCity, tags: tags.compactMap(\.personalName),
+                    scenes: tags.compactMap(\.sceneCode).sorted(), pending: guesses, kind: kind, format: format,
                     seconds: seconds, width: row["width"], height: row["height"],
                     availability: origin == .applePhotos && catalogState == "available" ? "localCheckRequired" : catalogState)
                 result.matches.append(DiscoveryMatch(id: id, revision: row["content_revision"], fileName: file, facts: facts))

@@ -36,7 +36,7 @@ enum StandardOntologyCatalog {
     static let tinyCLIPScenes = StandardOntologyPackageInput(
         standardPackID: "imageall-tinyclip-scenes",
         standardPackRevision: "commons-v1",
-        ontologyID: "imageall-standard-scenes",
+        ontologyID: StandardSceneVocabulary.current,
         ontologyRevision: "ontology-v1",
         localeRevision: "zh-Hans-v1",
         manifestSHA256: "cb22649f01ae8477a1e6e0ddf9dce1898f21181d45328058661385aab9a35290",
@@ -67,7 +67,7 @@ enum StandardOntologyCatalog {
     static let bundledSceneFixture = StandardOntologyPackageInput(
         standardPackID: "imageall-public-fixture",
         standardPackRevision: "pack-v1",
-        ontologyID: "imageall-public-fixture",
+        ontologyID: StandardSceneVocabulary.legacy,
         ontologyRevision: "ontology-v1",
         localeRevision: "zh-Hans-v1",
         manifestSHA256: "dc7b0a9a8391978a56b7e55f97c1abc73fe9e9834f1c2dd16152fc13883bd873",
@@ -78,11 +78,9 @@ enum StandardOntologyCatalog {
         mappingRevision: "mapping-v1",
         policyRevision: "policy-v1",
         weightsSHA256: "4129427105a9392e02b5306b657a029f7d0034f05a10d1363254e5f3d579fce9",
-        concepts: [
-            StandardOntologyConceptInput(conceptID: "scene.environment", canonicalName: "环境"),
-            StandardOntologyConceptInput(conceptID: "scene.outdoor", canonicalName: "户外"),
-            StandardOntologyConceptInput(conceptID: "scene.water", canonicalName: "水域"),
-        ],
+        concepts: StandardSceneVocabulary.concepts.map {
+            StandardOntologyConceptInput(conceptID: $0.id, canonicalName: $0.name)
+        },
         edges: [
             StandardOntologyEdgeInput(
                 parentConceptID: "scene.environment",

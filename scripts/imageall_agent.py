@@ -54,7 +54,9 @@ def main():
         command.add_argument("--to", dest="endDate", help="结束拍摄日 YYYY-MM-DD，包含当天")
         command.add_argument("--year", type=int)
         command.add_argument("--month", type=int)
-    for key in ("tag", "place", "country", "format", "kind", "minSeconds", "maxSeconds", "scene"):
+    query.add_argument("--tag", help="个人标签名，和 --scene 同时指定时须两项都匹配")
+    query.add_argument("--scene", help="标准场景代码，如 scene.water、scene.outdoor，或 tags 中的 scene 值")
+    for key in ("place", "country", "format", "kind", "minSeconds", "maxSeconds"):
         query.add_argument("--" + key, type=float if key.endswith("Seconds") else str)
     sub.add_parser("selection")
     for name in ("preview", "delivery"):
