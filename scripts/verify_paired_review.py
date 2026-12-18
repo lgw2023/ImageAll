@@ -14,7 +14,7 @@ def sim(*args):
     return subprocess.check_output(["xcrun", "simctl", *args], text=True).strip()
 
 
-def exercise(products, mobile, simulator, run, scratch):
+def exercise(products, mobile, simulator, run, scratch, secure):
     bundle = "com.gwlee.ImageAllMobile"
     sim("bootstatus", simulator, "-b")
     sim("install", simulator, mobile)
@@ -24,7 +24,7 @@ def exercise(products, mobile, simulator, run, scratch):
     phone = Path(sim("get_app_container", simulator, bundle, "data")) / "Documents" / run
     phone.mkdir(mode=0o700)
     app = products / "ImageAll.app/Contents"
-    env = dict(os.environ, IMAGEALL_REVIEW_RUN=run, IMAGEALL_TEST_HOST_ISOLATION="1",
+    env = dict(os.environ, IMAGEALL_REVIEW_RUN=run, IMAGEALL_REVIEW_QR="1" if secure else "0", IMAGEALL_TEST_HOST_ISOLATION="1",
                HOME=str(scratch), CFFIXED_USER_HOME=str(scratch), TMPDIR=str(scratch) + "/",
                DYLD_INSERT_LIBRARIES=str(app / "MacOS/ImageAll.debug.dylib"),
                DYLD_FRAMEWORK_PATH=f"{products}:{app}/Frameworks", DYLD_LIBRARY_PATH=str(products))
@@ -79,17 +79,24 @@ def exercise(products, mobile, simulator, run, scratch):
         sim("io", simulator, "screenshot", scratch / (phase + ".png"))
 
     try:
-        mac = wait_for("offer.json", roots)
-        shutil.copyfile(mac / "offer.json", phone / "offer.json")
+        offer = "camera.png" if secure else "offer.json"
+        mac = wait_for(offer, roots)
+        shutil.copyfile(mac / offer, phone / offer)
+        (mac / offer).unlink()
         sim("addmedia", simulator, mac / (run + ".jpg"))
         launch("pair")
+        if secure:
+            wait_for("wrong-pin-rejected", [phone])
         wait_for("home", [phone])
         capture("home")
         tap("Mac 图库")
-        scroll_to("手动配对 JSON")
-        tap("手动配对 JSON")
-        scroll_to("使用配对 JSON")
-        tap("使用配对 JSON")
+        if secure:
+            tap("扫描 Mac 配对二维码")
+        else:
+            scroll_to("手动配对 JSON")
+            tap("手动配对 JSON")
+            scroll_to("使用配对 JSON")
+            tap("使用配对 JSON")
         wait_for("paired", [phone])
         capture("library")
         tap("审核")
@@ -161,6 +168,8 @@ def main():
     parser.add_argument("mac_debug", type=Path, help="Mac Build/Products/Debug from build-for-testing")
     parser.add_argument("simulator_app", type=Path, help="Debug-iphonesimulator/ImageAllMobile.app")
     parser.add_argument("--runtime", default="com.apple.CoreSimulator.SimRuntime.iOS-26-5")
+    parser.add_argument("--manual-json", action="store_true",
+                        help="Exercise the Debug cleartext loopback fallback instead of the TLS pairing card")
     args = parser.parse_args()
     products = args.mac_debug.resolve()
     mobile = args.simulator_app.resolve()
@@ -175,7 +184,7 @@ def main():
     print("Evidence", scratch, flush=True)
     sim_id = sim("create", "ImageAll-Review-" + run, "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", args.runtime)
     try:
-        exercise(products, mobile, sim_id, run, scratch)
+        exercise(products, mobile, sim_id, run, scratch, not args.manual_json)
     finally:
         subprocess.run(["xcrun", "simctl", "shutdown", sim_id], stderr=subprocess.DEVNULL)
         sim("delete", sim_id)

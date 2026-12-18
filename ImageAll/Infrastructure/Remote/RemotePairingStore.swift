@@ -78,6 +78,7 @@ actor RemotePairingStore {
     private var hostContext: HostContext
     private var devices: [UUID: PairedDeviceRecord] = [:]
     private var activeOffer: RemotePairingOffer?
+    private var lastCompletion: (tokenHash: String, deviceID: UUID)?
     private var sourceRecovery: (deviceID: UUID, offer: RemotePairingOffer)?
     private var accessTokens: [String: AccessTokenRecord] = [:]
 
@@ -140,7 +141,14 @@ actor RemotePairingStore {
         return offer
     }
 
-    func cancelOffer() {
+    func pairedDeviceID(forOfferToken token: String) -> UUID? {
+        guard let lastCompletion, lastCompletion.tokenHash == Self.sha256Hex(token),
+              devices[lastCompletion.deviceID] != nil else { return nil }
+        return lastCompletion.deviceID
+    }
+
+    func cancelOffer(ifMatching token: String? = nil) {
+        if let token, token != activeOffer?.pairingToken { return }
         activeOffer = nil
     }
 
@@ -178,6 +186,7 @@ actor RemotePairingStore {
             sourceRecovery = nil
             accessTokens = accessTokens.filter { $0.value.deviceID != deviceID }
         } else {
+            lastCompletion = (Self.sha256Hex(request.pairingToken), deviceID)
             activeOffer = nil
         }
         let (accessToken, accessExpiresAt) = issueAccessToken(deviceID: deviceID, now: now)

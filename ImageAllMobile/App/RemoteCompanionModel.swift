@@ -253,6 +253,9 @@ final class RemoteCompanionModel: ObservableObject {
     @Published var isBusy = false
     @Published var statusMessage: String?
     @Published var discoveredHosts: [RemoteDiscoveredHost] = []
+    #if DEBUG && targetEnvironment(simulator)
+    var simulatedCameraPayload: String?
+    #endif
     @Published var isBrowsing = false
     @Published var capabilities: RemoteCapabilities?
     @Published var sources: [RemoteSourceSummary] = []

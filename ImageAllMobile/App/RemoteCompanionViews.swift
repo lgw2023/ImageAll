@@ -27,10 +27,7 @@ struct RemoteCompanionRootView: View {
             NavigationStack {
                 ZStack(alignment: .bottom) {
                     PairingQRCodeScannerView(
-                        onPayload: { payload in
-                            isScannerPresented = false
-                            Task { await model.pairUsingScannedPayload(payload) }
-                        },
+                        onPayload: acceptScan,
                         onError: { message in
                             scannerMessage = message
                         }
@@ -226,18 +223,37 @@ struct RemoteCompanionRootView: View {
         }
     }
 
+    private func acceptScan(_ payload: String) {
+        isScannerPresented = false
+        Task { await model.pairUsingScannedPayload(payload) }
+    }
+
+    private var canScan: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if model.simulatedCameraPayload != nil { return true }
+        #endif
+        return DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+    }
+
     @ViewBuilder
     private var networkPairingSections: some View {
         Section("安全配对") {
             Button {
                 scannerMessage = nil
+                #if DEBUG && targetEnvironment(simulator)
+                if let payload = model.simulatedCameraPayload {
+                    model.simulatedCameraPayload = nil
+                    acceptScan(payload)
+                    return
+                }
+                #endif
                 isScannerPresented = true
             } label: {
                 Label("扫描 Mac 配对二维码", systemImage: "qrcode.viewfinder")
             }
-            .disabled(!DataScannerViewController.isSupported || !DataScannerViewController.isAvailable)
+            .disabled(!canScan)
 
-            if !DataScannerViewController.isSupported || !DataScannerViewController.isAvailable {
+            if !canScan {
                 Text("当前设备不能使用相机扫码，可粘贴配对 JSON。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -4597,6 +4613,35 @@ struct PairedReviewProbeView: View {
         .task { await run() }
     }
 
+    private func readCode(_ url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        try FileManager.default.removeItem(at: url)
+        // Core Image can decode this still on a simulator without a Vision inference device.
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        guard let image = CIImage(data: data),
+              let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: context,
+                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]),
+              let codes = detector.features(in: image) as? [CIQRCodeFeature], codes.count == 1,
+              let payload = codes.first?.messageString else {
+            throw LocalLibraryError.database("未在 Mac 配对窗口识别到唯一的二维码")
+        }
+        return payload
+    }
+
+    private func verifyPinRejection(_ offer: RemotePairingOffer) async throws {
+        let wrongPin = String(repeating: "0", count: 64)
+        let session = RemotePinnedURLSessionFactory.makeSession(certificateFingerprintSHA256: wrongPin, timeout: 3)
+        defer { session.invalidateAndCancel() }
+        guard let url = URL(string: "https://127.0.0.1:\(offer.listenPort)/") else { throw CancellationError() }
+        do {
+            _ = try await session.data(from: url)
+            throw LocalLibraryError.database("错误指纹获得了 HTTP 响应")
+        } catch let error as URLError where [.cancelled, .userCancelledAuthentication, .serverCertificateUntrusted,
+                                              .secureConnectionFailed].contains(error.code) {
+            return
+        }
+    }
+
     @MainActor
     private func run() async {
         let args = ProcessInfo.processInfo.arguments
@@ -4624,13 +4669,25 @@ struct PairedReviewProbeView: View {
         do {
             if phase == "pair" {
                 step = "配对"
-                let payload = try String(contentsOf: root.appendingPathComponent("offer.json"), encoding: .utf8)
+                let frame = root.appendingPathComponent("camera.png")
+                let secure = FileManager.default.fileExists(atPath: frame.path)
+                step = secure ? "识别配对二维码" : "读取一次性 JSON"
+                let payload = try secure ? readCode(frame) : String(
+                    contentsOf: root.appendingPathComponent("offer.json"), encoding: .utf8)
                 let offer = try RemotePairingPayloadDecoder.decode(payload)
-                guard offer.hostID == id, offer.publicBaseURL == nil, !offer.usesTLS,
+                guard offer.hostID == id, offer.publicBaseURL == nil, offer.usesTLS == secure,
                       (19000...29000).contains(offer.listenPort) else { throw CancellationError() }
                 model.discoveredHosts = [.init(name: offer.hostDisplayName, domain: "local.", host: "127.0.0.1",
                     port: offer.listenPort, protocolVersion: offer.protocolVersion, hostID: id)]
-                model.pairingOfferJSON = payload
+                if secure {
+                    step = "验证 TLS 指纹"
+                    try await verifyPinRejection(offer)
+                    try signal("wrong-pin-rejected")
+                    model.simulatedCameraPayload = payload
+                } else {
+                    model.pairingOfferJSON = payload
+                }
+                defaults.set(offer.certificateFingerprintSHA256, forKey: "expectedPin")
                 session = (model, local)
                 try signal("home")
                 try await waitFor("加载建议") {
@@ -4638,7 +4695,8 @@ struct PairedReviewProbeView: View {
                         $0.displayName == "海边" && $0.canReview && $0.pendingSuggestionCount == 1
                     } == true
                 }
-                guard local.authorization == .notDetermined,
+                guard local.authorization == .notDetermined, model.capabilities?.usesTLS == secure,
+                      model.savedPairingFingerprint == offer.certificateFingerprintSHA256,
                       let tag = model.tags.first(where: { $0.displayName == "海边" }),
                       model.hasStoredPairing, model.capabilities?.hostID == id else { throw CancellationError() }
                 try signal("paired")
@@ -4673,6 +4731,8 @@ struct PairedReviewProbeView: View {
                     model.canSendCommands && model.offlineReviews.isEmpty && !model.sendingOfflineReviews
                 }
                 guard model.capabilities?.hostID == id,
+                      let pin = defaults.string(forKey: "expectedPin"),
+                      model.capabilities?.usesTLS == !pin.isEmpty, model.savedPairingFingerprint == pin,
                       let asset = model.assets.first(where: { $0.id.uuidString == defaults.string(forKey: "reviewCandidate") })
                 else { throw CancellationError() }
                 step = "读取手机确认结果"

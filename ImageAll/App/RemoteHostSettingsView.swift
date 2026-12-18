@@ -31,7 +31,12 @@ final class RemoteHostSettingsModel: ObservableObject {
     @Published private(set) var revokingDeviceID: UUID?
     @Published private(set) var deviceRevocationFeedback: DeviceRevocationFeedback?
 
+    private let pairingStore: () async -> RemotePairingStore?
+    @Published private(set) var pairingMessage: String?
+    @Published private(set) var pairingBusy = false
+
     init() {
+        pairingStore = { await RemoteHostProcessHolder.runningPairingStore() }
         isEnabled = RemoteHostProcessHolder.isEnabled()
         publicBaseURL = UserDefaults.standard.string(
             forKey: RemoteHostProcessHolder.publicBaseURLKey
@@ -41,7 +46,17 @@ final class RemoteHostSettingsModel: ObservableObject {
 #endif
     }
 
+    #if DEBUG
+    init(isolatedPairingStore store: RemotePairingStore) {
+        pairingStore = { store }
+        isEnabled = true
+        isRunning = true
+        publicBaseURL = ""
+    }
+    #endif
+
     func refresh() async {
+        pairingMessage = nil
         isEnabled = RemoteHostProcessHolder.isEnabled()
         isRunning = await RemoteHostProcessHolder.isRunning()
         if let identity = await RemoteHostProcessHolder.identitySummary() {
@@ -131,20 +146,51 @@ final class RemoteHostSettingsModel: ObservableObject {
     }
 
     func startPairing() async {
-        offer = await RemoteHostProcessHolder.startPairingSession()
-        if offer == nil {
-            statusMessage = "Host 尚未就绪，请确认“启用移动 Host”已打开后重试。"
-        } else {
-            statusMessage = "配对会话已开始（约 5 分钟有效）"
+        guard !pairingBusy, offer == nil else { return }
+        pairingBusy = true
+        defer { pairingBusy = false }
+        guard let store = await pairingStore() else {
+            pairingMessage = "连接服务尚未就绪，请确认已打开“允许连接”。"
+            return
         }
-        await refresh()
+        devices = await store.listDevices()
+        pairingMessage = nil
+        offer = await store.issueOffer()
     }
 
     func cancelPairing() async {
-        await RemoteHostProcessHolder.cancelPairingSession()
-        offer = nil
-        statusMessage = "已取消配对会话"
-        await refresh()
+        guard !pairingBusy, let previous = offer else { return }
+        pairingBusy = true
+        defer { pairingBusy = false }
+        let store = await pairingStore()
+        await store?.cancelOffer(ifMatching: previous.pairingToken)
+        await updatePairing(previous)
+    }
+
+    func watchPairing() async {
+        guard let previous = offer else { return }
+        while !Task.isCancelled && offer?.pairingToken == previous.pairingToken {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            await updatePairing(previous)
+        }
+    }
+
+    private func updatePairing(_ previous: RemotePairingOffer) async {
+        let store = await pairingStore()
+        let current = await store?.currentOffer()
+        guard current?.pairingToken != previous.pairingToken else { return }
+        let pairedID = await store?.pairedDeviceID(forOfferToken: previous.pairingToken)
+        let refreshed = await store?.listDevices() ?? []
+        guard !Task.isCancelled, offer?.pairingToken == previous.pairingToken else { return }
+        if current != nil {
+            pairingMessage = nil
+        } else if let device = refreshed.first(where: { $0.deviceID == pairedID }) {
+            pairingMessage = "配对成功 · \(device.deviceName)"
+        } else {
+            pairingMessage = "配对码已失效，可重新开始配对。"
+        }
+        if store != nil { devices = refreshed }
+        offer = current
     }
 
     func revoke(_ deviceID: UUID) async {
@@ -789,7 +835,7 @@ struct RemoteHostSettingsView: View {
                 settingsCard {
                     DisclosureGroup("iPhone 分享目录与预览") { phoneSharesCard }
                 }
-                pairingCard
+                settingsCard { RemotePairingCard(model: model) }
                 pairedDevicesCard
                 publicEndpointCard
                 accessAccountsCard
@@ -981,73 +1027,6 @@ struct RemoteHostSettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var pairingCard: some View {
-        settingsCard {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .top, spacing: 12) {
-                    sectionHeading(
-                        "连接新设备",
-                        subtitle: model.offer == nil
-                            ? "生成约 5 分钟有效的一次性二维码"
-                            : "二维码已就绪，使用 ImageAll 移动端扫描",
-                        systemImage: "qrcode.viewfinder"
-                    )
-
-                    Spacer()
-
-                    if model.offer == nil {
-                        Button {
-                            Task { await model.startPairing() }
-                        } label: {
-                            Label("开始配对", systemImage: "plus")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!model.isRunning)
-                        .persistentHelp("生成一次性配对信息，供移动端安全连接这台 Mac。")
-                    } else {
-                        Button("取消配对", role: .destructive) {
-                            Task { await model.cancelPairing() }
-                        }
-                        .buttonStyle(.bordered)
-                        .persistentHelp("作废当前尚未完成的配对信息。")
-                    }
-                }
-
-                if let offer = model.offer {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 22) {
-                            pairingQRCode(offer)
-                            pairingDetails(offer)
-                        }
-
-                        VStack(alignment: .leading, spacing: 18) {
-                            pairingQRCode(offer)
-                            pairingDetails(offer)
-                        }
-                    }
-                } else {
-                    HStack(spacing: 12) {
-                        Image(systemName: model.isRunning ? "iphone.gen3" : "power")
-                            .font(.title2)
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 34)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.isRunning ? "尚未开始配对" : "移动 Host 当前未运行")
-                                .font(.callout.weight(.medium))
-                            Text(model.isRunning ? "点击“开始配对”后，二维码会显示在这里。" : "请先在页面顶部启用移动 Host。")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .background(.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-                }
             }
         }
     }
@@ -1285,6 +1264,129 @@ struct RemoteHostSettingsView: View {
             }
     }
 
+    private func settingsCard<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(.separator.opacity(0.75), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.035), radius: 10, y: 3)
+    }
+
+    private func technicalDetail(_ label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private func sectionHeading(
+    _ title: String,
+    subtitle: String,
+    systemImage: String
+) -> some View {
+    HStack(alignment: .top, spacing: 10) {
+        Image(systemName: systemImage)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(Color.accentColor)
+            .frame(width: 22, height: 22)
+
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.headline)
+            Text(subtitle)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct RemotePairingCard: View {
+    @ObservedObject var model: RemoteHostSettingsModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                sectionHeading(
+                    "连接新设备",
+                    subtitle: model.offer == nil
+                        ? "生成约 5 分钟有效的一次性二维码"
+                        : "二维码已就绪，使用 ImageAll 移动端扫描",
+                    systemImage: "qrcode.viewfinder"
+                )
+
+                Spacer()
+
+                if model.offer == nil {
+                    Button {
+                        Task { await model.startPairing() }
+                    } label: {
+                        Label("开始配对", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.isRunning || model.pairingBusy)
+                    .persistentHelp("生成一次性配对信息，供移动端安全连接这台 Mac。")
+                } else {
+                    Button("取消配对", role: .destructive) {
+                        Task { await model.cancelPairing() }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.pairingBusy)
+                    .persistentHelp("作废当前尚未完成的配对信息。")
+                }
+            }
+
+            if let message = model.pairingMessage {
+                Text(message).font(.callout).accessibilityIdentifier("pairing-result")
+            }
+            if let offer = model.offer {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 22) {
+                        pairingQRCode(offer)
+                        pairingDetails(offer)
+                    }
+
+                    VStack(alignment: .leading, spacing: 18) {
+                        pairingQRCode(offer)
+                        pairingDetails(offer)
+                    }
+                }
+            } else if model.pairingMessage == nil {
+                HStack(spacing: 12) {
+                    Image(systemName: model.isRunning ? "iphone.gen3" : "power")
+                        .font(.title2)
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 34)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.isRunning ? "尚未开始配对" : "移动 Host 当前未运行")
+                            .font(.callout.weight(.medium))
+                        Text(model.isRunning ? "在 iPhone 打开“Mac 图库”，选择“改用网络连接”，再扫描配对二维码。" : "请先在页面顶部打开“允许连接”。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+                .background(.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .task(id: model.offer?.pairingToken) { await model.watchPairing() }
+    }
+
     private func pairingQRCode(_ offer: RemotePairingOffer) -> some View {
         Group {
             if let image = qrImage(for: offer) {
@@ -1340,55 +1442,6 @@ struct RemoteHostSettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func settingsCard<Content: View>(
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        content()
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(.separator.opacity(0.75), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.035), radius: 10, y: 3)
-    }
-
-    private func sectionHeading(
-        _ title: String,
-        subtitle: String,
-        systemImage: String
-    ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: systemImage)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 22, height: 22)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.headline)
-                Text(subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private func technicalDetail(_ label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(.caption, design: .monospaced))
-                .lineLimit(2)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-        }
     }
 
     private func pairingValue(_ label: String, value: String) -> some View {

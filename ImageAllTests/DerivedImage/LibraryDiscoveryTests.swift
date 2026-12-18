@@ -436,6 +436,12 @@ struct SyntheticWindowControls {
     }
     func capture(_ name: String, _ parent: NSWindow) throws {
         guard ProcessInfo.processInfo.environment["IMAGEALL_TEST_CAPTURE"] == "1" else { return }
+        let png = try renderedPNG(parent)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID()).png")
+        try png.write(to: url, options: .withoutOverwriting)
+        print(name, url.path)
+    }
+    func renderedPNG(_ parent: NSWindow) throws -> Data {
         let host = try XCTUnwrap(parent.contentView)
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
@@ -446,10 +452,9 @@ struct SyntheticWindowControls {
             context.scaleBy(x: 1, y: -1)
             layer.render(in: context)
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID()).png")
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url, options: .withoutOverwriting)
-        print(name, url.path)
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     }
+
     func press(_ label: String, in parent: NSWindow) async throws {
         var elements = nodes(parent)
         for _ in 0..<10 where !elements.contains(where: { $0.accessibilityLabel?() == label || $0.accessibilityTitle?() == label }) {

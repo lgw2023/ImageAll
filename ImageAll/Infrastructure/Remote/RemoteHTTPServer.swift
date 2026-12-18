@@ -381,7 +381,9 @@ actor RemoteHTTPServer {
     #if DEBUG
     func startIsolatedForTests() throws {
         guard listener == nil else { return }
-        let test = try NWListener(using: Self.makeLoopbackWebListenerParameters(port: port))
+        let parameters = Self.makeListenerParameters(secIdentity: secIdentity)
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!)
+        let test = try NWListener(using: parameters)
         configure(test)
         test.start(queue: .global(qos: .utility))
         listener = test

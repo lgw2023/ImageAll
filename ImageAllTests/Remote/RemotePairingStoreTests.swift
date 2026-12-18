@@ -104,6 +104,28 @@ final class RemotePairingStoreTests: XCTestCase {
         XCTAssertTrue(accounts.isEmpty)
     }
 
+    @MainActor
+    func testStalePairingCardCannotCancelTheReplacementCode() async throws {
+        let store = RemotePairingStore(hostContext: makeContext(), storageURL: tempStorageURL())
+        let model = RemoteHostSettingsModel(isolatedPairingStore: store)
+        await model.startPairing()
+        let old = try XCTUnwrap(model.offer)
+        let replacement = await store.issueOffer()
+        await model.cancelPairing()
+        let current = await store.currentOffer()
+        XCTAssertTrue(current?.pairingToken == replacement.pairingToken)
+        XCTAssertTrue(model.offer?.pairingToken == replacement.pairingToken)
+        XCTAssertNil(model.pairingMessage)
+
+        _ = try await store.completePairing(.init(pairingToken: replacement.pairingToken,
+                                                 deviceName: "Synthetic phone", devicePublicKeySPKI_SHA256: "fixture"))
+        let staleDevice = await store.pairedDeviceID(forOfferToken: old.pairingToken)
+        XCTAssertNil(staleDevice)
+        await model.cancelPairing()
+        XCTAssertNil(model.offer)
+        XCTAssertTrue(model.pairingMessage?.contains("Synthetic phone") == true)
+    }
+
     func testCompletePairingConsumesOfferAndIssuesTokens() async throws {
         let store = RemotePairingStore(hostContext: makeContext(), storageURL: tempStorageURL())
         let offer = await store.issueOffer()

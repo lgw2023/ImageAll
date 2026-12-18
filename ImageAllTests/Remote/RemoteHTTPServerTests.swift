@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Security
 @preconcurrency import AVFoundation
 import ImageAllRemoteClient
 import Darwin
@@ -1982,6 +1983,55 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertNil(window.attachedSheet)
     }
 
+    private func transientIdentity(hostID: UUID) throws -> RemoteHostIdentity {
+        let attributes = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                          kSecAttrKeySizeInBits as String: 256] as [String: Any]
+        let key = try XCTUnwrap(SecKeyCreateRandomKey(attributes as CFDictionary, nil))
+        let der = try MinimalX509SelfSignedCertificate.build(subjectCommonName: "ImageAll Host " + hostID.uuidString,
+            publicKey: XCTUnwrap(SecKeyCopyPublicKey(key)), privateKey: key,
+            notBefore: Date().addingTimeInterval(-60), notAfter: Date().addingTimeInterval(3600))
+        let cert = try XCTUnwrap(SecCertificateCreateWithData(nil, der as CFData))
+        let pin = try XCTUnwrap(RemotePinnedURLSessionFactory.sha256Fingerprint(of: cert))
+        return RemoteHostIdentity(hostID: hostID, secIdentity: try XCTUnwrap(SecIdentityCreate(nil, cert, key)),
+                                  certificateFingerprintSHA256: pin, certificateDER: der)
+    }
+
+    @MainActor
+    private func pairThroughMacWindow(_ pairing: RemotePairingStore, root: URL,
+                                      waitUntilLoaded: () async throws -> Void) async throws {
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApplication.shared.accessibilityAttributeValue(enhanced)
+        NSApplication.shared.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApplication.shared.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        let model = RemoteHostSettingsModel(isolatedPairingStore: pairing)
+        let ui = SyntheticWindowControls()
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 680, height: 400),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll · 合成配对"
+        window.contentView = NSHostingView(rootView: RemotePairingCard(model: model).padding(20))
+        window.orderBack(nil)
+        defer { window.close() }
+        try await ui.settle(500)
+        try await ui.press("开始配对", in: window)
+        let offered = try XCTUnwrap(model.offer)
+        XCTAssertTrue(offered.usesTLS)
+        XCTAssertEqual(offered.certificateFingerprintSHA256.count, 64)
+        // The live pairing card is private to this run. Do not retain it as a screenshot.
+        let frame = root.appendingPathComponent("camera.png")
+        try ui.renderedPNG(window).write(to: frame, options: .atomic)
+        try await waitUntilLoaded()
+        for _ in 0..<30 where model.offer != nil { try await ui.settle(100) }
+        let consumed = await pairing.currentOffer() == nil
+        XCTAssertTrue(consumed)
+        XCTAssertEqual(model.devices.count, 1)
+        guard model.offer == nil, model.pairingMessage?.hasPrefix("配对成功") == true else {
+            return XCTFail("Pairing card did not retire the one-time code")
+        }
+        try await ui.settle()
+        try ui.capture("phone-paired", window)
+    }
+
     /// Driven only by the disposable simulator runner, with no Bonjour advertisement.
     @MainActor
     func testCompanionOfflineReviewAcrossProcesses() async throws {
@@ -1995,7 +2045,9 @@ final class RemoteHTTPServerTests: XCTestCase {
             try Data().write(to: root.appendingPathComponent(name), options: .withoutOverwriting)
         }
         func waitFor(_ name: String) async throws {
-            for _ in 0..<450 {
+            // The first step includes Simulator photo import, pairing and preview UI.
+            let attempts = name == "loaded" ? 900 : 450
+            for _ in 0..<attempts {
                 if FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path) { return }
                 if FileManager.default.fileExists(atPath: root.appendingPathComponent("abort").path) { break }
                 try await Task.sleep(for: .milliseconds(100))
@@ -2009,10 +2061,13 @@ final class RemoteHTTPServerTests: XCTestCase {
         let tags = GRDBTagCatalogRepository(database: env.database)
         let catalog = RemoteHTTPServerTestCatalog(pendingTags: tags, source: env.sourceID,
             thumbnailData: jpeg, originalAspectThumbnailData: jpeg, previewData: jpeg)
-        let pairing = makePairingStore(hostID: run, listenPort: Int(port))
+        let secure = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_QR"] == "1"
+        let identity = secure ? try transientIdentity(hostID: run) : nil
+        let pairing = makePairingStore(hostID: run, listenPort: Int(port), usesTLS: secure,
+                                       certificateFingerprintSHA256: identity?.certificateFingerprintSHA256 ?? "")
         let shares = try RemoteLocalLibrarySyncStore(hostID: run, storageURL: root.appendingPathComponent("shares.json"))
         let (server, _) = makeServer(port: port, catalog: catalog, review: review, pairingStore: pairing,
-                                     localLibrarySyncStore: shares, hostID: run)
+                                     localLibrarySyncStore: shares, hostID: run, identity: identity)
         let phoneFixture = try DerivedImageTestSupport.DerivedImageRenderingTestFixtures
             .requireEncodedData(uti: UTType.jpeg.identifier, width: 373, height: 259)
         try phoneFixture.write(to: root.appendingPathComponent(run.uuidString + ".jpg"), options: .atomic)
@@ -2036,9 +2091,13 @@ final class RemoteHTTPServerTests: XCTestCase {
         try await checkAgent(matches: 1, pending: 1)
         try await server.startIsolatedForTests()
         defer { Task { await server.stop() } }
-        let offer = await pairing.issueOffer()
-        try JSONEncoder().encode(offer).write(to: root.appendingPathComponent("offer.json"), options: .atomic)
-        try await waitFor("loaded")
+        if secure {
+            try await pairThroughMacWindow(pairing, root: root) { try await waitFor("loaded") }
+        } else {
+            let offer = await pairing.issueOffer()
+            try JSONEncoder().encode(offer).write(to: root.appendingPathComponent("offer.json"), options: .atomic)
+            try await waitFor("loaded")
+        }
         await server.stop()
         try await waitFor("queued")
         XCTAssertEqual(try current().pendingCount, 1)
@@ -3390,7 +3449,8 @@ final class RemoteHTTPServerTests: XCTestCase {
         webAssetStore: RemoteWebCompanionAssetStore = RemoteWebCompanionAssetStore(),
         mediaResources: any RemoteMediaResourceProviding = UnavailableRemoteMediaResourceProvider(),
         originalAssetOpener: (any LibraryOriginalAssetOpening)? = nil,
-        hostID: UUID? = nil
+        hostID: UUID? = nil,
+        identity: RemoteHostIdentity? = nil
     ) -> (RemoteHTTPServer, RemotePairingStore) {
         let store = pairingStore ?? makePairingStore(listenPort: Int(port))
         let facade = RemoteCatalogFacade(
@@ -3406,7 +3466,9 @@ final class RemoteHTTPServerTests: XCTestCase {
             idempotency: makeIdempotencyStore(),
             hostAppVersion: hostAppVersion,
             listenPort: Int(port),
-            hostID: hostID
+            hostID: hostID,
+            usesTLS: identity?.usesTLS ?? false,
+            certificateFingerprintSHA256: identity?.certificateFingerprintSHA256
         )
         let server = RemoteHTTPServer(
             facade: facade,
@@ -3423,6 +3485,7 @@ final class RemoteHTTPServerTests: XCTestCase {
             mediaResources: mediaResources,
             originalAssetOpener: originalAssetOpener,
             webAssetStore: webAssetStore,
+            secIdentity: identity?.secIdentity,
             port: port,
             advertisementName: hostID == nil ? RemoteHTTPServer.defaultAdvertisementName() : "ImageAll USB task acceptance",
             hostID: hostID

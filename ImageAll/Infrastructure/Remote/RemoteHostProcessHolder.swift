@@ -639,6 +639,10 @@ enum RemoteHostProcessHolder {
         await state.pairingStore?.cancelSourceRecovery(token: token)
     }
 
+    static func runningPairingStore() async -> RemotePairingStore? {
+        await state.pairingStore
+    }
+
     static func currentOffer() async -> RemotePairingOffer? {
         await state.pairingStore?.currentOffer()
     }
