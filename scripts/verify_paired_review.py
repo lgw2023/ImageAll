@@ -14,7 +14,7 @@ def sim(*args):
     return subprocess.check_output(["xcrun", "simctl", *args], text=True).strip()
 
 
-def exercise(products, mobile, simulator, run, scratch, secure):
+def exercise(products, mobile, simulator, run, scratch, secure, conflict):
     bundle = "com.gwlee.ImageAllMobile"
     sim("bootstatus", simulator, "-b")
     sim("install", simulator, mobile)
@@ -30,6 +30,7 @@ def exercise(products, mobile, simulator, run, scratch, secure):
     phone.mkdir(mode=0o700)
     app = products / "ImageAll.app/Contents"
     env = dict(os.environ, IMAGEALL_REVIEW_RUN=run, IMAGEALL_REVIEW_QR="1" if secure else "0", IMAGEALL_TEST_HOST_ISOLATION="1",
+               IMAGEALL_REVIEW_CONFLICT="1" if conflict else "0",
                HOME=str(scratch), CFFIXED_USER_HOME=str(scratch), TMPDIR=str(scratch) + "/",
                DYLD_INSERT_LIBRARIES=str(app / "MacOS/ImageAll.debug.dylib"),
                DYLD_FRAMEWORK_PATH=f"{products}:{app}/Frameworks", DYLD_LIBRARY_PATH=str(products))
@@ -148,9 +149,33 @@ def exercise(products, mobile, simulator, run, scratch, secure):
         sim("terminate", simulator, bundle)
         (mac / "queued").touch()
         wait_for("restart", [mac])
-        instance = launch("restart")
+        instance = launch("conflict" if conflict else "restart")
         wait_for("reopened", [phone])
         tap("Mac 图库")
+        if conflict:
+            wait_for("conflict", [phone])
+            tap("审核")
+            tap("offline-reviews", "--id")
+            wait_for_receipt("与 Mac 冲突，已停止重试")
+            wait_for_receipt("接受（未同步）")
+            tap("核对 Mac 记录")
+            wait_for_receipt("000-candidate.jpg")
+            wait_for_receipt("已拒绝")
+            capture("checked-conflict")
+            tap("移除本机记录")
+            wait_for_receipt("「000-candidate.jpg」的「海边」决定")
+            tap("取消")
+            wait_for_receipt("重新核对")
+            tap("移除本机记录")
+            tap("确认移除")
+            wait_for("discarded", [phone])
+            wait_for_receipt("Mac 上的标签未变")
+            capture("discarded")
+            (mac / "discarded").touch()
+            if host.wait(timeout=12) != 0:
+                raise RuntimeError("Mac conflict verification failed")
+            print("Paired conflict passed. Synthetic screenshots in", scratch)
+            return
         wait_for("restored", [phone])
         tap("预览 000-candidate.jpg")
         wait_for("applied", [phone])
@@ -257,6 +282,8 @@ def main():
     parser.add_argument("--runtime", default="com.apple.CoreSimulator.SimRuntime.iOS-26-5")
     parser.add_argument("--manual-json", action="store_true",
                         help="Exercise the Debug cleartext loopback fallback instead of the TLS pairing card")
+    parser.add_argument("--conflict", action="store_true",
+                        help="Reject the suggestion on Mac before reconnecting and verify conflict resolution")
     args = parser.parse_args()
     products = args.mac_debug.resolve()
     mobile = args.simulator_app.resolve()
@@ -273,7 +300,7 @@ def main():
     print("Evidence", scratch, flush=True)
     sim_id = sim("create", "ImageAll-Review-" + run, "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", args.runtime)
     try:
-        exercise(products, mobile, sim_id, run, scratch, not args.manual_json)
+        exercise(products, mobile, sim_id, run, scratch, not args.manual_json, args.conflict)
     finally:
         subprocess.run(["xcrun", "simctl", "shutdown", sim_id], stderr=subprocess.DEVNULL)
         sim("delete", sim_id)

@@ -2289,8 +2289,19 @@ final class RemoteHTTPServerTests: XCTestCase {
         await server.stop()
         try await waitFor("queued")
         XCTAssertEqual(try current().pendingCount, 1)
+        let conflict = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_CONFLICT"] == "1"
+        if conflict {
+            _ = try tags.batchReject(tagID: tag, assetIDs: [env.assetID], timestampMs: SystemJobClock().nowMs)
+        }
         try await server.startIsolatedForTests()
         try signal("restart")
+        if conflict {
+            try await waitFor("discarded")
+            let detail = try GRDBAssetCatalogQueryRepository(database: env.database).fetchInspectorDetail(assetID: env.assetID)
+            XCTAssertEqual(detail.tags.first { $0.tagID == tag }?.decision, .rejected)
+            try await checkAgent(matches: 1, pending: 0)
+            return
+        }
         try await waitFor("applied")
         let reject = "标记为不属于“海边”"
         for _ in 0..<30 {

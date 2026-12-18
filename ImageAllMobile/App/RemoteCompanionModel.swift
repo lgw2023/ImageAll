@@ -1836,9 +1836,28 @@ final class RemoteCompanionModel: ObservableObject {
     }
 
     func discardOfflineReview(_ id: UUID) {
-        guard let tokens = sessionTokens, !sendingOfflineReviews else { return }
-        do { try saveOfflineReviews(offlineReviews.filter { $0.id != id }, tokens: tokens) }
+        guard let tokens = sessionTokens, !sendingOfflineReviews,
+              offlineReviews.contains(where: { $0.id == id }) else { return }
+        do {
+            try saveOfflineReviews(offlineReviews.filter { $0.id != id }, tokens: tokens)
+            defaults.removeObject(forKey: "review.conflict." + id.uuidString)
+            statusMessage = "已移除此 iPhone 的待同步记录，Mac 上的标签未变。"
+        }
         catch { statusMessage = "未能移除本机待同步记录。" }
+    }
+
+    func offlineReviewDetail(_ edit: RemotePendingReview) async throws -> RemoteAssetDetail {
+        let generation = recoveryMachine.generation
+        func current() -> Bool {
+            canSendCommands && recoveryMachine.isCurrent(generation)
+                && sessionTokens?.hostID == edit.hostID && sessionTokens?.deviceID == edit.deviceID
+                && capabilities?.hostID == edit.hostID && offlineReviews.contains(edit)
+        }
+        guard current(), let client else { throw CancellationError() }
+        let detail = try await client.fetchAssetDetail(assetID: edit.assetID)
+        try Task.checkCancellation()
+        guard current(), detail.assetID == edit.assetID else { throw CancellationError() }
+        return detail
     }
 
     private func queueReview(_ action: RemoteReviewDecisionAction, assets: [UUID]) -> Bool {

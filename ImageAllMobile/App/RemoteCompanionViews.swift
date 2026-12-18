@@ -1818,9 +1818,83 @@ private struct RemoteLibraryFilterSheet: View {
     }
 }
 
+private struct OfflineReviewSection: View {
+    @ObservedObject var model: RemoteCompanionModel
+    let edit: RemotePendingReview
+    @State private var detail: RemoteAssetDetail?
+    @State private var request: UUID?
+    @State private var failed = false
+    @State private var confirming = false
+
+    private var tag: String {
+        detail?.tags.first { $0.tagID == edit.tagID }?.displayName
+            ?? model.tags.first { $0.id == edit.tagID }?.displayName ?? "标签已不可用"
+    }
+
+    private var macDecision: String {
+        switch detail?.tags.first(where: { $0.tagID == edit.tagID })?.decision {
+        case .accepted: "已接受"
+        case .rejected: "已拒绝"
+        case .unknown: "尚未决定"
+        case nil: "未找到该标签"
+        }
+    }
+
+    var body: some View {
+        Section {
+            if model.hasReviewConflict(edit.id) {
+                Label("与 Mac 冲突，已停止重试", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+            LabeledContent("此 iPhone 的决定", value: edit.action == .accept ? "接受（未同步）" : "拒绝（未同步）")
+            if let detail {
+                LabeledContent("文件", value: detail.fileName ?? "未命名")
+                LabeledContent("来源", value: detail.sourceName)
+                LabeledContent("Mac 核对结果", value: macDecision)
+                if detail.contentRevision != edit.revision {
+                    Text("Mac 上的素材已更新，和离线审核时的版本不同。").foregroundStyle(.orange)
+                }
+            }
+            if failed { Text("无法核对这项素材，请检查来源和连接后重试。").foregroundStyle(.secondary) }
+            if model.canSendCommands {
+                Button(detail == nil ? "核对 Mac 记录" : "重新核对") {
+                    failed = false
+                    request = UUID()
+                }.disabled(request != nil || model.sendingOfflineReviews)
+            } else {
+                Text("重新连接同一台 Mac 后可核对文件和标签。").foregroundStyle(.secondary)
+            }
+            Button("移除本机记录", role: .destructive) { confirming = true }
+                .disabled(model.sendingOfflineReviews)
+                .alert("移除这条待同步记录？", isPresented: $confirming) {
+                    Button("取消", role: .cancel) {}
+                    Button("确认移除", role: .destructive) { model.discardOfflineReview(edit.id) }
+                } message: {
+                    let name = detail?.fileName ?? String(edit.assetID.uuidString.prefix(6))
+                    Text("将从此 iPhone 移除「\(name)」的「\(tag)」决定。Mac 上的标签和文件不受影响。")
+                }
+        } header: {
+            Text("\(tag) · \(edit.assetID.uuidString.prefix(6))")
+        }
+        .task(id: request) {
+            guard let id = request else { return }
+            let result = try? await model.offlineReviewDetail(edit)
+            guard request == id else { return }
+            request = nil
+            detail = result
+            failed = result == nil
+        }
+        .onChange(of: model.canSendCommands) { _, connected in
+            if !connected { request = nil; detail = nil; failed = false }
+        }
+    }
+}
+
 private struct RemoteReviewQueueView: View {
     @ObservedObject var model: RemoteCompanionModel
     @State private var previewTarget: RemotePreviewTarget?
+
+    @State private var showsOfflineReviews = false
 
     private var filterID: String {
         "\(model.isReviewOverviewPresented):\(model.reviewTagID?.uuidString ?? "none"):\(model.reviewSourceID?.uuidString ?? "all"):\(model.reviewMediaKind.rawValue)"
@@ -1839,22 +1913,9 @@ private struct RemoteReviewQueueView: View {
                     .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
             }
             if !model.offlineReviews.isEmpty {
-                Menu("离线审核 · 待同步 \(model.offlineReviews.count) 项") {
-                    Button("重新同步") {
-                        Task {
-                            await model.syncOfflineReviews()
-                            await model.reloadReviewQueue(reset: true)
-                            await model.reloadReviewOverview()
-                        }
-                    }.disabled(!model.canSendCommands)
-                    ForEach(model.offlineReviews) { edit in
-                        let tag = model.tags.first { $0.id == edit.tagID }?.displayName ?? "已失效标签"
-                        let state = model.hasReviewConflict(edit.id) ? "冲突，已停止重试" : "待同步"
-                        Menu("\(state) · \(tag) · \(edit.action == .accept ? "接受" : "拒绝") · \(edit.assetID.uuidString.prefix(6))") {
-                            Button("放弃本机待同步决定", role: .destructive) { model.discardOfflineReview(edit.id) }
-                        }
-                    }
-                }.disabled(model.sendingOfflineReviews)
+                Button("离线审核 · 待同步 \(model.offlineReviews.count) 项") {
+                    showsOfflineReviews = true
+                }.accessibilityIdentifier("offline-reviews")
             }
             if model.capabilities?.capabilities.contains(.reviewQueue) != true {
                 Spacer()
@@ -1892,6 +1953,35 @@ private struct RemoteReviewQueueView: View {
                 await model.reloadReviewOverview()
             } else {
                 await model.reloadReviewQueue(reset: true)
+            }
+        }
+        .sheet(isPresented: $showsOfflineReviews) {
+            NavigationStack {
+                List {
+                    ForEach(model.offlineReviews) { edit in
+                        OfflineReviewSection(model: model, edit: edit)
+                    }
+                }
+                .navigationTitle("离线审核")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("完成") { showsOfflineReviews = false }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("重新同步") {
+                            Task {
+                                await model.syncOfflineReviews()
+                                await model.reloadReviewQueue(reset: true)
+                                await model.reloadReviewOverview()
+                            }
+                        }.disabled(!model.canSendCommands || model.sendingOfflineReviews ||
+                            model.offlineReviews.allSatisfy { model.hasReviewConflict($0.id) })
+                    }
+                }
+            }
+            .onChange(of: model.offlineReviews.isEmpty) { _, empty in
+                if empty { showsOfflineReviews = false }
             }
         }
         .sheet(item: $previewTarget) { target in
@@ -4724,11 +4814,28 @@ struct PairedReviewProbeView: View {
                         && model.reviewItems.isEmpty
                 }
                 try signal("queued")
-            } else if phase == "restart" {
+            } else if phase == "restart" || phase == "conflict" {
                 step = "重启并恢复配对"
                 guard model.host == "127.0.0.1", model.hasStoredPairing else { throw CancellationError() }
                 session = (model, local)
                 try signal("reopened")
+                if phase == "conflict" {
+                    try await waitFor("Mac 决定冲突") {
+                        model.canSendCommands && !model.sendingOfflineReviews && model.offlineReviews.count == 1
+                            && model.offlineReviews.contains(where: { model.hasReviewConflict($0.id) })
+                    }
+                    let edit = model.offlineReviews[0]
+                    guard edit.assetID.uuidString == defaults.string(forKey: "reviewCandidate"),
+                          edit.hostID == id, edit.action == .accept else { throw CancellationError() }
+                    try signal("conflict")
+                    try await waitFor("移除冲突记录") { model.offlineReviews.isEmpty }
+                    let store = RemoteReviewOutbox(directory: URL.applicationSupportDirectory
+                        .appendingPathComponent("ImageAll/RemoteReview", isDirectory: true))
+                    guard try store.load(host: id, device: edit.deviceID).isEmpty,
+                          !model.hasReviewConflict(edit.id) else { throw CancellationError() }
+                    try signal("discarded")
+                    return
+                }
                 try await waitFor("恢复后自动同步") {
                     model.canSendCommands && model.offlineReviews.isEmpty && !model.sendingOfflineReviews
                 }
