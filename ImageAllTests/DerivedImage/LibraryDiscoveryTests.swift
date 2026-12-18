@@ -111,6 +111,15 @@ extension LibraryDiscoveryTests {
         return text
     }
 
+    static func agentTags(grant: String, dates: [String]) async throws -> [LibraryDiscovery.TagUsage] {
+        let text = try await runAgent(grant: grant, args: ["tags"] + dates)
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(Set(result.keys), ["period", "tags"])
+        let rows = try XCTUnwrap(result["tags"] as? [[String: Any]])
+        for row in rows { XCTAssertEqual(Set(row.keys), ["name", "photo", "video"]) }
+        return try JSONDecoder().decode([LibraryDiscovery.TagUsage].self, from: JSONSerialization.data(withJSONObject: rows))
+    }
+
     @MainActor
     func testLocalAgentAndViewerShareCatalogAndRevoke() async throws {
         for video in [false, true] { try await exerciseDelivery(video: video) }
@@ -154,6 +163,31 @@ extension LibraryDiscoveryTests {
         for tag in [beach, thailand] {
             _ = try tags.batchAccept(tagID: tag.id, assetIDs: [env.assetID], timestampMs: 200)
         }
+        if !video {
+            let other = UUID()
+            let otherAsset = UUID()
+            try FolderReconcileTestSupport.seedActiveFolderSource(database: env.database, sourceID: other,
+                                                                  bookmark: Data([1, 2]), displayName: "其他来源")
+            try await env.database.pool.write { db in
+                try db.execute(sql: """
+                    INSERT INTO asset (id, source_id, locator_kind, relative_path, locator_state, media_type,
+                        media_kind, media_created_at_ms, content_revision, availability, record_created_at_ms, record_updated_at_ms)
+                    SELECT ?, ?, locator_kind, relative_path, locator_state, media_type, media_kind, media_created_at_ms,
+                        content_revision, availability, record_created_at_ms, record_updated_at_ms FROM asset WHERE id = ?
+                    """, arguments: [otherAsset.uuidString.lowercased(), other.uuidString.lowercased(), env.assetID.uuidString.lowercased()])
+            }
+            let privateTag = try tags.createTag(rawName: "未授权标签", timestampMs: 201)
+            _ = try tags.batchAccept(tagID: privateTag.id, assetIDs: [otherAsset], timestampMs: 202)
+            _ = try tags.batchAccept(tagID: beach.id, assetIDs: [otherAsset], timestampMs: 203)
+        }
+        let dates = ["--year", "2026"]
+        let accepted = try await Self.agentTags(grant: token, dates: dates)
+        XCTAssertEqual(accepted.map(\.name).sorted(), ["海边", "泰国"].sorted())
+        XCTAssertTrue(accepted.allSatisfy { $0.photo == (video ? 0 : 1) && $0.video == (video ? 1 : 0) })
+        let earlier = try await Self.agentTags(grant: token, dates: ["--year", "2025"])
+        XCTAssertTrue(earlier.isEmpty)
+        XCTAssertNil(session.filters)
+        XCTAssertThrowsError(try SemanticFilters.tagPeriod(["tag": "海边"]))
         let query = ["query", "--year", "2026", "--country", "泰国", "--tag", "海边", "--kind", video ? "video" : "photo"]
             + (video ? ["--format", "mp4", "--minSeconds", "1", "--maxSeconds", "2"] : [])
         let response = try await run(query)
@@ -165,6 +199,10 @@ extension LibraryDiscoveryTests {
         _ = try await run(["selection"], valid: false)
         session.selected = [env.assetID]
         session.allow(.preview)
+        let same = try await Self.agentTags(grant: token, dates: dates)
+        XCTAssertEqual(same, accepted)
+        XCTAssertEqual(session.selected, [env.assetID])
+        XCTAssertEqual(session.permission, .preview)
         _ = try await run(["delivery", env.root.path], valid: false)
         let preview = try await run(["preview", env.root.path])
         XCTAssertTrue(preview.contains(".jpg"))
@@ -176,6 +214,8 @@ extension LibraryDiscoveryTests {
         else { XCTAssertNotNil(NSImage(contentsOf: copy)) }
         try Self.checkDecodeIfConfigured(copy)
         _ = try tags.batchReject(tagID: beach.id, assetIDs: [env.assetID], timestampMs: 300)
+        let corrected = try await Self.agentTags(grant: token, dates: dates)
+        XCTAssertEqual(corrected.map(\.name), ["泰国"])
         _ = try await run(["delivery", env.root.path], valid: false)
         _ = try await run(query)
         XCTAssertTrue(session.result.matches.isEmpty)
@@ -188,6 +228,7 @@ extension LibraryDiscoveryTests {
         try await env.database.pool.write { db in try db.execute(sql: "UPDATE asset SET content_revision = 2") }
         _ = try await run(["delivery", env.root.path], valid: false)
         session.revoke()
+        _ = try await run(["tags"] + dates, valid: false)
         _ = try await run(query, valid: false)
         XCTAssertEqual(try Data(contentsOf: file), original)
     }
@@ -548,6 +589,8 @@ extension LibraryDiscoveryTests {
         try ui.capture("folder-delivery", sheet)
         try await ui.press("允许本机 Agent 查询所选来源", in: sheet)
         let token = try XCTUnwrap(session.grant)
+        let counts = try await Self.agentTags(grant: token, dates: ["--from", "2025-12-15", "--to", "2026-01-02"])
+        XCTAssertEqual(counts, [.init(name: "片头", photo: 1, video: 1)])
         let broad = try await Self.runAgent(grant: token, args: ["query", "--year", "2025", "--tag", "片头"])
         XCTAssertEqual(session.result.pendingCount, 0)
         XCTAssertTrue(broad.contains("京都（JP）"))
@@ -640,7 +683,13 @@ extension LibraryDiscoveryTests {
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             try await ui.settle(150)
         }
+        try await ui.press("已用标签", in: manualSheet)
+        let picker = try XCTUnwrap(manualSheet.attachedSheet)
+        try ui.capture("used-tags", picker)
+        try await ui.press("填入标签「片头」", in: picker)
+        XCTAssertNil(next.filters)
         try await ui.press("本机查找", in: manualSheet)
+        XCTAssertEqual(next.filters?.tag, "片头")
         try ui.capture("manual-days", manualSheet)
         XCTAssertEqual(next.result.matches.map(\.id), [id, movieID])
         XCTAssertNil(next.grant)

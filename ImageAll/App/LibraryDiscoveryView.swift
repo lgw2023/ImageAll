@@ -12,6 +12,12 @@ struct LibraryDiscoveryView: View {
     @State private var firstDay = Date()
     @State private var lastDay: Date?
     @State private var fields: [String: String] = [:]
+    @State private var tagScope: TagScope?
+
+    private struct TagScope: Identifiable {
+        let id: UUID
+        let period: SemanticFilters
+    }
 
     private var sources: [LibrarySourceSummary] { model.sources.filter { $0.state == .active } }
 
@@ -45,6 +51,12 @@ struct LibraryDiscoveryView: View {
                             field("country", "国家")
                             field("place", "地点")
                             field("tag", "标签")
+                            Button("已用标签") {
+                                guard let source = session.source else { return }
+                                do {
+                                    tagScope = TagScope(id: source, period: try .tagPeriod(manualFields(datesOnly: true)))
+                                } catch { session.message = error.localizedDescription }
+                            }.disabled(session.source == nil || session.busy)
                         }
                         HStack {
                             field("kind", "照片或视频")
@@ -59,8 +71,10 @@ struct LibraryDiscoveryView: View {
                 Button(manual ? "本机查找" : "发送并查找") {
                     Task {
                         do {
-                            if manual { try await session.search(manualFilters()) }
-                            else { try await session.search(question: question) }
+                            if manual {
+                                let data = try JSONSerialization.data(withJSONObject: manualFields())
+                                try await session.search(SemanticFilters.parse(data))
+                            } else { try await session.search(question: question) }
                         } catch { session.message = error.localizedDescription }
                     }
                 }.disabled(session.source == nil || session.busy)
@@ -141,6 +155,13 @@ struct LibraryDiscoveryView: View {
         .onChange(of: sources.map(\.id)) {
             if let id = session.source, !sources.contains(where: { $0.id == id }) { session.choose(nil) }
         }
+        .onChange(of: session.source) { tagScope = nil }
+        .sheet(item: $tagScope) { scope in
+            DiscoveryTagPicker(catalog: session.catalog, source: scope.id, period: scope.period) { name in
+                if session.source == scope.id { fields["tag"] = name }
+                tagScope = nil
+            }
+        }
         .sheet(item: viewerPresentation) { item in
             DiscoveryViewer(item: item, model: model, onReturn: closeViewer)
         }
@@ -160,7 +181,7 @@ struct LibraryDiscoveryView: View {
     }
 
     @ViewBuilder private var agentControls: some View {
-        Text("Agent 可查询所选来源的拍摄时间、标签、地名、估算的国家和附近城市及媒体信息。更换来源或关闭窗口会撤销访问，已取得的副本无法收回。")
+        Text("Agent 可查询所选来源的拍摄时间、标签及其计数、地名、估算的国家和附近城市及媒体信息。更换来源或关闭窗口会撤销访问，已取得的副本无法收回。")
             .font(.caption).foregroundStyle(.secondary)
         HStack {
             if let grant = session.grant {
@@ -207,7 +228,7 @@ struct LibraryDiscoveryView: View {
         TextField(title, text: Binding(get: { fields[key] ?? "" }, set: { fields[key] = $0 }))
     }
 
-    private func manualFilters() throws -> SemanticFilters {
+    private func manualFields(datesOnly: Bool = false) -> [String: Any] {
         var body: [String: Any] = [:]
         if useDays {
             let style = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
@@ -215,7 +236,8 @@ struct LibraryDiscoveryView: View {
             body["endDate"] = style.format(lastDay ?? firstDay)
         }
         for (key, raw) in fields {
-            if useDays && (key == "month" || key == "year") { continue }
+            let calendarField = key == "month" || key == "year"
+            if (calendarField && useDays) || (!calendarField && datesOnly) { continue }
             let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else { continue }
             switch key {
@@ -225,7 +247,59 @@ struct LibraryDiscoveryView: View {
             default: body[key] = value
             }
         }
-        return try SemanticFilters.parse(JSONSerialization.data(withJSONObject: body))
+        return body
+    }
+}
+
+private struct DiscoveryTagPicker: View {
+    let catalog: LibraryDiscovery
+    let source: UUID
+    let period: SemanticFilters
+    let select: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var rows: [LibraryDiscovery.TagUsage]?
+    @State private var failed = false
+    @State private var search = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("已用标签 · \(period.summary)").font(.headline)
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text("仅按所选来源和拍摄日期统计已接受的标签。选标签后可继续调整其他条件。")
+                .foregroundStyle(.secondary)
+            if let rows {
+                let filtered = rows.filter { search.isEmpty || $0.name.localizedStandardContains(search) }
+                TextField("搜索标签", text: $search)
+                List(filtered, id: \.name) { row in
+                    Button {
+                        select(row.name)
+                    } label: {
+                        HStack {
+                            Text(row.name).lineLimit(2)
+                            Spacer()
+                            Text("照片 \(row.photo) · 视频 \(row.video)").foregroundStyle(.secondary)
+                                .monospacedDigit().fixedSize()
+                        }.padding(.vertical, 4).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("填入标签「\(row.name)」")
+                        .accessibilityValue("照片 \(row.photo)，视频 \(row.video)")
+                }.overlay {
+                    if filtered.isEmpty {
+                        Text(rows.isEmpty ? "这段时间没有已接受的标签" : "没有匹配的标签").foregroundStyle(.secondary)
+                    }
+                }
+            } else if failed {
+                Text("无法读取已用标签。请核对来源后重试。")
+            } else { ProgressView("正在统计标签…") }
+            Spacer(minLength: 0)
+        }
+        .padding(20).frame(width: 490, height: 400)
+        .task {
+            do { rows = try await catalog.tagUsage(source: source, period: period) }
+            catch { failed = true }
+        }
     }
 }
 

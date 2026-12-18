@@ -2265,6 +2265,15 @@ final class RemoteHTTPServerTests: XCTestCase {
             ])
             XCTAssertEqual(session.result.matches.map(\.id), matches == 2 ? [env.assetID] : [])
             XCTAssertEqual(session.result.pendingCount, pending)
+            let used = try await LibraryDiscoveryTests.agentTags(grant: grant, dates: ["--date", "2026-02-02"])
+            let beach = used.first { $0.name == "海边" }
+            if matches == 2 && pending == 0 {
+                XCTAssertEqual(beach, .init(name: "海边", photo: 1, video: 0))
+            } else {
+                XCTAssertNil(beach)
+            }
+            XCTAssertTrue(used.contains(.init(name: "泰国", photo: 1, video: 0)))
+            print("February 2 accepted beach photos:", beach?.photo ?? 0)
             print("January 31 through February 3: \(session.result.matches.count) matches, \(session.result.pendingCount) pending")
         }
         try await checkAgent(matches: 2, pending: 1)

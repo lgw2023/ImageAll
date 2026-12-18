@@ -45,26 +45,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     query = sub.add_parser("query", help="按拍摄日期和指定条件求交，缺省年份为当地今年")
-    query.add_argument("--date", help="拍摄当日 YYYY-MM-DD（Mac 当地日期）")
-    query.add_argument("--from", dest="startDate", help="起始拍摄日 YYYY-MM-DD，包含当天")
-    query.add_argument("--to", dest="endDate", help="结束拍摄日 YYYY-MM-DD，包含当天")
-    for key in ("year", "month", "tag", "place", "country", "format", "kind", "minSeconds", "maxSeconds", "scene"):
-        query.add_argument("--" + key, type=int if key in ("year", "month") else float if key.endswith("Seconds") else str)
+    tags = sub.add_parser("tags", help="按拍摄日期统计已接受的标签，缺省年份为当地今年")
+    for command in (query, tags):
+        command.add_argument("--date", help="拍摄当日 YYYY-MM-DD（Mac 当地日期）")
+        command.add_argument("--from", dest="startDate", help="起始拍摄日 YYYY-MM-DD，包含当天")
+        command.add_argument("--to", dest="endDate", help="结束拍摄日 YYYY-MM-DD，包含当天")
+        command.add_argument("--year", type=int)
+        command.add_argument("--month", type=int)
+    for key in ("tag", "place", "country", "format", "kind", "minSeconds", "maxSeconds", "scene"):
+        query.add_argument("--" + key, type=float if key.endswith("Seconds") else str)
     sub.add_parser("selection")
     for name in ("preview", "delivery"):
         sub.add_parser(name).add_argument("directory", type=pathlib.Path, help="已有的输出目录")
     args = vars(parser.parse_args())
     action = args.pop("action")
-    if action == "query":
+    if action in ("query", "tags"):
+        command = tags if action == "tags" else query
         day = args.pop("date")
         if day is not None:
             if args["startDate"] is not None or args["endDate"] is not None:
-                query.error("--date 不能与 --from 或 --to 同用")
+                command.error("--date 不能与 --from 或 --to 同用")
             args["startDate"] = args["endDate"] = day
         if args["startDate"] is not None or args["endDate"] is not None:
             if not args["startDate"] or not args["endDate"] or args["year"] is not None or args["month"] is not None:
-                query.error("请同时指定 --from 和 --to，或单独使用 --date。不要再指定 --year 或 --month")
+                command.error("请同时指定 --from 和 --to，或单独使用 --date。不要再指定 --year 或 --month")
         result = request(action, filters={k: v for k, v in args.items() if v is not None})
+        if action == "tags":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         days = collections.defaultdict(collections.Counter)
         stops = collections.defaultdict(collections.Counter)
         for item in result["matches"]:

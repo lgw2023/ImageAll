@@ -253,6 +253,18 @@ final class DiscoverySession: ObservableObject, Identifiable {
         guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let grant, body["grant"] as? String == grant, let source,
               let action = body["action"] as? String else { throw denied }
+        if action == "tags" {
+            guard let fields = body["filters"] as? [String: Any] else { throw denied }
+            let period = try SemanticFilters.tagPeriod(fields)
+            let tags = try await catalog.tagUsage(source: source, period: period)
+            guard self.grant == grant, self.source == source else { throw denied }
+            struct Summary: Encodable {
+                let period: String
+                let tags: [LibraryDiscovery.TagUsage]
+            }
+            try await send(JSONEncoder().encode(Summary(period: period.summary, tags: tags)) + Data([10]))
+            return
+        }
         if action == "query" {
             guard let object = body["filters"] as? [String: Any] else { throw denied }
             let plan = try SemanticFilters.parse(JSONSerialization.data(withJSONObject: object))

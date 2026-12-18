@@ -222,6 +222,17 @@ struct SemanticFilters: Codable, Sendable, Equatable {
         return plan
     }
 
+    static func tagPeriod(_ fields: [String: Any]) throws -> Self {
+        guard Set(fields.keys).isSubset(of: ["year", "month", "startDate", "endDate"]) else {
+            throw CaptureDays.invalid
+        }
+        var dates = fields
+        if dates["year"] == nil && dates["startDate"] == nil && dates["endDate"] == nil {
+            dates["year"] = CaptureDays.calendar(.current).component(.year, from: Date())
+        }
+        return try parse(JSONSerialization.data(withJSONObject: dates))
+    }
+
     func captureInterval(now: Date, zone: TimeZone) throws -> DateInterval {
         if startDate != nil || endDate != nil {
             guard let startDate, let endDate, year == nil, month == nil else { throw CaptureDays.invalid }

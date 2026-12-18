@@ -37,6 +37,36 @@ struct LibraryDiscovery: Sendable {
     let database: CatalogDatabase
     var geography: @Sendable () -> DiscoveryGeography = { .bundled }
 
+    struct TagUsage: Codable, Equatable, Sendable {
+        let name: String
+        let photo, video: Int
+    }
+
+    // The global tag list includes unrelated sources and unused names.
+    func tagUsage(source: UUID, period: SemanticFilters) async throws -> [TagUsage] {
+        let interval = try period.captureInterval(now: Date(), zone: .current)
+        return try await CatalogBlockingExecutor.shared.run {
+            try database.pool.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT t.name,
+                           SUM(asset.media_kind = 'image') AS photos,
+                           SUM(asset.media_kind = 'video') AS videos
+                    FROM asset JOIN source ON source.id = asset.source_id
+                    JOIN asset_tag_decision d ON d.asset_id = asset.id AND d.decision = 'accepted'
+                    JOIN tag t ON t.id = d.tag_id AND t.state = 'active'
+                    WHERE source.state = 'active' AND asset.source_id = ?
+                      AND \(GRDBAssetCatalogQueryRepository.inspectorVisibilitySQL)
+                      AND asset.media_created_at_ms >= ? AND asset.media_created_at_ms < ?
+                    GROUP BY t.id
+                    ORDER BY COUNT(*) DESC, t.normalized_name, t.id
+                    """, arguments: [source.uuidString.lowercased(),
+                                     Int64(interval.start.timeIntervalSince1970 * 1000),
+                                     Int64(interval.end.timeIntervalSince1970 * 1000)])
+                    .map { TagUsage(name: $0["name"], photo: $0["photos"], video: $0["videos"]) }
+            }
+        }
+    }
+
     func currentMatch(_ id: UUID, filters: SemanticFilters, source: UUID) async throws -> DiscoveryMatch? {
         try await CatalogBlockingExecutor.shared.run(priority: .userInitiated) {
             try search(filters, source: source, only: id).matches.first
