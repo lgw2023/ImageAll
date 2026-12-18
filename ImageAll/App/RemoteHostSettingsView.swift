@@ -285,6 +285,22 @@ final class RemoteHostSettingsModel: ObservableObject {
     }
 }
 
+struct SharedPhoneDirectoryButton: View {
+    let projection: RemoteLocalLibrarySyncStore.Projection
+    let deviceName: String?
+    var actions = RemoteHostProcessHolder.PhoneDirectory.live
+    let onDismiss: () -> Void
+    @State private var showingDirectory = false
+
+    var body: some View {
+        Button("查看目录") { showingDirectory = true }
+            .buttonStyle(.bordered)
+            .sheet(isPresented: $showingDirectory, onDismiss: onDismiss) {
+                RemotePhoneLibraryView(projection: projection, deviceName: deviceName, actions: actions)
+            }
+    }
+}
+
 struct RemotePhoneLibraryView: View {
     private struct CollectionChoice: Identifiable {
         let id: UUID
@@ -293,6 +309,9 @@ struct RemotePhoneLibraryView: View {
 
     let projection: RemoteLocalLibrarySyncStore.Projection
     let deviceName: String?
+    let actions: RemoteHostProcessHolder.PhoneDirectory
+    @Environment(\.dismiss) private var dismiss
+    @State private var applyingTag = false
     @StateObject private var archiveModel = PhoneArchiveImportModel()
     @State private var searchText = ""
     @State private var editedProjection: RemoteLocalLibrarySyncStore.Projection?
@@ -364,6 +383,9 @@ struct RemotePhoneLibraryView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(applyingTag)
                 Button("刷新归档状态", systemImage: "arrow.clockwise") {
                     Task { await refreshArchiveLinks() }
                 }
@@ -418,7 +440,8 @@ struct RemotePhoneLibraryView: View {
                     }
                     if projected.lastVisibleSnapshotSequence == currentProjection.snapshotSequence {
                         SharedPhonePreviewRow(device: currentProjection.deviceID,
-                                              sequence: currentProjection.snapshotSequence, asset: projected.id)
+                                              sequence: currentProjection.snapshotSequence, asset: projected.id,
+                                              actions: actions)
                     }
                     if let link = sourceLinks[projected.id] {
                         if link.matches(projected.asset) {
@@ -520,12 +543,20 @@ struct RemotePhoneLibraryView: View {
                             HStack {
                                 Text("共享标签：\(fact.tagName)（\(decisionName(fact.decision))，版本 \(fact.revision)）")
                                     .font(.caption)
-                                Menu("修改") {
+                                Spacer()
+                                Group {
                                     Button("接受") { updateTag(fact, decision: .accepted) }
+                                        .disabled(fact.decision == .accepted)
                                     Button("拒绝") { updateTag(fact, decision: .rejected) }
+                                        .disabled(fact.decision == .rejected)
                                     Button("清除") { updateTag(fact, decision: .cleared) }
+                                        .disabled(fact.decision == .cleared)
                                 }
-                                .menuStyle(.borderlessButton)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(applyingTag || deviceName == nil
+                                    || projected.lastVisibleSnapshotSequence != currentProjection.snapshotSequence
+                                    || !currentProjection.selectedAssetIDs.contains(projected.id))
                             }
                         }
                     }
@@ -543,7 +574,8 @@ struct RemotePhoneLibraryView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 650, minHeight: 450)
+        .frame(minWidth: 680, idealWidth: 780, minHeight: 480, idealHeight: 660)
+        .interactiveDismissDisabled(applyingTag)
         .onChange(of: projection.sharedTagFacts) { _, _ in editedProjection = nil }
         .onChange(of: projection.sharedCollectionFacts) { _, _ in editedProjection = nil }
         .onChange(of: projection.sharedFavoriteFacts) { _, _ in editedProjection = nil }
@@ -590,12 +622,12 @@ struct RemotePhoneLibraryView: View {
     }
 
     private func refreshArchiveLinks() async {
-        await archiveModel.refresh()
         guard let importer = PhoneArchiveImportProcessHolder.importer() else {
             sourceLinks = [:]
             archiveLinkError = "图库尚未就绪，暂不能核对 Mac 归档状态。"
             return
         }
+        await archiveModel.refresh()
         do {
             sourceLinks = try await CatalogBlockingExecutor.shared.run(priority: .utility) {
                 try importer.sourceLinks(
@@ -633,13 +665,13 @@ struct RemotePhoneLibraryView: View {
         _ fact: RemoteLocalLibrarySyncStore.SharedTagFact,
         decision: RemoteLocalLibraryDecision
     ) {
+        guard !applyingTag else { return }
+        let scope = currentProjection
+        applyingTag = true
         Task {
+            defer { applyingTag = false }
             do {
-                editedProjection = try await RemoteHostProcessHolder.setSharedPhoneTagDecision(
-                    deviceID: currentProjection.deviceID, assetID: fact.assetID,
-                    tagID: fact.tagID, decision: decision,
-                    expectedRevision: fact.revision
-                )
+                editedProjection = try await actions.setTag(scope, fact, decision)
                 syncEditError = nil
             } catch {
                 syncEditError = "更新共享标签失败：\(error.localizedDescription)"
@@ -727,7 +759,6 @@ struct RemotePhoneLibraryView: View {
 struct RemoteHostSettingsView: View {
     var motion = InteractionMotion()
     @StateObject private var model = RemoteHostSettingsModel()
-    @State private var selectedPhoneProjection: RemoteLocalLibrarySyncStore.Projection?
 
     var body: some View {
         ScrollView {
@@ -755,6 +786,9 @@ struct RemoteHostSettingsView: View {
                         .animation(motion.feedback, value: model.statusMessage)
                     }
                 }
+                settingsCard {
+                    DisclosureGroup("iPhone 分享目录与预览") { phoneSharesCard }
+                }
                 pairingCard
                 pairedDevicesCard
                 publicEndpointCard
@@ -762,9 +796,6 @@ struct RemoteHostSettingsView: View {
                 localEndpointCard
                 settingsCard {
                     DisclosureGroup("连接服务诊断") { hostOverviewCard }
-                }
-                settingsCard {
-                    DisclosureGroup("iPhone 分享目录与预览") { phoneSharesCard }
                 }
             }
             .frame(maxWidth: 680)
@@ -774,12 +805,6 @@ struct RemoteHostSettingsView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .task { await model.refreshUntilStartupSettles() }
-        .sheet(item: $selectedPhoneProjection) { projection in
-            RemotePhoneLibraryView(
-                projection: projection,
-                deviceName: model.devices.first(where: { $0.deviceID == projection.deviceID })?.deviceName
-            )
-        }
     }
 
     private var hostOverviewCard: some View {
@@ -1213,8 +1238,10 @@ struct RemoteHostSettingsView: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("查看目录") { selectedPhoneProjection = projection }
-                                .buttonStyle(.bordered)
+                            SharedPhoneDirectoryButton(
+                                projection: projection,
+                                deviceName: model.devices.first { $0.deviceID == projection.deviceID }?.deviceName
+                            ) { Task { await model.refreshPhoneProjections() } }
                         }
                         .padding(.vertical, 5)
                     }
@@ -4118,6 +4145,7 @@ private struct SharedPhonePreviewRow: View {
     let device: UUID
     let sequence: Int64
     let asset: UUID
+    let actions: RemoteHostProcessHolder.PhoneDirectory
     @State private var image: NSImage?
     @State private var expanded = false
 
@@ -4129,6 +4157,7 @@ private struct SharedPhonePreviewRow: View {
                 } label: {
                     Image(nsImage: image).resizable().scaledToFit().frame(height: expanded ? 370 : 100)
                 }.buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "缩小手机预览" : "放大手机预览")
                 Text("手机共享预览 · 原件在 iPhone").font(.caption)
             } else {
                 Text("未收到预览 · 原件在 iPhone").font(.caption)
@@ -4138,7 +4167,7 @@ private struct SharedPhonePreviewRow: View {
     }
 
     private func refresh() async {
-        let bytes = await RemoteHostProcessHolder.sharedPhonePreview(deviceID: device, sequence: sequence, assetID: asset)
+        let bytes = await actions.preview(device, sequence, asset)
         guard !Task.isCancelled else { return }
         image = bytes.flatMap(NSImage.init(data:))
     }

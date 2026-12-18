@@ -315,68 +315,10 @@ extension LibraryDiscoveryTests {
         window.orderBack(nil)
         defer { presented?.revoke(); window.close() }
 
-        func settle(_ ms: Int = 450) async throws {
-            for _ in 0..<(ms / 50) {
-                LibraryVideoViewingTests.processPendingAppKitEvents()
-                try await Task.sleep(for: .milliseconds(50))
-            }
-        }
-        func nodes(_ parent: NSWindow) -> [AnyObject] {
-            var found = [AnyObject]()
-            func visit(_ node: AnyObject, _ depth: Int) {
-                guard depth < 28, found.count < 800 else { return }
-                found.append(node)
-                for child in node.accessibilityChildren?() ?? [] {
-                    visit(child as AnyObject, depth + 1)
-                }
-            }
-            visit(parent, 0)
-            if found.count < 4 || found.contains(where: { $0.accessibilityRole?() == .outline }) {
-                func subviews(_ view: NSView) {
-                    visit(view, 0)
-                    for child in view.subviews { subviews(child) }
-                }
-                if let view = parent.contentView { subviews(view) }
-            }
-            return found
-        }
-        func capture(_ name: String, _ parent: NSWindow) throws {
-            guard ProcessInfo.processInfo.environment["IMAGEALL_TEST_CAPTURE"] == "1" else { return }
-            let host = try XCTUnwrap(parent.contentView)
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            if let context = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext, let layer = host.layer {
-                context.setFillColor(NSColor.windowBackgroundColor.cgColor)
-                context.fill(host.bounds)
-                context.translateBy(x: 0, y: host.bounds.height)
-                context.scaleBy(x: 1, y: -1)
-                layer.render(in: context)
-            }
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID()).png")
-            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url, options: .withoutOverwriting)
-            print(name, url.path)
-        }
-        func press(_ label: String, in parent: NSWindow) async throws {
-            var elements = nodes(parent)
-            for _ in 0..<10 where !elements.contains(where: { $0.accessibilityLabel?() == label || $0.accessibilityTitle?() == label }) {
-                try await settle(100)
-                elements = nodes(parent)
-            }
-            let button = elements.first { $0.accessibilityLabel?() == label || $0.accessibilityTitle?() == label }
-            if button == nil {
-                try capture("missing", parent)
-                print("Missing", label, elements.prefix(80).map {
-                    ($0.accessibilityRole?()?.rawValue ?? "?") + "/" + ($0.accessibilityLabel?() ?? $0.accessibilityTitle?() ?? "")
-                })
-            }
-            let target = try XCTUnwrap(button, label)
-            // AppKit alert buttons can return false even when the action runs.
-            _ = target.accessibilityPerformPress?()
-            try await settle()
-        }
-        try await settle(900)
-        try capture("overview", window)
-        try await press("查找与取材", in: window)
+        let ui = SyntheticWindowControls()
+        try await ui.settle(900)
+        try ui.capture("overview", window)
+        try await ui.press("查找与取材", in: window)
         let sheet = try XCTUnwrap(window.attachedSheet)
         let session = try XCTUnwrap(presented)
         XCTAssertEqual(session.source, fixture.sourceID)
@@ -393,13 +335,13 @@ extension LibraryDiscoveryTests {
             XCTAssertTrue(sheet.makeFirstResponder(field))
             let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
             editor.insertText("找2025年12月在京都拍摄、标签为片头的素材", replacementRange: editor.selectedRange())
-            try await settle(150)
-            try await press("发送并查找", in: sheet)
+            try await ui.settle(150)
+            try await ui.press("发送并查找", in: sheet)
             for _ in 0..<360 {
                 if !session.busy { break }
-                try await settle(100)
+                try await ui.settle(100)
             }
-            try capture("question", sheet)
+            try ui.capture("question", sheet)
             XCTAssertTrue(session.message.isEmpty, session.message)
             XCTAssertEqual(Set(session.result.matches.map(\.id)), [id, movieID])
             XCTAssertEqual(session.filters?.year, 2025)
@@ -408,57 +350,122 @@ extension LibraryDiscoveryTests {
             XCTAssertEqual(session.filters?.tag, "片头")
             XCTAssertNil(session.grant)
         }
-        try await press("允许本机 Agent 查询所选来源", in: sheet)
+        try await ui.press("允许本机 Agent 查询所选来源", in: sheet)
         let token = try XCTUnwrap(session.grant)
         let query = ["query", "--year", "2025", "--month", "12", "--place", "京都", "--tag", "片头"]
         _ = try await Self.runAgent(grant: token, args: query)
         XCTAssertEqual(Set(session.result.matches.map(\.id)), [id, movieID])
-        try await settle()
-        try capture("found", sheet)
-        try await press("查看", in: sheet)
+        try await ui.settle()
+        try ui.capture("found", sheet)
+        try await ui.press("查看", in: sheet)
         let viewer = try XCTUnwrap(sheet.attachedSheet)
-        try await settle(500)
-        try capture("viewer", viewer)
-        XCTAssertTrue(nodes(viewer).contains { $0.accessibilityLabel?() == "照片预览" })
-        try await press("返回候选", in: viewer)
-        try await press("播放", in: sheet)
+        try await ui.settle(500)
+        try ui.capture("viewer", viewer)
+        XCTAssertTrue(ui.nodes(viewer).contains { $0.accessibilityLabel?() == "照片预览" })
+        try await ui.press("返回候选", in: viewer)
+        try await ui.press("播放", in: sheet)
         let player = try XCTUnwrap(sheet.attachedSheet)
-        for _ in 0..<40 where workspace.videoViewingSession.state != .ready { try await settle(100) }
+        for _ in 0..<40 where workspace.videoViewingSession.state != .ready { try await ui.settle(100) }
         XCTAssertEqual(workspace.videoViewingSession.identity?.assetID, movieID)
         XCTAssertEqual(workspace.videoViewingSession.state, .ready)
         let playback = workspace.videoViewingSession.player
         let playerItem = try XCTUnwrap(playback.currentItem)
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
         playerItem.add(output)
-        try await press("播放／暂停", in: player)
-        for _ in 0..<20 where playback.currentTime().seconds < 0.1 { try await settle(100) }
+        try await ui.press("播放／暂停", in: player)
+        for _ in 0..<20 where playback.currentTime().seconds < 0.1 { try await ui.settle(100) }
         let time = playback.currentTime()
         XCTAssertGreaterThan(time.seconds, 0)
         XCTAssertNotNil(output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil))
         playerItem.remove(output)
-        try await press("返回候选", in: player)
+        try await ui.press("返回候选", in: player)
         XCTAssertEqual(workspace.videoViewingSession.state, .idle)
         XCTAssertNil(playback.currentItem)
-        try await press("选择 existing.png", in: sheet)
+        try await ui.press("选择 existing.png", in: sheet)
         XCTAssertEqual(session.selected, [id])
-        try await press("仅允许预览", in: sheet)
+        try await ui.press("仅允许预览", in: sheet)
         XCTAssertEqual(session.permission, .preview)
         _ = try await Self.runAgent(grant: token, args: ["preview", root.path])
-        try await press("交付所选…", in: sheet)
-        try await press("允许交付", in: sheet.attachedSheet ?? sheet)
+        try await ui.press("交付所选…", in: sheet)
+        try await ui.press("允许交付", in: sheet.attachedSheet ?? sheet)
         XCTAssertEqual(session.permission, .delivery)
-        try capture("approved", sheet)
+        try ui.capture("approved", sheet)
         _ = try await Self.runAgent(grant: token, args: ["delivery", root.path])
-        try await press("完成", in: sheet)
+        try await ui.press("完成", in: sheet)
         XCTAssertNil(window.attachedSheet)
         XCTAssertTrue(session.grant == nil)
         _ = try await Self.runAgent(grant: token, args: query, valid: false)
-        try await press("查找与取材", in: window)
+        try await ui.press("查找与取材", in: window)
         let next = try XCTUnwrap(presented)
         XCTAssertFalse(next === session)
         XCTAssertNil(next.grant)
         XCTAssertNil(next.filters)
         XCTAssertTrue(next.result.matches.isEmpty)
-        try await press("完成", in: XCTUnwrap(window.attachedSheet))
+        try await ui.press("完成", in: XCTUnwrap(window.attachedSheet))
+    }
+}
+
+
+/// AppKit accessibility actions scoped to a window owned by the isolated test process.
+@MainActor
+struct SyntheticWindowControls {
+    func settle(_ ms: Int = 450) async throws {
+        for _ in 0..<(ms / 50) {
+            LibraryVideoViewingTests.processPendingAppKitEvents()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+    func nodes(_ parent: NSWindow) -> [AnyObject] {
+        var found = [AnyObject]()
+        func visit(_ node: AnyObject, _ depth: Int) {
+            guard depth < 28, found.count < 800 else { return }
+            found.append(node)
+            for child in node.accessibilityChildren?() ?? [] {
+                visit(child as AnyObject, depth + 1)
+            }
+        }
+        visit(parent, 0)
+        if found.count < 4 || found.contains(where: { $0.accessibilityRole?() == .outline }) {
+            func subviews(_ view: NSView) {
+                visit(view, 0)
+                for child in view.subviews { subviews(child) }
+            }
+            if let view = parent.contentView { subviews(view) }
+        }
+        return found
+    }
+    func capture(_ name: String, _ parent: NSWindow) throws {
+        guard ProcessInfo.processInfo.environment["IMAGEALL_TEST_CAPTURE"] == "1" else { return }
+        let host = try XCTUnwrap(parent.contentView)
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        if let context = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext, let layer = host.layer {
+            context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+            context.fill(host.bounds)
+            context.translateBy(x: 0, y: host.bounds.height)
+            context.scaleBy(x: 1, y: -1)
+            layer.render(in: context)
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID()).png")
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url, options: .withoutOverwriting)
+        print(name, url.path)
+    }
+    func press(_ label: String, in parent: NSWindow) async throws {
+        var elements = nodes(parent)
+        for _ in 0..<10 where !elements.contains(where: { $0.accessibilityLabel?() == label || $0.accessibilityTitle?() == label }) {
+            try await settle(100)
+            elements = nodes(parent)
+        }
+        let button = elements.first { $0.accessibilityLabel?() == label || $0.accessibilityTitle?() == label }
+        if button == nil {
+            try capture("missing", parent)
+            print("Missing", label, elements.prefix(80).map {
+                ($0.accessibilityRole?()?.rawValue ?? "?") + "/" + ($0.accessibilityLabel?() ?? $0.accessibilityTitle?() ?? "")
+            })
+        }
+        let target = try XCTUnwrap(button, label)
+        // AppKit alert buttons can return false even when the action runs.
+        _ = target.accessibilityPerformPress?()
+        try await settle()
     }
 }

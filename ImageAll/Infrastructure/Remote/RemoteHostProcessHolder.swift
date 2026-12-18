@@ -668,14 +668,39 @@ enum RemoteHostProcessHolder {
         return await persisted.listDevices()
     }
 
-    /// Reads the last committed phone projection even when the Host listener is stopped.
-    /// This does not open PhotoKit or create a new Host identity.
-    static func sharedPhonePreview(deviceID: UUID, sequence: Int64, assetID: UUID) async -> Data? {
-        guard (await pairedDevices()).contains(where: { $0.deviceID == deviceID }),
-              let store = try? await state.syncStoreForUI() else { return nil }
-        return await store.preview(deviceID: deviceID, sequence: sequence, assetID: assetID)
+    struct PhoneDirectory: Sendable {
+        static let live = PhoneDirectory(devices: { await pairedDevices() },
+                                         store: { try await state.syncStoreForUI() })
+
+        let devices: @Sendable () async -> [RemotePairedDeviceSummary]
+        let store: @Sendable () async throws -> RemoteLocalLibrarySyncStore?
+
+        private func pairedStore(_ deviceID: UUID) async throws -> RemoteLocalLibrarySyncStore {
+            guard (await devices()).contains(where: { $0.deviceID == deviceID }),
+                  let store = try await store() else {
+                throw RemoteAPIError(code: .unauthorized, message: "paired phone unavailable")
+            }
+            return store
+        }
+
+        func preview(_ deviceID: UUID, _ sequence: Int64, _ assetID: UUID) async -> Data? {
+            try? await pairedStore(deviceID).preview(deviceID: deviceID, sequence: sequence, assetID: assetID)
+        }
+
+        func setTag(_ scope: RemoteLocalLibrarySyncStore.Projection,
+                    _ fact: RemoteLocalLibrarySyncStore.SharedTagFact,
+                    _ decision: RemoteLocalLibraryDecision) async throws -> RemoteLocalLibrarySyncStore.Projection {
+            try await pairedStore(scope.deviceID).setTagDecisionFromMac(
+                deviceID: scope.deviceID, assetID: fact.assetID, tagID: fact.tagID,
+                decision: decision, expectedRevision: fact.revision,
+                expectedInstallID: scope.installID, expectedSourceEpoch: scope.sourceEpoch,
+                expectedScopeRevision: scope.scopeRevision
+            )
+        }
     }
 
+    /// Reads the last committed phone projection even when the Host listener is stopped.
+    /// This does not open PhotoKit or create a new Host identity.
     static func sharedPhoneProjections() async throws -> [RemoteLocalLibrarySyncStore.Projection] {
         guard let store = try await state.syncStoreForUI() else { return [] }
         return await store.projections()

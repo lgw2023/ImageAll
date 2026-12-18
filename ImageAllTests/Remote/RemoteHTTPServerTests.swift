@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 @preconcurrency import AVFoundation
 import ImageAllRemoteClient
 import Darwin
@@ -1951,6 +1953,35 @@ final class RemoteHTTPServerTests: XCTestCase {
         return (review, beach.id, jpeg, media)
     }
 
+    @MainActor
+    private func reviewSharedPhonePreview(_ projection: RemoteLocalLibrarySyncStore.Projection,
+                                          actions: RemoteHostProcessHolder.PhoneDirectory) async throws {
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApplication.shared.accessibilityAttributeValue(enhanced)
+        NSApplication.shared.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApplication.shared.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 940, height: 750),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ImageAll · 合成手机目录"
+        let button = SharedPhoneDirectoryButton(projection: projection, deviceName: "合成 iPhone",
+                                                actions: actions, onDismiss: {})
+        window.contentView = NSHostingView(rootView: button.frame(maxWidth: .infinity, maxHeight: .infinity))
+        window.orderBack(nil)
+        defer { window.close() }
+        let ui = SyntheticWindowControls()
+        try await ui.settle(700)
+        try await ui.press("查看目录", in: window)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        try await ui.capture("phone-directory", sheet)
+        try await ui.press("放大手机预览", in: sheet)
+        try await ui.press("缩小手机预览", in: sheet)
+        try await ui.press("拒绝", in: sheet)
+        try await ui.capture("phone-rejected", sheet)
+        try await ui.press("完成", in: sheet)
+        XCTAssertNil(window.attachedSheet)
+    }
+
     /// Driven only by the disposable simulator runner, with no Bonjour advertisement.
     @MainActor
     func testCompanionOfflineReviewAcrossProcesses() async throws {
@@ -2065,10 +2096,11 @@ final class RemoteHTTPServerTests: XCTestCase {
         let ids = try await env.database.pool.read { db in try String.fetchAll(db, sql: "SELECT id FROM asset") }
         XCTAssertEqual(ids.count, 11)
         XCTAssertFalse(ids.contains(fact.assetID.uuidString.lowercased()))
-        _ = try await shares.setTagDecisionFromMac(deviceID: projection.deviceID, assetID: fact.assetID,
-            tagID: fact.tagID, decision: .rejected, expectedRevision: fact.revision,
-            expectedInstallID: projection.installID, expectedSourceEpoch: projection.sourceEpoch,
-            expectedScopeRevision: projection.scopeRevision, operationID: UUID())
+        let directory = RemoteHostProcessHolder.PhoneDirectory(
+            devices: { await pairing.listDevices() }, store: { shares })
+        try await reviewSharedPhonePreview(projection, actions: directory)
+        let edited = await shares.projection(deviceID: projection.deviceID)
+        XCTAssertEqual(edited?.sharedTagFacts.first?.decision, .rejected)
         try signal("corrected")
         try await waitFor("pulled")
         let old = await shares.preview(deviceID: projection.deviceID, sequence: projection.snapshotSequence,
