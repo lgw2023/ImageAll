@@ -44,6 +44,20 @@ struct LibraryDiscovery: Sendable {
     let database: CatalogDatabase
     var geography: @Sendable () -> DiscoveryGeography = { .bundled }
 
+    // Observe commits from both the Mac and paired clients. Never search on GRDB's writer.
+    func tagCommits() async throws -> (AsyncThrowingStream<Void, Error>, AnyDatabaseCancellable) {
+        try await CatalogBlockingExecutor.shared.run {
+            let (stream, events) = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let region = DatabaseRegionObservation(tracking: Table("asset_tag_decision"), Table("tag"))
+            let observer = region.start(in: database.pool) { error in
+                events.finish(throwing: error)
+            } onChange: { _ in events.yield(()) }
+            // Close the gap if the first search raced observer registration.
+            events.yield(())
+            return (stream, observer)
+        }
+    }
+
     enum TagKey: Hashable, Sendable {
         case personal(String)
         case scene(String)

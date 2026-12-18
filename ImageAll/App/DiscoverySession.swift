@@ -166,6 +166,61 @@ final class DiscoverySession: ObservableObject, Identifiable {
         for match in found.matches { refs[match.id] = UUID() }
     }
 
+    /// Follow the current sheet's resolved query without sending the question again.
+    func followTagChanges() async {
+        do {
+            let (commits, observation) = try await catalog.tagCommits()
+            defer { observation.cancel() }
+            for try await _ in commits {
+                guard busy || filters != nil else { continue }
+                try await Task.sleep(for: .milliseconds(250))
+                while busy { try await Task.sleep(for: .milliseconds(100)) }
+                guard let filters, let source else { continue }
+                let request = generation
+                do {
+                    let updated = try await CatalogBlockingExecutor.shared.run(priority: .utility) { [catalog] in
+                        try catalog.search(filters, source: source)
+                    }
+                    guard !Task.isCancelled, request == generation else { continue }
+                    // A folder export may have started during the read. It revalidates its own snapshot.
+                    while busy && request == generation { try await Task.sleep(for: .milliseconds(100)) }
+                    guard !Task.isCancelled, request == generation else { continue }
+                    applyTagRefresh(updated)
+                } catch {
+                    if !Task.isCancelled, request == generation { message = "标签已更改，自动更新失败，请点「重新核对」。" }
+                }
+            }
+        } catch {
+            if !Task.isCancelled { message = "无法自动跟踪标签变化，整理后请点「重新核对」。" }
+        }
+    }
+
+    private func applyTagRefresh(_ updated: DiscoveryResult) {
+        guard result.matches != updated.matches else {
+            if result.missing != updated.missing || result.truncated != updated.truncated { result = updated }
+            return
+        }
+        let previous = Dictionary(uniqueKeysWithValues: result.matches.map { ($0.id, $0) })
+        var retained = Set<UUID>()
+        var newRefs = [UUID: UUID]()
+        for item in updated.matches {
+            if previous[item.id] == item {
+                newRefs[item.id] = refs[item.id]
+                if selected.contains(item.id) { retained.insert(item.id) }
+            } else {
+                newRefs[item.id] = UUID()
+            }
+        }
+        refs = newRefs
+        result = updated
+        if retained != selected {
+            selected = retained
+            message = "标签已更新，已取消勾选发生变化的素材。预览或交付需重新授权。"
+        } else {
+            message = "标签已更新，已按原条件刷新候选。"
+        }
+    }
+
     func allow(_ access: Permission) {
         guard grant != nil, !selected.isEmpty, !busy else { return }
         accessRevision = UUID()

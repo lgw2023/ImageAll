@@ -169,6 +169,7 @@ struct LibraryDiscoveryView: View {
             Text(session.message).font(.callout).textSelection(.enabled)
         }
         .padding(20).frame(minWidth: 850, idealWidth: 920, minHeight: 610, idealHeight: 680)
+        .task(id: session.id) { await session.followTagChanges() }
         .onChange(of: sources.map(\.id)) {
             if let id = session.source, !sources.contains(where: { $0.id == id }) { session.choose(nil) }
         }

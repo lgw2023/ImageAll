@@ -2194,8 +2194,17 @@ final class RemoteHTTPServerTests: XCTestCase {
         let tags = GRDBTagCatalogRepository(database: env.database)
         let service = pairedWorkspaceService(env, tags: tags)
         service.fixtureImages = try XCTUnwrap(media.images as? LibraryAssetImageLoader)
-        let discovery = DiscoveryContext(catalog: .init(database: env.database)) {
-            DiscoverySession(catalog: $0, media: media)
+        let geography = try LibraryDiscoveryTests.productGeography()
+        let query = LibraryDiscovery(database: env.database, geography: { geography })
+        let localPort = ProcessInfo.processInfo.environment["IMAGEALL_TEST_OLLAMA_PORT"].flatMap(UInt16.init)
+        var presented: DiscoverySession?
+        let discovery = DiscoveryContext(catalog: query) { catalog in
+            let session = DiscoverySession(catalog: catalog, media: media, provider: {
+                guard let localPort else { throw CancellationError() }
+                return SemanticProvider(baseURL: "http://127.0.0.1:\(localPort)/v1", model: "qwen2.5:1.5b")
+            })
+            presented = session
+            return session
         }
         let workspace = LibraryWorkspaceModel(service: service, discovery: discovery, review: review,
             idleFeaturePrintCache: features, suggestionThresholds: GRDBSuggestionThresholdRepository(database: env.database),
@@ -2221,7 +2230,34 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(workspace.selectedAssetIDs, [env.assetID])
         XCTAssertEqual(workspace.assetPendingSuggestions.map(\.tagID), [tag])
         try ui.capture("mac-pending", window)
-        if macOnly { return }
+        // The production WindowGroup shares its workspace across windows.
+        let second = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 1240, height: 820),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        second.isReleasedWhenClosed = false
+        let rootView = RootView(presentation: .init(productName: "ImageAll", foundationReady: true, catalogState: .catalogReady),
+                                workspaceModel: workspace).environmentObject(ToolbarDisplayModeSettingsModel())
+        second.contentView = NSHostingView(rootView: rootView)
+        second.orderBack(nil)
+        defer { presented?.revoke(); second.close() }
+        try await ui.settle(800)
+        try await ui.press("查找与取材", in: second)
+        let sheet = try XCTUnwrap(second.attachedSheet)
+        let session = try XCTUnwrap(presented)
+        XCTAssertEqual(session.source, env.sourceID)
+        let plan = try SemanticFilters.parse(Data(#"{"year":2026,"country":"泰国","tag":"海边"}"#.utf8))
+        func current() throws -> DiscoveryResult { try query.search(plan, source: env.sourceID) }
+        if localPort != nil {
+            let when = Calendar.current.component(.year, from: Date()) == 2026 ? "今年" : "2026年"
+            try await session.search(question: "帮我剪辑一个\(when)在泰国海边的小短片")
+            XCTAssertEqual(session.filters, plan)
+            XCTAssertEqual(session.result.matches, try current().matches)
+            XCTAssertEqual(session.result.pendingCount, 1)
+            try await ui.settle()
+            try ui.capture("thai-query", sheet)
+        }
+        try await ui.press("允许本机 Agent 查询所选来源", in: sheet)
+        for _ in 0..<100 where session.grant == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let grant = try XCTUnwrap(session.grant)
         let catalog = RemoteHTTPServerTestCatalog(pendingTags: tags, source: env.sourceID,
             thumbnailData: jpeg, originalAspectThumbnailData: jpeg, previewData: jpeg)
         let secure = ProcessInfo.processInfo.environment["IMAGEALL_REVIEW_QR"] == "1"
@@ -2237,16 +2273,6 @@ final class RemoteHTTPServerTests: XCTestCase {
         let phoneFixture = try PhoneImages.encodeImage(
             PhoneImages.makeHorizontalStripeImage(width: 373, height: 259), uti: UTType.jpeg.identifier)
         try phoneFixture.write(to: root.appendingPathComponent(run.uuidString + ".jpg"), options: .atomic)
-        let plan = try SemanticFilters.parse(Data(#"{"year":2026,"country":"泰国","tag":"海边"}"#.utf8))
-        let geography = try LibraryDiscoveryTests.productGeography()
-        let query = LibraryDiscovery(database: env.database, geography: { geography })
-        func current() throws -> DiscoveryResult { try query.search(plan, source: env.sourceID) }
-        let session = DiscoverySession(catalog: query, media: media)
-        session.choose(env.sourceID)
-        try session.start()
-        defer { session.revoke() }
-        for _ in 0..<100 where session.grant == nil { try await Task.sleep(for: .milliseconds(50)) }
-        let grant = try XCTUnwrap(session.grant)
         func checkAgent(matches: Int, pending: Int) async throws {
             let answer = try await LibraryDiscoveryTests.runAgent(grant: grant,
                 args: ["query", "--year", "2026", "--country", "泰国", "--tag", "海边"])
@@ -2285,6 +2311,9 @@ final class RemoteHTTPServerTests: XCTestCase {
             print("January 31 through February 3: \(session.result.matches.count) matches, \(session.result.pendingCount) pending")
         }
         try await checkAgent(matches: 2, pending: 1)
+        try await ui.settle()
+        try ui.capture("agent-pending", sheet)
+        if macOnly { return }
         try await server.startIsolatedForTests()
         defer { Task { await server.stop() } }
         if secure {
@@ -2311,6 +2340,13 @@ final class RemoteHTTPServerTests: XCTestCase {
             return
         }
         try await waitFor("applied")
+        for _ in 0..<50 where session.result.pendingCount != 0 { try await ui.settle(100) }
+        XCTAssertEqual(session.result.matches.map(\.id), [env.assetID])
+        XCTAssertEqual(session.result.pendingCount, 0)
+        XCTAssertEqual(session.grant, grant)
+        XCTAssertTrue(session.agentQuery)
+        try await ui.settle()
+        try ui.capture("agent-accepted", sheet)
         let reject = "标记为不属于“海边”"
         for _ in 0..<30 {
             if ui.nodes(window).contains(where: { $0.accessibilityLabel?() == reject }) { break }
@@ -2326,12 +2362,23 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(confirmed.matches.last?.id, env.assetID)
         XCTAssertEqual(confirmed.pendingCount, 0)
         try await checkAgent(matches: 2, pending: 0)
-        session.selected = [env.assetID]
-        session.allow(.preview)
+        try await ui.settle()
+        try await ui.press("查看", in: sheet)
+        let viewer = try XCTUnwrap(sheet.attachedSheet)
+        try await ui.settle()
+        XCTAssertTrue(ui.nodes(viewer).contains { $0.accessibilityLabel?() == "照片预览" })
+        try ui.capture("agent-candidate", viewer)
+        try await ui.press("返回候选", in: viewer)
+        try await ui.press("选择 000-candidate.jpg", in: sheet)
+        try await ui.press("仅允许预览", in: sheet)
+        XCTAssertEqual(session.selected, [env.assetID])
+        XCTAssertEqual(session.permission, .preview)
         let delivery = ["delivery", root.path]
         _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
         let previews = try await LibraryDiscoveryTests.runAgent(grant: grant, args: ["preview", root.path])
-        session.allow(.delivery)
+        try await ui.press("交付所选…", in: sheet)
+        try await ui.press("允许交付", in: sheet.attachedSheet ?? sheet)
+        XCTAssertEqual(session.permission, .delivery)
         let copies = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery)
         func singleFile(_ json: String) throws -> [String: String] {
             let files = try JSONDecoder().decode([[String: String]].self, from: Data(json.utf8))
@@ -2349,6 +2396,13 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertEqual(workspace.inspectorTags.first { $0.id == tag }?.decision, .rejected)
         XCTAssertEqual(workspace.items.first { $0.assetID == env.assetID }?.acceptedTagCount, 1)
         try ui.capture("mac-rejected", window)
+        for _ in 0..<50 where !session.result.matches.isEmpty { try await ui.settle(100) }
+        XCTAssertTrue(session.result.matches.isEmpty)
+        XCTAssertTrue(session.selected.isEmpty)
+        XCTAssertNil(session.permission)
+        XCTAssertEqual(session.grant, grant)
+        try await ui.settle()
+        try ui.capture("agent-rejected", sheet)
         _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: delivery, valid: false)
         XCTAssertEqual(try current().matches.map(\.fileName), ["sample-0.jpg"])
         try signal("rejected")
@@ -2359,6 +2413,9 @@ final class RemoteHTTPServerTests: XCTestCase {
         XCTAssertTrue(try review.fetchReviewQueue(tagID: tag, cursor: nil, limit: 10).items.isEmpty)
         try await checkAgent(matches: 1, pending: 0)
 
+        try await ui.press("撤销全部访问", in: sheet)
+        _ = try await LibraryDiscoveryTests.runAgent(grant: grant, args: ["query", "--year", "2026"], valid: false)
+        try await ui.press("完成", in: sheet)
         // Reverse direction. A phone-only asset must stay out of the Mac asset table.
         try await waitFor("shared")
         let projections = await shares.projections()
