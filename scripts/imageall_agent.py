@@ -19,6 +19,8 @@ def request(action, *, directory=None, **fields):
         sock.sendall(json.dumps(dict(action=action, grant=grant, **fields)).encode() + b"\n")
         with sock.makefile("rb") as stream:
             response = json.loads(stream.readline())
+            if response.get("error") == "cloud_only":
+                raise ValueError("所选素材需要从 iCloud 获取，本次取材未下载。请在 Mac 核对。")
             if "error" in response:
                 raise ValueError("未授权、查询条件无效、素材变化或本机不可用，请回到 ImageAll 核对")
             if directory is None:

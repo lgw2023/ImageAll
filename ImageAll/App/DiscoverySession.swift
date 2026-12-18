@@ -102,6 +102,8 @@ final class DiscoverySession: ObservableObject, Identifiable {
             } catch {
                 guard generation == request else { return }
                 switch error {
+                case PhotosLibraryError.cloudOnly:
+                    message = "导出未完成。所选素材中有项目需要从 iCloud 获取，请先核对本机可用状态。"
                 case PortableCatalogExportError.destinationOverlapsSource:
                     message = "请在图库来源之外选择一个独立文件夹。"
                 case PortableCatalogExportError.destinationIsolationIndeterminate:
@@ -217,7 +219,8 @@ final class DiscoverySession: ObservableObject, Identifiable {
                 } catch {
                     timeout.cancel()
                     guard !started else { return }
-                    try? await Self.send(Data("{\"error\":\"denied_or_unavailable\"}\n".utf8), connection)
+                    let reason = error as? PhotosLibraryError == .cloudOnly ? "cloud_only" : "denied_or_unavailable"
+                    try? await Self.send(Data("{\"error\":\"\(reason)\"}\n".utf8), connection)
                 }
             }
         }
@@ -292,7 +295,7 @@ final class DiscoverySession: ObservableObject, Identifiable {
         }
         guard action == permission.rawValue, let raw = body["ref"] as? String, let ref = UUID(uuidString: raw),
               let item = result.matches.first(where: { refs[$0.id] == ref }), selected.contains(item.id),
-              item.facts.availability == "available" else { throw denied }
+              item.facts.canAttemptLocalRead else { throw denied }
         let request = generation
         let approval = accessRevision
         func check() throws {

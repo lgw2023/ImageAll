@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import AVFoundation
 import CryptoKit
 import Foundation
@@ -880,6 +882,8 @@ final class PhotosIntegrationTests: XCTestCase {
         let cityResult = try discovery.search(city, source: sourceID)
         XCTAssertEqual(cityResult.matches.map(\.id), [assetID])
         XCTAssertEqual(cityResult.pendingCount, 1)
+        XCTAssertEqual(cityResult.matches.first?.facts.origin, .applePhotos)
+        XCTAssertEqual(cityResult.matches.first?.facts.availability, "localCheckRequired")
         let current = try query.fetchInspectorDetail(assetID: assetID)
         let technical = VideoTechnicalMetadata(codec: "avc1", nominalFrameRate: 30,
                                                estimatedDataRate: 120_000, audioTrackCount: 1)
@@ -2558,7 +2562,7 @@ final class PhotosIntegrationTests: XCTestCase {
         XCTAssertEqual(unavailablePhotos.requestedVariants, [])
     }
 
-    func testDownloadedCloudPreviewMaterializesSquareGridButDoesNotEnableOriginalAspect() async throws {
+    private static func cloudPhoto() async throws -> (CatalogDatabase, UUID, UUID) {
         let database = try FolderAuthorizationTestSupport.makeDatabase()
         let sourceID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
         let assetID = UUID(uuidString: "33333333-4444-5555-6666-777777777777")!
@@ -2577,8 +2581,8 @@ final class PhotosIntegrationTests: XCTestCase {
                 sql: """
                 INSERT INTO asset (
                     id, source_id, locator_kind, relative_path, photos_local_identifier,
-                    media_type, availability, record_created_at_ms, record_updated_at_ms, file_name
-                ) VALUES (?, ?, 'photos', NULL, 'photos-cloud-only', 'public.jpeg', 'available', ?, ?, 'Cloud.jpg')
+                    media_type, availability, media_created_at_ms, record_created_at_ms, record_updated_at_ms, file_name
+                ) VALUES (?, ?, 'photos', NULL, 'photos-cloud-only', 'public.jpeg', 'available', 1770000000000, ?, ?, 'Cloud.jpg')
                 """,
                 arguments: [
                     assetID.uuidString.lowercased(), sourceID.uuidString.lowercased(),
@@ -2587,6 +2591,66 @@ final class PhotosIntegrationTests: XCTestCase {
             )
         }
 
+        return (database, sourceID, assetID)
+    }
+
+    @MainActor
+    func testDiscoveryCloudPhotoReportsLocalCheckWithoutDownloading() async throws {
+        guard ProcessInfo.processInfo.environment["IMAGEALL_TEST_HOST_ISOLATION"] == "1" else {
+            throw XCTSkip("Requires isolated direct XCTest")
+        }
+        let (database, sourceID, assetID) = try await Self.cloudPhoto()
+        let cloud = FakePhotosCloudPreview(data: Data())
+        let images = LibraryAssetImageLoader(database: database, fileImages: FakeDerivedImageCache(data: Data()),
+            photosImages: FakePhotosLibraryAccess(state: .authorized, localImageError: .cloudOnly), cloudPreviews: cloud)
+        let session = DiscoverySession(catalog: .init(database: database), media: images)
+        session.choose(sourceID)
+        try session.start()
+        defer { session.revoke() }
+        for _ in 0..<100 where session.grant == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let grant = try XCTUnwrap(session.grant)
+        let answer = try await LibraryDiscoveryTests.runAgent(grant: grant, args: ["query", "--year", "2026"])
+        XCTAssertTrue(answer.contains("applePhotos"))
+        XCTAssertTrue(answer.contains("localCheckRequired"))
+        XCTAssertFalse(answer.contains("photos-cloud-only"))
+        XCTAssertEqual(session.result.matches.map(\.id), [assetID])
+        let service = FakeLibraryWorkspaceService(connectedSource: .init(id: sourceID, kind: .photos,
+            displayName: "合成照片", state: .active), reconciledItems: [], initialItems: [], startsConnected: true)
+        service.fixtureImages = images
+        let model = LibraryWorkspaceModel(service: service, idlePrewarmInstallEventMonitor: false)
+        await model.start()
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApplication.shared.accessibilityAttributeValue(enhanced)
+        NSApplication.shared.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApplication.shared.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 980, height: 760),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: LibraryDiscoveryView(session: session, model: model))
+        window.orderBack(nil)
+        defer { window.close() }
+        let ui = SyntheticWindowControls()
+        try await ui.settle(750)
+        try ui.capture("photos-result", window)
+        try await ui.press("查看", in: window)
+        let viewer = try XCTUnwrap(window.attachedSheet)
+        try ui.capture("photos-cloud", viewer)
+        XCTAssertTrue(ui.nodes(viewer).contains { $0.accessibilityIdentifier?() == "discovery.cloudOnly" })
+        try await ui.press("返回候选", in: viewer)
+        try await ui.press("选择 Cloud.jpg", in: window)
+        try await ui.press("仅允许预览", in: window)
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: out) }
+        let message = try await LibraryDiscoveryTests.runAgent(grant: grant, args: ["preview", out.path], valid: false)
+        XCTAssertTrue(message.contains("iCloud"), message)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: out.path).isEmpty)
+        XCTAssertTrue(cloud.requestedLocalIdentifiers.isEmpty)
+        XCTAssertEqual(service.cloudPreviewDownloadCallCount, 0)
+    }
+
+    func testDownloadedCloudPreviewMaterializesSquareGridButDoesNotEnableOriginalAspect() async throws {
+        let (database, _, assetID) = try await Self.cloudPhoto()
         let local = FakePhotosLibraryAccess(
             state: .authorized,
             localImageError: .cloudOnly

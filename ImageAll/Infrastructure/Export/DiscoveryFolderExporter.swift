@@ -24,7 +24,7 @@ struct DiscoveryFolderExporter: Sendable {
                 catalog: LibraryDiscovery, source: UUID, filters: SemanticFilters,
                 progress: @MainActor @Sendable (Int) -> Void) async throws -> URL {
         guard parent.isFileURL, !items.isEmpty,
-              items.allSatisfy({ $0.facts.availability == "available" }) else {
+              items.allSatisfy({ $0.facts.canAttemptLocalRead }) else {
             throw PortableCatalogExportError.invalidRequest
         }
         let scoped = parent.startAccessingSecurityScopedResource()

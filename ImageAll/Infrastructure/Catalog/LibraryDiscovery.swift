@@ -12,6 +12,10 @@ struct DiscoveryMatch: Identifiable, Sendable, Equatable {
 
     // Only this projection crosses the Agent boundary.
     struct Facts: Codable, Sendable, Equatable {
+        enum Origin: String, Codable, Sendable {
+            case folder, applePhotos, iPhoneArchive
+        }
+        let origin: Origin
         let capturedAt: String
         let place: String?
         let nearbyCity: String?
@@ -22,6 +26,9 @@ struct DiscoveryMatch: Identifiable, Sendable, Equatable {
         let seconds: Double?
         let width, height: Int?
         let availability: String
+        var canAttemptLocalRead: Bool {
+            availability == "available" || (origin == .applePhotos && availability == "localCheckRequired")
+        }
     }
 }
 
@@ -131,8 +138,10 @@ struct LibraryDiscovery: Sendable {
             let rows = try Row.fetchCursor(db, sql: """
                 SELECT asset.id, l.source_kind AS location_kind, asset.media_kind, asset.media_type, asset.duration_ms, asset.content_revision,
                        asset.media_created_at_ms, asset.file_name, asset.width, asset.height, asset.availability,
-                       l.latitude, l.longitude, p.canonical_name
+                       l.latitude, l.longitude, p.canonical_name, source.kind AS source_kind,
+                       phone.asset_id IS NOT NULL AS phone_copy
                 FROM asset JOIN source ON source.id = asset.source_id
+                LEFT JOIN phone_library_asset phone ON phone.asset_id = asset.id
                 LEFT JOIN asset_location l ON l.asset_id = asset.id
                 LEFT JOIN place p ON p.id = l.place_id
                 WHERE source.state = 'active' AND asset.source_id = ? \(scope)
@@ -214,10 +223,15 @@ struct LibraryDiscovery: Sendable {
                 }
                 guard let ms, let id = UUID(uuidString: key) else { continue }
                 guard result.matches.count < 1000 else { result.truncated = true; break }
+                let origin: DiscoveryMatch.Facts.Origin = row["source_kind"] as String == "photos"
+                    ? .applePhotos : (row["phone_copy"] as Bool ? .iPhoneArchive : .folder)
+                let catalogState: String = row["availability"]
                 let facts = DiscoveryMatch.Facts(
+                    origin: origin,
                     capturedAt: iso.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)),
                     place: confirmedPlace, nearbyCity: nearbyCity, tags: tags, pending: guesses, kind: kind, format: format,
-                    seconds: seconds, width: row["width"], height: row["height"], availability: row["availability"])
+                    seconds: seconds, width: row["width"], height: row["height"],
+                    availability: origin == .applePhotos && catalogState == "available" ? "localCheckRequired" : catalogState)
                 result.matches.append(DiscoveryMatch(id: id, revision: row["content_revision"], fileName: file, facts: facts))
             }
             return result

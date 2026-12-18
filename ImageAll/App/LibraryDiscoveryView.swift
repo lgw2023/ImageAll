@@ -105,10 +105,20 @@ struct LibraryDiscoveryView: View {
                         if $0 { session.selected.insert(item.id) } else { session.selected.remove(item.id) }
                     })).labelsHidden()
                         .accessibilityLabel("选择 \(item.fileName ?? item.facts.format)")
-                        .disabled(item.facts.availability != "available" || session.busy)
+                        .disabled(!item.facts.canAttemptLocalRead || session.busy)
                     DiscoveryThumbnail(item: item, model: model)
                     VStack(alignment: .leading) {
-                        Text(item.fileName ?? item.facts.format).font(.headline)
+                        HStack {
+                            Text(item.fileName ?? item.facts.format).font(.headline)
+                            switch item.facts.origin {
+                            case .folder: EmptyView()
+                            case .applePhotos:
+                                Text(item.facts.canAttemptLocalRead ? "Apple 照片 · 打开时核对本机可用性" : "Apple 照片")
+                                    .foregroundStyle(.secondary)
+                            case .iPhoneArchive:
+                                Text("iPhone 导入 · Mac 归档副本").foregroundStyle(.secondary)
+                            }
+                        }
                         Text([item.facts.capturedAt, item.facts.place, item.facts.format,
                               item.facts.seconds.map { "\($0) 秒" }].compactMap { $0 }.joined(separator: " · "))
                         Text(item.facts.tags.isEmpty ? "尚无已确认标签" : "已确认 · " + item.facts.tags.joined(separator: "、"))
@@ -121,7 +131,7 @@ struct LibraryDiscoveryView: View {
                         }
                     }.lineLimit(2)
                     Spacer()
-                    if item.facts.availability == "available" {
+                    if item.facts.canAttemptLocalRead {
                         Button(item.facts.kind == "video" ? "播放" : "查看") { viewing = item }
                     } else { Text("本机不可用") }
                 }
@@ -181,7 +191,7 @@ struct LibraryDiscoveryView: View {
     }
 
     @ViewBuilder private var agentControls: some View {
-        Text("Agent 可查询所选来源的拍摄时间、标签及其计数、地名、估算的国家和附近城市及媒体信息。更换来源或关闭窗口会撤销访问，已取得的副本无法收回。")
+        Text("Agent 可查询所选来源的类别、拍摄时间、标签及其计数、地名、估算的国家和附近城市及媒体信息。更换来源或关闭窗口会撤销访问，已取得的副本无法收回。")
             .font(.caption).foregroundStyle(.secondary)
         HStack {
             if let grant = session.grant {
@@ -326,6 +336,7 @@ private struct DiscoveryViewer: View {
     let onReturn: () -> Void
     @State private var image: NSImage?
     @State private var loading = true
+    @State private var cloudOnly = false
 
     var body: some View {
         VStack {
@@ -340,14 +351,21 @@ private struct DiscoveryViewer: View {
                 Image(nsImage: image).resizable().scaledToFit()
                     .accessibilityLabel("照片预览")
             } else if loading { ProgressView() }
-            else { Text("预览不可用，请检查来源或原件状态。") }
+            else if cloudOnly {
+                ContentUnavailableView("本机没有可用的照片预览", systemImage: "icloud",
+                    description: Text("需要从 iCloud 获取。查找与取材不会自动下载照片。"))
+                    .accessibilityIdentifier("discovery.cloudOnly")
+            } else { Text("预览不可用，请检查来源或原件状态。") }
         }.padding().frame(width: 780, height: 550)
             .task {
                 guard item.facts.kind == "photo" else { return }
                 defer { loading = false }
-                if let data = await model.previewData(assetID: item.id, contentRevision: item.revision) {
-                    image = NSImage(data: data)
-                }
+                do {
+                    let payload = try await model.localPreviewPayload(assetID: item.id, contentRevision: item.revision)
+                    image = NSImage(data: payload.data)
+                } catch PhotosLibraryError.cloudOnly {
+                    cloudOnly = true
+                } catch { image = nil }
             }
     }
 }

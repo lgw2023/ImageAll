@@ -7837,11 +7837,18 @@ final class LibraryWorkspaceModel: ObservableObject {
         _ = await loadThumbnailResultWithRetry(assetID: assetID, contentRevision: contentRevision, aspectMode: .square)
     }
 
+    func localPreviewPayload(assetID: UUID, contentRevision: Int?) async throws -> LibraryImagePayload {
+        let payload = try await service.loadPreviewPayload(assetID: assetID, contentRevision: contentRevision)
+        try Task.checkCancellation()
+        guard contentRevision == nil || contentRevision == payload.contentRevision else {
+            throw DerivedImageError.derivedSourceChanged
+        }
+        return payload
+    }
+
     func previewData(assetID: UUID, contentRevision: Int? = nil) async -> Data? {
         do {
-            let payload = try await service.loadPreviewPayload(assetID: assetID, contentRevision: contentRevision)
-            guard !Task.isCancelled, contentRevision == nil || contentRevision == payload.contentRevision
-            else { return nil }
+            let payload = try await localPreviewPayload(assetID: assetID, contentRevision: contentRevision)
             if primarySelectedAssetID == assetID,
                cloudPreviewState.assetID == assetID
             {

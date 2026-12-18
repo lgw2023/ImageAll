@@ -1784,9 +1784,14 @@ final class PhoneArchiveImportTests: XCTestCase {
         let videoBytes = try Data(contentsOf: sample)
         let videoResource = try fixture.resource("original", bytes: videoBytes, uti: "public.mpeg-4", originalFilename: "Synthetic.mp4")
         let duration = try await AVURLAsset(url: sample).load(.duration).seconds
-        let image = fixture.item(resource: imageResource, sourceMetadata: .init(pixelWidth: 64, pixelHeight: 48))
+        let tag = UUID()
+        let image = ImageAllMigrationItem(mediaID: UUID(), sourceLocalIdentifier: "synthetic-still", mediaKind: .image,
+            createdAtMs: 1770000000000, favoriteTarget: nil, observedFavorite: false, factRevision: 0,
+            tagDecisions: [.init(tagID: tag, tagName: "冬游", decision: .accepted)], collections: [],
+            resources: [imageResource], sourceMetadata: .init(pixelWidth: 64, pixelHeight: 48))
         let video = ImageAllMigrationItem(mediaID: UUID(), sourceLocalIdentifier: "synthetic-video", mediaKind: .video,
-            createdAtMs: nil, favoriteTarget: nil, observedFavorite: false, factRevision: 0, tagDecisions: [], collections: [],
+            createdAtMs: 1770000001000, favoriteTarget: nil, observedFavorite: false, factRevision: 0,
+            tagDecisions: [.init(tagID: tag, tagName: "冬游", decision: .accepted)], collections: [],
             resources: [videoResource], sourceMetadata: .init(pixelWidth: 640, pixelHeight: 360, durationSeconds: duration))
         let header = fixture.header(count: 2)
         try fixture.write(header: header, items: [image, video])
@@ -1806,8 +1811,46 @@ final class PhoneArchiveImportTests: XCTestCase {
             let cached = try await cache.loadOrGenerate(.init(assetID: asset.assetID, variant: .gridRegular))
             XCTAssertEqual(cached.origin, .cacheHit)
         }
+        let images = DerivedImageTestSupport.makeLibraryAssetImageLoader(
+            database: fixture.database, fileImages: cache, maximumConcurrentLoads: 2)
+        let media = TimeStoryProductionMedia(images: images, videos: FolderVideoAnalysisService(
+            database: fixture.database, sourceAccess: access, clock: SystemJobClock()))
+        try await Self.verifyArchiveDelivery(database: fixture.database, sourceID: sourceID, media: media,
+                                        output: fixture.root, videoBytes: videoBytes)
         XCTAssertEqual(try Data(contentsOf: receipt.archiveURL.appendingPathComponent(imageResource.relativePath!)), bytes)
         XCTAssertEqual(try Data(contentsOf: receipt.archiveURL.appendingPathComponent(videoResource.relativePath!)), videoBytes)
+    }
+
+    @MainActor
+    private static func verifyArchiveDelivery(database: CatalogDatabase, sourceID: UUID, media: TimeStoryProductionMedia,
+                                       output: URL, videoBytes: Data) async throws {
+        let session = DiscoverySession(catalog: .init(database: database), media: media)
+        session.choose(sourceID)
+        try session.start()
+        defer { session.revoke() }
+        for _ in 0..<100 where session.grant == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let grant = try XCTUnwrap(session.grant)
+        let client = LibraryDiscoveryTests.self
+        let tags = try await client.agentTags(grant: grant, dates: ["--year", "2026"])
+        XCTAssertEqual(tags, [.init(name: "冬游", photo: 1, video: 1)])
+        let answer = try await client.runAgent(grant: grant, args: ["query", "--year", "2026", "--tag", "冬游"])
+        XCTAssertTrue(answer.contains("iPhoneArchive"))
+        XCTAssertFalse(answer.contains("Synthetic."))
+        XCTAssertFalse(answer.contains(output.path))
+        let items = session.result.matches
+        XCTAssertEqual(items.map(\.fileName), ["Synthetic.png", "Synthetic.mp4"])
+        XCTAssertTrue(items.allSatisfy { $0.facts.origin == .iPhoneArchive && $0.facts.canAttemptLocalRead })
+        session.selected = Set(items.map(\.id))
+        session.allow(.delivery)
+        let json = try await client.runAgent(grant: grant, args: ["delivery", output.path])
+        let files = try JSONDecoder().decode([[String: String]].self, from: Data(json.utf8))
+        let copies = files.compactMap { $0["path"].map { URL(fileURLWithPath: $0) } }
+        XCTAssertEqual(copies.map(\.pathExtension), ["jpg", "mp4"])
+        for file in copies {
+            try LibraryDiscoveryTests.checkDecodeIfConfigured(file)
+            if file.pathExtension == "mp4" { XCTAssertEqual(try Data(contentsOf: file), videoBytes) }
+            else { XCTAssertNotNil(NSImage(contentsOf: file)) }
+        }
     }
 
     func testDerivedGenerationBudgetBoundsWorkAndReleasesAfterErrors() async throws {
