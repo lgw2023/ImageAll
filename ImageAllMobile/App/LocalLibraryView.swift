@@ -4781,3 +4781,47 @@ private struct LocalAssetDetailView: View {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+extension LocalLibraryModel {
+    /// Only the JPEG inserted by verify_paired_review.py in this disposable simulator.
+    func shareSimulatorFixture(run: UUID, remote: RemoteCompanionModel) async throws -> @MainActor () async throws -> Void {
+        guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] == "ImageAll-Review-" + run.uuidString
+        else { throw CancellationError() }
+        guard let store else { throw LocalLibraryError.database(errorMessage ?? "模拟器本机库未打开") }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized else { throw LocalLibraryError.database("模拟器照片权限状态 \(status.rawValue)") }
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "pixelWidth == 373 AND pixelHeight == 259")
+        let pictures = PHAsset.fetchAssets(with: .image, options: options)
+        guard pictures.count == 1, let image = pictures.firstObject,
+              PHAssetResource.assetResources(for: image).contains(where: { $0.originalFilename == run.uuidString + ".jpg" })
+        else { throw LocalLibraryError.database("合成照片不匹配，指定尺寸的数量 \(pictures.count)") }
+        let locator = image.localIdentifier
+        try await store.observe([.init(localIdentifier: locator, kind: "image", creationDate: image.creationDate, isFavorite: false)])
+        guard let asset = try await store.assets(visibleIdentifiers: [locator]).first else { throw CancellationError() }
+        let tag = try await store.createTag(name: "片头")
+        try await store.setShared(assetID: asset.id, shared: true)
+        _ = try await store.setDecision(assetID: asset.id, tagID: tag, decision: .accepted)
+        func sync(preview: Bool) async throws {
+            let snapshot = try await prepareSharedSnapshotRecoveringReceipt(from: remote)
+            guard snapshot.selectedAssetIDs == [asset.id] else { throw CancellationError() }
+            let receipt = try await remote.submitLocalLibrarySnapshot(snapshot) {
+                try await self.validateSharedSnapshotScope(snapshot)
+            }
+            let summary = try await completeSharedSync(snapshot: snapshot, receipt: receipt, remoteModel: remote)
+            guard summary.conflicts == 0, summary.remaining == 0 else { throw LocalLibraryError.database("同步有冲突或积压") }
+            if preview {
+                guard try await sendSharedPreviews(snapshot, receipt: receipt, to: remote) == 1
+                else { throw LocalLibraryError.database("未发送合成预览") }
+            }
+        }
+        try await sync(preview: true)
+        return {
+            try await sync(preview: false)
+            guard try await store.decisions(assetID: asset.id)[tag] == .rejected
+            else { throw LocalLibraryError.database("未收到 Mac 标签纠正") }
+        }
+    }
+}
+#endif

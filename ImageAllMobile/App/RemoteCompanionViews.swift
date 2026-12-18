@@ -1813,7 +1813,12 @@ private struct RemoteReviewQueueView: View {
                 model: model,
                 showsTagPicker: !model.isReviewOverviewPresented
             )
+            .disabled(!model.canSendCommands)
 
+            if model.canQueueReview && !model.isReviewOverviewPresented {
+                Label("连接已中断。接受或拒绝将保存在此 iPhone，重连后同步。", systemImage: "wifi.slash")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+            }
             if !model.offlineReviews.isEmpty {
                 Menu("离线审核 · 待同步 \(model.offlineReviews.count) 项") {
                     Button("重新同步") {
@@ -4572,3 +4577,116 @@ struct USBPhoneConnectionSection: View {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+import ImageAllLocalLibrary
+/// Runs the normal review UI against the loopback XCTest host on a fresh simulator.
+struct PairedReviewProbeView: View {
+    @State private var connected: RemoteCompanionModel?
+    @State private var step = "启动"
+
+    var body: some View {
+        Group {
+            if let connected {
+                NavigationStack { RemoteReviewQueueView(model: connected).navigationTitle("审核") }
+            } else { Text(step) }
+        }
+        .task { await run() }
+    }
+
+    @MainActor
+    private func run() async {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: "--paired-review-probe"), index + 2 < args.count,
+              let id = UUID(uuidString: args[index + 1]) else { return }
+        guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] == "ImageAll-Review-" + id.uuidString
+        else { return }
+        let phase = args[index + 2]
+        let suite = "imageall.review-pair." + id.uuidString
+        let root = URL.documentsDirectory.appendingPathComponent(id.uuidString)
+        guard let defaults = UserDefaults(suiteName: suite) else { return }
+        defaults.set(false, forKey: "imageall.mobile.usbMode")
+        let model = RemoteCompanionModel(defaults: defaults, credentialVault: .init(service: suite, account: "synthetic"))
+        func signal(_ name: String) throws { try Data().write(to: root.appendingPathComponent(name), options: .atomic) }
+        func waitFor(_ label: String, _ condition: () -> Bool) async throws {
+            step = label
+            for _ in 0..<160 {
+                if condition() { return }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw CancellationError()
+        }
+        do {
+            if phase == "pair" {
+                step = "配对"
+                let payload = try String(contentsOf: root.appendingPathComponent("offer.json"), encoding: .utf8)
+                let offer = try RemotePairingPayloadDecoder.decode(payload)
+                guard offer.hostID == id, offer.publicBaseURL == nil, !offer.usesTLS,
+                      (19000...29000).contains(offer.listenPort) else { throw CancellationError() }
+                model.discoveredHosts = [.init(name: offer.hostDisplayName, domain: "local.", host: "127.0.0.1",
+                    port: offer.listenPort, protocolVersion: offer.protocolVersion, hostID: id)]
+                await model.pairUsingScannedPayload(payload)
+                try await waitFor("加载建议") { model.canSendCommands && model.reviewOverview?.tags.first?.canReview == true }
+                guard let tag = model.tags.first(where: { $0.displayName == "海边" }),
+                      model.hasStoredPairing, model.capabilities?.hostID == id else { throw CancellationError() }
+                connected = model
+                model.prepareReviewQueue(mediaKind: .image, tagID: tag.id)
+                try await waitFor("审核列表") { model.reviewItems.count == 1 && !model.isBusy }
+                let item = model.reviewItems[0]
+                step = "打开预览"
+                await model.loadPreview(assetID: item.assetID)
+                guard model.previewDetail?.assetID == item.assetID,
+                      model.previewData.flatMap({ UIImage(data: $0) }) != nil else { throw CancellationError() }
+                model.toggleReviewSelection(item.assetID)
+                try signal("loaded")
+                try await waitFor("等待断线") { model.canQueueReview }
+                step = "核对离线审核范围"
+                model.reviewMediaKind = .video
+                guard !model.canQueueReview else { throw CancellationError() }
+                model.reviewMediaKind = .image
+                try signal("disconnected")
+                try await waitFor("界面暂存审核") {
+                    model.offlineReviews.count == 1 && model.offlineReviews.first?.action == .accept
+                        && model.reviewItems.isEmpty
+                }
+                try signal("queued")
+            } else if phase == "restart" {
+                step = "重启并恢复配对"
+                guard model.host == "127.0.0.1", model.hasStoredPairing else { throw CancellationError() }
+                await model.reconnectStoredSession()
+                try await waitFor("恢复后自动同步") {
+                    model.canSendCommands && model.offlineReviews.isEmpty && !model.sendingOfflineReviews
+                }
+                guard model.capabilities?.hostID == id, let asset = model.assets.first else { throw CancellationError() }
+                connected = model
+                step = "读取手机确认结果"
+                await model.loadPreview(assetID: asset.id)
+                guard model.previewDetail?.tags.contains(where: { $0.displayName == "海边" && $0.decision == .accepted }) == true
+                else { throw CancellationError() }
+                try signal("applied")
+                try await waitFor("Mac 纠错") { FileManager.default.fileExists(atPath: root.appendingPathComponent("rejected").path) }
+                await model.loadPreview(assetID: asset.id)
+                guard model.previewDetail?.tags.contains(where: { $0.displayName == "海边" && $0.decision == .rejected }) == true
+                else { throw CancellationError() }
+                try signal("received")
+
+                step = "手机目录与预览"
+                let local = LocalLibraryModel()
+                model.boundSourceDevice = { try await local.boundSyncDevice(for: $0) }
+                let check = try await local.shareSimulatorFixture(run: id, remote: model)
+                try signal("shared")
+                try await waitFor("手机标签回传") { FileManager.default.fileExists(atPath: root.appendingPathComponent("corrected").path) }
+                try await check()
+                try signal("pulled")
+            }
+        } catch {
+            let detail: String
+            if case LocalLibraryError.database(let diagnosis) = error { detail = diagnosis }
+            else { detail = error.localizedDescription }
+            let reason = step + " · " + (model.statusMessage ?? "") + " · " + detail
+                + " · HTTP \(model.isConnected) events \(model.canSendCommands) pending \(model.reviewOverview?.totalPendingSuggestionCount ?? -1)"
+            try? Data(reason.utf8).write(to: root.appendingPathComponent("failure"), options: .atomic)
+        }
+    }
+}
+#endif

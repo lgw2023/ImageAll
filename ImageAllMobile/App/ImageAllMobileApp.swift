@@ -29,6 +29,12 @@ struct ImageAllMobileApp: App {
                 USBPairingLifecycleProbeView()
             } else if ProcessInfo.processInfo.arguments.contains("--usb-synthetic-probe") {
                 USBDeviceProbeView()
+            } else if ProcessInfo.processInfo.arguments.contains("--paired-review-probe") {
+                #if targetEnvironment(simulator)
+                PairedReviewProbeView()
+                #else
+                Text("此验收仅限隔离模拟器。")
+                #endif
             } else if ProcessInfo.processInfo.arguments.contains("--adr102-local-probe") {
                 if let run = DeviceLocalLibraryProbe.arguments {
                     DeviceLocalLibraryProbeView(run: run)

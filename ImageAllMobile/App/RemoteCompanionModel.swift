@@ -263,16 +263,25 @@ final class RemoteCompanionModel: ObservableObject {
     @Published var reviewItems: [RemoteReviewQueueItem] = []
     @Published private(set) var offlineReviews: [RemotePendingReview] = []
     @Published private(set) var sendingOfflineReviews = false
-    private var loadedReviewScope: (host: UUID, device: UUID, tag: UUID)?
+    private struct ReviewScope: Equatable {
+        let host, device, tag: UUID
+        let source: UUID?
+        let kind: RemoteAssetMediaKind
+    }
+    private var loadedReviewScope: ReviewScope?
+    private var currentReviewScope: ReviewScope? {
+        guard let tokens = sessionTokens, let tag = reviewTagID else { return nil }
+        return ReviewScope(host: tokens.hostID, device: tokens.deviceID, tag: tag,
+                           source: reviewSourceID, kind: reviewMediaKind)
+    }
     private let reviewOutbox = RemoteReviewOutbox(directory: URL.applicationSupportDirectory
         .appendingPathComponent("ImageAll/RemoteReview", isDirectory: true))
     private var outboxReady = false
 
     var canQueueReview: Bool {
-        guard let tokens = sessionTokens, let scope = loadedReviewScope else { return false }
+        guard let scope = loadedReviewScope else { return false }
         return isConnected && !canSendCommands && outboxReady && !sendingOfflineReviews
-            && capabilities?.hostID == tokens.hostID && scope.host == tokens.hostID
-            && scope.device == tokens.deviceID && scope.tag == reviewTagID
+            && capabilities?.hostID == scope.host && scope == currentReviewScope
     }
 
     @Published var librarySourceID: UUID?
@@ -1522,8 +1531,15 @@ final class RemoteCompanionModel: ObservableObject {
             selectedReviewAssetIDs = []
             return
         }
+        let scope = currentReviewScope
         if reset {
             reviewQueryGeneration &+= 1
+            if loadedReviewScope != scope {
+                loadedReviewScope = nil
+                reviewItems = []
+                selectedReviewAssetIDs = []
+                reviewNextCursor = nil
+            }
         }
         let generation = reviewQueryGeneration
         isBusy = true
@@ -1542,9 +1558,9 @@ final class RemoteCompanionModel: ObservableObject {
                     cursor: reset ? nil : reviewNextCursor
                 )
             )
-            guard generation == reviewQueryGeneration else { return }
+            guard generation == reviewQueryGeneration, scope == currentReviewScope else { return }
             if reset {
-                loadedReviewScope = sessionTokens.map { ($0.hostID, $0.deviceID, tagID) }
+                loadedReviewScope = scope
                 reviewItems = page.items
                 selectedReviewAssetIDs.formIntersection(Set(page.items.map(\.assetID)))
             } else {
@@ -2583,7 +2599,8 @@ final class RemoteCompanionModel: ObservableObject {
                     accessToken: accessToken,
                     usesTLS: defaults.bool(forKey: DefaultsKey.usesTLS)
                 )
-                pinnedFingerprint = certificateFingerprint
+                // A non-TLS session carries an empty fingerprint, not a certificate pin.
+                pinnedFingerprint = endpoint.usesTLS ? certificateFingerprint : nil
             }
             try eventSocket.connect(
                 endpoint: endpoint,
